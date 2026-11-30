@@ -72,6 +72,14 @@ jobs:
           name: git-graph-rs
           path: .
 
+      # actions/download-artifact strips POSIX execute permissions, so restore +x on the askpass
+      # helpers before packaging (read-only extension installs rely on the VSIX carrying 0755).
+      - name: Ensure askpass scripts are present and executable
+        run: |
+          test -f out/askpass/askpass.sh
+          test -f out/askpass/askpass-empty.sh
+          chmod 755 out/askpass/askpass.sh out/askpass/askpass-empty.sh
+
       - name: Install packaging dependencies
         run: npm ci || npm install
 
@@ -124,6 +132,28 @@ jobs:
         run: |
           node scripts/package-platforms.mjs
           ls -l git-graph-rs-*.vsix
+
+      - name: Verify packaged VSIXs include executable askpass scripts
+        run: |
+          python3 - <<'EOF'
+          import glob, zipfile
+
+          vsix_files = sorted(glob.glob("git-graph-rs-*.vsix"))
+          assert vsix_files, "No VSIX files found"
+          required = (
+              "extension/out/askpass/askpass.sh",
+              "extension/out/askpass/askpass-empty.sh",
+          )
+          for path in vsix_files:
+              with zipfile.ZipFile(path) as zf:
+                  for name in required:
+                      info = zf.getinfo(name)
+                      data = zf.read(name)
+                      assert b"\r" not in data, f"{path}: {name} contains CR (CRLF)"
+                      mode = (info.external_attr >> 16) & 0o777
+                      assert (mode & 0o111) != 0, f"{path}: {name} is not executable (mode {oct(mode)})"
+              print(f"Verified askpass scripts in {path}")
+          EOF
 
       - name: Create the GitHub release
         uses: softprops/action-gh-release@v2

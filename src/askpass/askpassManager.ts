@@ -11,6 +11,7 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { Logger } from '../logger';
 import { getNonce } from '../utils/format';
 import { Disposable, toDisposable } from '../utils/disposable';
 
@@ -32,7 +33,7 @@ export class AskpassManager extends Disposable {
 	private server: http.Server;
 	private enabled = true;
 
-	constructor() {
+	constructor(logger?: Logger) {
 		super();
 		this.ipcHandlePath = getIPCHandlePath(getNonce());
 		this.server = http.createServer((req, res) => this.onRequest(req, res));
@@ -41,18 +42,16 @@ export class AskpassManager extends Disposable {
 			// `listen` fails asynchronously, so this handler (not the try/catch) is what sees a
 			// bind failure — with `enabled` left true, git would be handed an askpass script that
 			// cannot connect and every credential prompt would fail with git's raw error
-			this.server.on('error', () => {
+			this.server.on('error', (err) => {
 				this.enabled = false;
+				logger?.logError('Askpass IPC server error (' + this.ipcHandlePath + '): ' + errorMessage(err));
 			});
 		} catch (err) {
 			this.enabled = false;
+			logger?.logError('Failed to start Askpass IPC server (' + this.ipcHandlePath + '): ' + errorMessage(err));
 		}
-		try {
-			fs.chmodSync(path.join(__dirname, 'askpass.sh'), '755');
-		} catch (_) { }
-		try {
-			fs.chmodSync(path.join(__dirname, 'askpass-empty.sh'), '755');
-		} catch (_) { }
+		this.ensureScriptExecutable(path.join(__dirname, 'askpass.sh'), logger);
+		this.ensureScriptExecutable(path.join(__dirname, 'askpass-empty.sh'), logger);
 
 		this.registerDisposable(
 			// Close the Askpass Server
@@ -65,6 +64,23 @@ export class AskpassManager extends Disposable {
 				} catch (e) { }
 			})
 		);
+	}
+
+	private ensureScriptExecutable(scriptPath: string, logger?: Logger): void {
+		try {
+			fs.chmodSync(scriptPath, 0o755);
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | null)?.code;
+			if (code !== 'ENOENT') {
+				// On read-only filesystems (e.g. NixOS or system-wide extension installs), chmod fails
+				// with EROFS/EACCES even when the VSIX already shipped the script with mode 0755.
+				try {
+					fs.accessSync(scriptPath, fs.constants.X_OK);
+					return;
+				} catch (_) { }
+			}
+			logger?.logError('Unable to make askpass script executable (' + scriptPath + '): ' + errorMessage(err));
+		}
 	}
 
 	private onRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
@@ -110,6 +126,10 @@ export class AskpassManager extends Disposable {
 				GIT_ASKPASS: path.join(__dirname, 'askpass-empty.sh')
 			};
 	}
+}
+
+function errorMessage(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
 }
 
 function getIPCHandlePath(nonce: string): string {

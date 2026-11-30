@@ -39,7 +39,7 @@
 		"build": "npm run build:native && npm run build:ts",
 		"build:native": "node scripts/build-addon.mjs",
 		"build:native:release": "node scripts/build-addon.mjs --release",
-		"build:ts": "tsc -p tsconfig.json",
+		"build:ts": "tsc -p tsconfig.json && node scripts/package-src.js",
 		"compile-src": "tsc -p ./src && node scripts/package-src.js",
 		"compile-web": "tsc -p ./web && node scripts/package-web.js && node scripts/package-highlight.js && node scripts/package-markdown.js",
 		"compile-web-debug": "tsc -p ./web && node scripts/package-web.js debug && node scripts/package-highlight.js debug && node scripts/package-markdown.js debug",

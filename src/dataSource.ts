@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { AskpassEnvironment, AskpassManager } from './askpass/askpassManager';
+import { AskpassManager } from './askpass/askpassManager';
 import { GitBackend, GitBackendError, GitSignature as BackendGitSignature, NativeBackend, createBackend } from './backend';
 import { isAddonAvailable } from './backend/addon';
 import { getConfig } from './config';
@@ -46,7 +46,7 @@ export const enum GitConfigKey {
  */
 export class DataSource extends Disposable {
 	private readonly logger: Logger;
-	private readonly askpassEnv: AskpassEnvironment;
+	private readonly askpassManager: AskpassManager;
 	/** The engine-backed reader: the Rust engine when available, the `git` CLI otherwise. */
 	private backend!: GitBackend;
 	/** The Rust engine on its own, when its binary loaded: it serves the Gerrit meta parsing. */
@@ -100,8 +100,7 @@ export class DataSource extends Disposable {
 		this.setGitExecutable(gitExecutable);
 		this.rebuildBackend(gitExecutable);
 
-		const askpassManager = new AskpassManager();
-		this.askpassEnv = askpassManager.getEnv();
+		this.askpassManager = new AskpassManager(logger);
 
 		this.registerDisposables(
 			onDidChangeConfiguration((event) => {
@@ -117,7 +116,7 @@ export class DataSource extends Disposable {
 				this.setGitExecutable(gitExecutable);
 				this.rebuildBackend(gitExecutable);
 			}),
-			askpassManager
+			this.askpassManager
 		);
 	}
 
@@ -2456,7 +2455,7 @@ export class DataSource extends Disposable {
 
 			const cmd = cp.spawn(this.gitExecutable.path, args, {
 				cwd: repo,
-				env: Object.assign({}, process.env, this.askpassEnv)
+				env: Object.assign({}, process.env, this.askpassManager.getEnv())
 			});
 			// stderr is concatenated from raw chunks: joining strings per-chunk can split a
 			// multi-byte UTF-8 character across a chunk boundary and corrupt it.
@@ -2490,7 +2489,7 @@ export class DataSource extends Disposable {
 
 			const cmd = cp.spawn(this.gitExecutable.path, args, {
 				cwd: repo,
-				env: Object.assign({}, process.env, this.askpassEnv)
+				env: Object.assign({}, process.env, this.askpassManager.getEnv())
 			});
 			// Both streams are concatenated from raw chunks: joining strings per-chunk can split
 			// a multi-byte UTF-8 character across a chunk boundary and corrupt it.
@@ -2545,7 +2544,7 @@ export class DataSource extends Disposable {
 		}
 		const child = cp.spawn(this.gitExecutable.path, args, {
 			cwd: repo,
-			env: Object.assign({}, process.env, this.askpassEnv)
+			env: Object.assign({}, process.env, this.askpassManager.getEnv())
 		});
 		this.logger.logCmd('git', args);
 		return child;
@@ -2586,7 +2585,7 @@ export class DataSource extends Disposable {
 			const started = Date.now();
 			const child = cp.spawn(this.gitExecutable.path, args, {
 				cwd: repo,
-				env: Object.assign({}, process.env, this.askpassEnv, extraEnv)
+				env: Object.assign({}, process.env, this.askpassManager.getEnv(), extraEnv)
 			});
 			// An already-settled run leaves the listener behind for nothing: the settle path below
 			// removes it, and the token's own contract never fires a listener registered after the

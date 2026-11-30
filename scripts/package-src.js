@@ -203,10 +203,15 @@ fs.readdirSync(OUT_DIRECTORY).forEach((fileName) => {
 });
 
 // Copy the askpass shell scripts to the output directory
+const askpassOutDir = path.join(OUT_DIRECTORY, ASKPASS_DIRECTORY);
+fs.mkdirSync(askpassOutDir, { recursive: true });
 fs.readdirSync(path.join(SRC_DIRECTORY, ASKPASS_DIRECTORY)).forEach((fileName) => {
 	if (fileName.endsWith('.sh')) {
-		// If the file is a shell script, read its contents and write it to the output directory
-		const scriptContents = fs.readFileSync(path.join(SRC_DIRECTORY, ASKPASS_DIRECTORY, fileName)).toString();
-		fs.writeFileSync(path.join(OUT_DIRECTORY, ASKPASS_DIRECTORY, fileName), scriptContents);
+		// Normalize CRLF -> LF so Windows builds never ship shell scripts that POSIX sh rejects,
+		// and stamp executable permissions when creating or overwriting the output file.
+		const scriptContents = fs.readFileSync(path.join(SRC_DIRECTORY, ASKPASS_DIRECTORY, fileName), 'utf8').replace(/\r\n/g, '\n');
+		const destPath = path.join(askpassOutDir, fileName);
+		fs.writeFileSync(destPath, scriptContents, { mode: 0o755 });
+		try { fs.chmodSync(destPath, 0o755); } catch (_) { }
 	}
 });

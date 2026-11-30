@@ -7,8 +7,10 @@
  */
 
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -374,9 +376,101 @@ describe('askpass bridge', () => {
 		const env = manager.getEnv();
 		assert.equal(env.ELECTRON_RUN_AS_NODE, '1');
 		assert.ok(env.GIT_ASKPASS.endsWith('askpass.sh'));
+		assert.ok(fs.existsSync(env.GIT_ASKPASS), `missing ${env.GIT_ASKPASS}`);
+		const emptyAskpass = path.join(path.dirname(env.GIT_ASKPASS), 'askpass-empty.sh');
+		assert.ok(fs.existsSync(emptyAskpass), `missing ${emptyAskpass}`);
+		assert.equal(fs.readFileSync(env.GIT_ASKPASS).includes(0x0d), false, 'askpass.sh must use LF line endings');
+		assert.equal(fs.readFileSync(emptyAskpass).includes(0x0d), false, 'askpass-empty.sh must use LF line endings');
 		assert.equal(env.VSCODE_GIT_GRAPH_ASKPASS_NODE, process.execPath);
 		assert.ok(env.VSCODE_GIT_GRAPH_ASKPASS_MAIN.endsWith('askpassMain.js'));
 		assert.ok(env.VSCODE_GIT_GRAPH_ASKPASS_HANDLE.includes('git-graph-askpass-'));
+	});
+
+	it('prompts for credentials end-to-end when Git hits an HTTP 401 remote through askpass.sh', async () => {
+		const fakeCommit = '0123456789abcdef0123456789abcdef01234567';
+		const pktLine = (line) => (line.length + 4).toString(16).padStart(4, '0') + line;
+		const expectedAuth = 'Basic ' + Buffer.from('alice:s3cret').toString('base64');
+		const server = http.createServer((req, res) => {
+			if (req.headers.authorization !== expectedAuth) {
+				res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Git Graph Test"' });
+				res.end('Authentication required\n');
+				return;
+			}
+			const body =
+				pktLine('# service=git-upload-pack\n') +
+				'0000' +
+				pktLine(`${fakeCommit} HEAD\0symref=HEAD:refs/heads/main\n`) +
+				pktLine(`${fakeCommit} refs/heads/main\n`) +
+				'0000';
+			res.writeHead(200, { 'Content-Type': 'application/x-git-upload-pack-advertisement' });
+			res.end(body);
+		});
+
+		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+		try {
+			const port = server.address().port;
+			vscode.responses.showInputBox = ['alice', 's3cret'];
+			vscode.resetCalls();
+
+			const gitResult = await new Promise((resolve) => {
+				execFile(
+					'git',
+					['-c', 'credential.helper=', 'ls-remote', `http://127.0.0.1:${port}/repo.git`, 'HEAD'],
+					{
+						env: {
+							...process.env,
+							...manager.getEnv(),
+							HOME: tmp,
+							GIT_CONFIG_NOSYSTEM: '1',
+							GIT_TERMINAL_PROMPT: '0',
+							GCM_INTERACTIVE: 'never'
+						},
+						encoding: 'utf8',
+						timeout: 15000
+					},
+					(err, stdout, stderr) => resolve({ code: err ? (err.code ?? 1) : 0, stdout, stderr })
+				);
+			});
+
+			assert.equal(gitResult.code, 0, gitResult.stderr);
+			assert.ok(gitResult.stdout.includes(`${fakeCommit}\tHEAD`), gitResult.stdout);
+
+			const prompts = vscode.callsTo('showInputBox').map((c) => c.args[0]);
+			assert.equal(prompts.length, 2);
+			assert.match(prompts[0].placeHolder, /username/i);
+			assert.equal(prompts[0].password, false);
+			assert.match(prompts[1].placeHolder, /password/i);
+			assert.equal(prompts[1].password, true);
+		} finally {
+			await new Promise((resolve) => server.close(resolve));
+		}
+	});
+
+	it('logs missing askpass scripts at activation without failing when they are present', () => {
+		const cleanLogger = createLoggerStub();
+		const cleanManager = new AskpassManager(cleanLogger);
+		try {
+			assert.deepEqual(cleanLogger.lines.filter((l) => l.level === 'error'), []);
+		} finally {
+			cleanManager.dispose();
+		}
+
+		const isolatedOut = path.join(tmp, 'out-missing-askpass');
+		fs.cpSync(path.join(root, 'out'), isolatedOut, { recursive: true });
+		fs.rmSync(path.join(isolatedOut, 'askpass', 'askpass.sh'));
+		fs.rmSync(path.join(isolatedOut, 'askpass', 'askpass-empty.sh'));
+
+		const require = createRequire(import.meta.url);
+		const { AskpassManager: MissingAskpassManager } = require(path.join(isolatedOut, 'askpass', 'askpassManager.js'));
+		const errorLogger = createLoggerStub();
+		const missingManager = new MissingAskpassManager(errorLogger);
+		try {
+			const errors = errorLogger.lines.filter((l) => l.level === 'error').map((l) => l.message);
+			assert.ok(errors.some((m) => m.includes('askpass.sh')), errors.join('\n'));
+			assert.ok(errors.some((m) => m.includes('askpass-empty.sh')), errors.join('\n'));
+		} finally {
+			missingManager.dispose();
+		}
 	});
 
 	function runAskpassMain(args, extraEnv) {

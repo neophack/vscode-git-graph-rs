@@ -210,6 +210,32 @@ describe('the source packager', () => {
 		assert.equal(packaged['embeddedOnly.js'], source);
 		assert.equal(packaged['embeddedOnly.js.map'].mappings, 'AAAA');
 	});
+
+	it('copies askpass shell scripts with LF line endings and executable permissions, creating out/askpass if absent', () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-graph-rs-pack-sh-'));
+		try {
+			fs.mkdirSync(path.join(dir, 'out'), { recursive: true });
+			fs.mkdirSync(path.join(dir, 'src', 'askpass'), { recursive: true });
+			fs.writeFileSync(path.join(dir, 'src', 'askpass', 'askpass.sh'), '#!/bin/sh\r\necho "$1"\r\n');
+			fs.writeFileSync(path.join(dir, 'src', 'askpass', 'askpass-empty.sh'), "#!/bin/sh\r\necho ''\r\n");
+
+			const result = spawnSync(process.execPath, [path.join(root, 'scripts', 'package-src.js')], { encoding: 'utf8', cwd: dir });
+			assert.equal(result.status, 0, result.stdout + result.stderr);
+
+			for (const name of ['askpass.sh', 'askpass-empty.sh']) {
+				const dest = path.join(dir, 'out', 'askpass', name);
+				assert.ok(fs.existsSync(dest), `missing packaged ${name}`);
+				const raw = fs.readFileSync(dest);
+				assert.equal(raw.includes(0x0d), false, `${name} must use LF line endings`);
+				assert.ok(raw.toString('utf8').startsWith('#!/bin/sh\n'));
+				if (process.platform !== 'win32') {
+					assert.notEqual(fs.statSync(dest).mode & 0o111, 0, `${name} must be executable`);
+				}
+			}
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe('the benchmark runner', () => {
