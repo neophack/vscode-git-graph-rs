@@ -192,25 +192,29 @@ function checkoutBranchAction(view: GitGraphView, refName: string, remote: strin
 
 				const canPullFromRemote = remote !== '';
 
-				dialog.showTwoButtons(formatStr(strings.branchNameInUse, escapeHtml(newBranch)), strings.chooseAnotherBranchName, () => {
+				if (canPullFromRemote) {
 
-					checkoutBranchAction(view, refName, remote, newBranch, target);
+					dialog.showForm(formatStr(strings.branchNameInUse, escapeHtml(newBranch)), [
 
-				}, canPullFromRemote ? strings.checkoutExistingBranchAndPull : strings.checkoutExistingBranch, () => {
+						{ type: DialogInputType.Checkbox, name: strings.pullRebaseCheckbox, value: false, info: strings.pullRebaseInfo }
 
-					runAction({
+					], strings.chooseAnotherBranchName, () => {
 
-						command: 'checkoutBranch',
+						checkoutBranchAction(view, refName, remote, newBranch, target);
 
-						repo: view.currentRepo,
+					}, target, strings.checkoutExistingBranchAndPull, (values) => {
 
-						branchName: newBranch,
+						runAction({
 
-						remoteBranch: null,
+							command: 'checkoutBranch',
 
-						pullAfterwards: canPullFromRemote
+							repo: view.currentRepo,
 
-							? {
+							branchName: newBranch,
+
+							remoteBranch: null,
+
+							pullAfterwards: {
 
 								branchName: refName.substring(remote.length + 1),
 
@@ -218,15 +222,41 @@ function checkoutBranchAction(view: GitGraphView, refName: string, remote: strin
 
 								createNewCommit: view.config.dialogDefaults.pullBranch.noFastForward,
 
-								squash: view.config.dialogDefaults.pullBranch.squash
+								squash: view.config.dialogDefaults.pullBranch.squash,
+
+								rebase: <boolean>values[0]
 
 							}
 
-							: null
+						}, strings.checkingOutBranchAndPulling);
 
-					}, canPullFromRemote ? strings.checkingOutBranchAndPulling : strings.checkingOutBranch);
+					});
 
-				}, target);
+				} else {
+
+					dialog.showTwoButtons(formatStr(strings.branchNameInUse, escapeHtml(newBranch)), strings.chooseAnotherBranchName, () => {
+
+						checkoutBranchAction(view, refName, remote, newBranch, target);
+
+					}, strings.checkoutExistingBranch, () => {
+
+						runAction({
+
+							command: 'checkoutBranch',
+
+							repo: view.currentRepo,
+
+							branchName: newBranch,
+
+							remoteBranch: null,
+
+							pullAfterwards: null
+
+						}, strings.checkingOutBranch);
+
+					}, target);
+
+				}
 
 			} else {
 

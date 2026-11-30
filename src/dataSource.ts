@@ -1595,14 +1595,17 @@ export class DataSource extends Disposable {
 	 * @param remote The name of the remote containing the remote branch.
 	 * @param createNewCommit Is `--no-ff` enabled if a merge is required.
 	 * @param squash Is `--squash` enabled if a merge is required.
+	 * @param rebase Is `--rebase` enabled instead of a merge pull.
 	 * @returns The ErrorInfo from the executed command.
 	 */
-	public pullBranch(repo: string, branchName: string, remote: string, createNewCommit: boolean, squash: boolean) {
+	public pullBranch(repo: string, branchName: string, remote: string, createNewCommit: boolean, squash: boolean, rebase: boolean = false) {
 		const unsafeArgs = DataSource.checkUnsafeGitArgs(['branchName', branchName, 'ref'], ['remote', remote, 'ref']);
 		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
 
-		const args = ['pull', remote, branchName], config = getConfig();
-		if (squash) {
+		const args = ['pull'], config = getConfig();
+		if (rebase) {
+			args.push('--rebase');
+		} else if (squash) {
 			args.push('--squash');
 		} else if (createNewCommit) {
 			args.push('--no-ff');
@@ -1610,8 +1613,9 @@ export class DataSource extends Disposable {
 		if (config.signCommits) {
 			args.push('-S');
 		}
+		args.push(remote, branchName);
 		return this.runGitCommand(args, repo).then((pullStatus) => {
-			return pullStatus === null && squash
+			return pullStatus === null && !rebase && squash
 				? this.commitSquashIfStagedChangesExist(repo, remote + '/' + branchName, MergeActionOn.Branch, config.squashPullMessageFormat, config.signCommits)
 				: pullStatus;
 		});

@@ -117,6 +117,7 @@ export interface RequestCheckoutBranch extends RepoRequest {
 		readonly remote: string;
 		readonly createNewCommit: boolean;
 		readonly squash: boolean;
+		readonly rebase?: boolean;
 	} | null; // NULL => Don't pull after checking out
 }
 export interface ResponseCheckoutBranch extends ResponseWithMultiErrorInfo {
@@ -709,6 +710,7 @@ export interface RequestPullBranch extends RepoRequest {
 	readonly remote: string;
 	readonly createNewCommit: boolean;
 	readonly squash: boolean;
+	readonly rebase?: boolean;
 }
 export interface ResponsePullBranch extends ResponseWithErrorInfo {
 	readonly command: 'pullBranch';
