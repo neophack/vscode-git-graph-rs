@@ -95,6 +95,7 @@ impl GraphOptions {
             commit_ordering: self.ordering,
             remotes,
             hide_remotes: self.hide_remotes.clone(),
+            hide_branches: Vec::new(),
             gerrit_refs: None,
             gerrit_show_change_refs: false,
             filter_paths: self.paths.clone(),
@@ -112,6 +113,7 @@ impl GraphOptions {
             show_remote_branches: self.show_remote_branches,
             show_remote_heads: self.show_remote_branches,
             hide_remotes: self.hide_remotes.clone(),
+            hide_branches: Vec::new(),
             show_change_refs: false,
         }
     }

@@ -111,6 +111,8 @@ pub struct RefReadOptions {
     pub show_remote_branches: bool,
     pub show_remote_heads: bool,
     pub hide_remotes: Vec<String>,
+    /// Branch name/glob patterns to hide locally and on all remotes.
+    pub hide_branches: Vec<String>,
     /// Show Gerrit change refs (below `changes/` on a remote) as remote branch refs.
     pub show_change_refs: bool,
 }
@@ -441,6 +443,7 @@ pub struct LogOptions {
     pub commit_ordering: CommitOrdering,
     pub remotes: Vec<String>,
     pub hide_remotes: Vec<String>,
+    pub hide_branches: Vec<String>,
     /// Gerrit change refs allowed into the graph; `None` disables the Gerrit integration.
     pub gerrit_refs: Option<Vec<String>>,
     pub gerrit_show_change_refs: bool,

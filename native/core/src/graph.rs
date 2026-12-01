@@ -87,6 +87,7 @@ pub fn load_commits(repo: &Repo, options: &LogOptions) -> Result<GitCommitData> 
         show_remote_branches: options.show_remote_branches && !options.defer_remote_refs,
         show_remote_heads: options.show_remote_heads,
         hide_remotes: options.hide_remotes.clone(),
+        hide_branches: options.hide_branches.clone(),
         show_change_refs: options.gerrit_show_change_refs,
     };
     // A failed ref scan is propagated (see `repo_info`), not served as an empty graph. The stash

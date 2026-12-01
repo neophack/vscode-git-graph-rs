@@ -146,6 +146,7 @@ export class CliBackend implements GitBackend {
 				showRemoteBranches: options.showRemoteBranches ?? true,
 				showRemoteHeads: options.showRemoteHeads ?? false,
 				hideRemotes: options.hideRemotes ?? [],
+				hideBranches: options.hideBranches ?? [],
 				showChangeRefs: options.gerritShowChangeRefs ?? false
 			});
 			const countPromise =
@@ -995,6 +996,8 @@ export class CliBackend implements GitBackend {
 		if (options.branches) {
 			args.push(...options.branches);
 		} else {
+			// Exclude hidden branches from the walk to match git.
+			for (const pattern of options.hideBranches ?? []) args.push(`--exclude=${pattern}`);
 			args.push('--branches');
 			if (options.showTags && options.showCommitsOnlyReferencedByTags) args.push('--tags');
 			if (options.includeCommitsMentionedByReflogs) args.push('--reflog');
@@ -1006,6 +1009,7 @@ export class CliBackend implements GitBackend {
 				// their refs before resolving the walk's tips): their commits must not appear in
 				// the graph unlabeled — the two backends have to draw the same commit set.
 				for (const remote of options.hideRemotes ?? []) args.push(`--exclude=${remote}/*`);
+				for (const pattern of options.hideBranches ?? []) args.push(`--exclude=*/${pattern}`);
 				args.push('--remotes');
 			}
 			args.push('HEAD');
@@ -1092,6 +1096,7 @@ export class CliBackend implements GitBackend {
 			showRemoteBranches?: boolean;
 			showRemoteHeads?: boolean;
 			hideRemotes?: ReadonlyArray<string>;
+			hideBranches?: ReadonlyArray<string>;
 			showChangeRefs?: boolean;
 		}
 	) {
@@ -1134,6 +1139,7 @@ export class CliBackend implements GitBackend {
 		const branches: string[] = [];
 		const tagNames: string[] = [];
 
+		const hiddenBranches = (options.hideBranches ?? []).map(wildmatchRegExp);
 		for (const line of local.split(EOL)) {
 			const separator = line.indexOf(' ');
 			if (separator === -1) continue;
@@ -1142,6 +1148,8 @@ export class CliBackend implements GitBackend {
 
 			if (ref.startsWith('refs/heads/')) {
 				const name = ref.slice(11);
+				// Never hide the checked-out branch (HEAD is always walked).
+				if (name !== branchHead && hiddenBranches.some((pattern) => pattern.test(name))) continue;
 				refData.heads.push({ hash, name });
 				branches.push(name);
 			} else if (ref.startsWith('refs/tags/')) {
@@ -1155,6 +1163,7 @@ export class CliBackend implements GitBackend {
 		}
 
 		const hidden = (options.hideRemotes ?? []).map((name) => `refs/remotes/${name}/`);
+		const hiddenRemoteBranches = (options.hideBranches ?? []).map((pattern) => wildmatchRegExp(`*/${pattern}`));
 		for (const line of remote.split(EOL)) {
 			const separator = line.indexOf(' ');
 			if (separator === -1) continue;
@@ -1165,6 +1174,7 @@ export class CliBackend implements GitBackend {
 			if (!options.showRemoteHeads && ref.endsWith('/HEAD')) continue;
 
 			const name = ref.slice(13);
+			if (hiddenRemoteBranches.some((pattern) => pattern.test(name))) continue;
 			// Only `tags/` directly below the remote's name marks a tag (see refs.rs): a branch
 			// pushed as `feature/tags/cleanup` also carries a `/tags/` further down.
 			const slash = name.indexOf('/');
@@ -1543,6 +1553,20 @@ const EMPTY_TREE_SHA256 = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939d
 
 function unique(values: ReadonlyArray<string>): string[] {
 	return Array.from(new Set(values));
+}
+
+/**
+ * Converts a branch glob pattern to a RegExp matching git's `--exclude` rules (`*` matches `/`).
+ * Escapes and `[:class:]` names are omitted because git branch names cannot contain `\`, `*`, `?`, or `[`.
+ */
+function wildmatchRegExp(pattern: string): RegExp {
+	const source = pattern.replace(/\*+|\?|\[!?[^\]]*\]|[$()+.^{|}\\[\]]/g, (token) => {
+		if (token[0] === '*') return '.*';
+		if (token === '?') return '.';
+		if (token.length > 1) return token.replace('[!', '[^');
+		return '\\' + token;
+	});
+	return new RegExp(`^${source}$`);
 }
 
 /** Remove the trailing blank lines of a message before showing it, as the original did. */

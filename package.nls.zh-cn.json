@@ -220,6 +220,7 @@
 	"config.git-graph-rs.repository.fetchAndPrune.description": "使用 Git Graph 视图控制栏上的\"拉取\"按钮从远程仓库拉取之前，删除远程上已不存在的远程跟踪引用。",
 	"config.git-graph-rs.repository.trackRemoteTags.description": "通过向仓库的 git 配置添加引用规格 '+refs/tags/*:refs/remotes/<remote>/tags/*'，在本地自动跟踪远程标签。警告：这会修改本地仓库的 git 配置。",
 	"config.git-graph-rs.repository.fetchAndPruneTags.description": "使用 Git Graph 视图控制栏上的\"拉取\"按钮从远程仓库拉取之前，删除远程上已不存在的本地标签。需要 Git >= 2.17.0，并且需启用\"仓库: 拉取并清理(Fetch And Prune)\"设置。注意：如果您在具有多个远程仓库的仓库中工作，不建议使用此设置（您可以通过 Git Graph 视图上仓库设置挂件中的\"拉取远程\"对话框针对特定远程清理标签）。",
+	"config.git-graph-rs.repository.hideBranches.markdownDescription": "显示所有分支时在 Git Graph 视图中隐藏的分支，这些分支也不会出现在\"分支\"下拉列表中（包括本地分支和所有远程上的同名分支）。每一项为分支名或 glob 模式，用法与 [git log --exclude](https://git-scm.com/docs/git-log#Documentation/git-log.txt---excludeltglob-patterngt) 相同（例如 `gh-pages` 或 `dependabot/*`）。检出的分支始终显示。默认值：[]（不隐藏任何分支）",
 	"config.git-graph-rs.repository.includeCommitsMentionedByReflogs.description": "在 Git Graph 视图中包含仅被引用日志(reflog)提及的提交（仅在显示所有分支时适用）。可以通过 Git Graph 视图的仓库设置挂件针对每个仓库进行覆盖。",
 	"config.git-graph-rs.repository.onLoad.scrollToHead.description": "自动将 Git Graph 视图滚动到以 HEAD 指向的提交为中心。仅当 HEAD 指向的提交位于 Git Graph 视图已加载的提交中时才会执行。",
 	"config.git-graph-rs.repository.onLoad.showCheckedOutBranch.description": "加载仓库时在 Git Graph 视图中显示检出的分支。此设置可与\"仓库 > 加载时: 显示指定分支\"配合使用。默认值：false（显示所有分支）",

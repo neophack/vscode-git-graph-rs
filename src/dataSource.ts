@@ -230,6 +230,7 @@ export class DataSource extends Disposable {
 			showRemoteBranches: showRemoteBranches && !deferRemoteRefs,
 			showRemoteHeads: getConfig().showRemoteHeads,
 			hideRemotes: hideRemotes,
+			hideBranches: getConfig().hideBranches,
 			showChangeRefs: false,
 			showStashes: showStashes
 		}).then((info) => <GitRepoInfo>{
@@ -597,6 +598,7 @@ export class DataSource extends Disposable {
 			commitOrdering: commitOrdering,
 			remotes: remotes,
 			hideRemotes: hideRemotes,
+			hideBranches: config.hideBranches,
 			gerritRefs: gerritRefs,
 			gerritShowChangeRefs: gerritShowChangeRefs,
 			// The filter arrives as one comma-separated string (see Config.commitPathFilter): it is

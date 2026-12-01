@@ -1535,6 +1535,7 @@ describe('graph options and ref shapes both backends must read alike', () => {
 	let root;
 	let repoDir;
 	let tip;
+	let pages;
 
 	before(async () => {
 		repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-graph-rs-options-'));
@@ -1573,6 +1574,11 @@ describe('graph options and ref shapes both backends must read alike', () => {
 		gitIn(['update-ref', 'refs/remotes/origin/main', tip]);
 		gitIn(['update-ref', 'refs/remotes/origin/feature/tags/cleanup', tip]);
 		gitIn(['update-ref', 'refs/remotes/origin/tags/v1', tip]);
+		// Orphan commit reachable only from `gh-pages` (local and remote).
+		pages = gitIn(['commit-tree', `${tip}^{tree}`, '-m', 'pages'], `${(tick += 60)} +0000`).trim();
+		gitIn(['update-ref', 'refs/heads/gh-pages', pages]);
+		gitIn(['update-ref', 'refs/remotes/origin/gh-pages', pages]);
+		gitIn(['update-ref', 'refs/remotes/origin/dependabot/npm/left-pad', tip]);
 
 		rust = new NativeBackend();
 		cli = new CliBackend();
@@ -1640,6 +1646,22 @@ describe('graph options and ref shapes both backends must read alike', () => {
 		]);
 		assert.deepEqual([...infoA.branches].sort(), [...infoB.branches].sort());
 		assert.ok(infoA.branches.includes('remotes/origin/feature/tags/cleanup'));
+	});
+
+	it('hides matching branches locally and on all remotes', async () => {
+		const hideBranches = ['gh-pages', 'dependabot/*'];
+		const [a, b] = await bothGraphs({ ...baseOptions, hideBranches });
+		assertSameCommits(a.commits, b.commits, 'getCommits (hideBranches)');
+		assert.ok(!a.commits.some((commit) => commit.hash === pages), 'gh-pages commit should be excluded from the graph');
+		const remotes = a.commits.find((commit) => commit.hash === tip).remotes.map((remote) => remote.name);
+		assert.deepEqual(remotes.sort(), ['origin/feature/tags/cleanup', 'origin/main']);
+
+		const [infoA, infoB] = await Promise.all([
+			rust.getRepoInfo(root, { showRemoteBranches: true, hideBranches }),
+			cli.getRepoInfo(root, { showRemoteBranches: true, hideBranches })
+		]);
+		assert.deepEqual([...infoA.branches].sort(), [...infoB.branches].sort());
+		assert.deepEqual(infoA.branches.filter((branch) => /gh-pages|dependabot/.test(branch)), []);
 	});
 });
 
