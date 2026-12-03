@@ -83,6 +83,8 @@ export interface RefReadOptions {
 	readonly showRemoteBranches?: boolean;
 	readonly showRemoteHeads?: boolean;
 	readonly hideRemotes?: ReadonlyArray<string>;
+	/** Branch name/glob patterns (matching `git log --exclude`) to hide locally and on all remotes. */
+	readonly hideBranches?: ReadonlyArray<string>;
 	/** Show Gerrit change refs as remote branch refs. */
 	readonly showChangeRefs?: boolean;
 	/** Only meaningful for `getRepoInfo`. */
@@ -193,6 +195,7 @@ export interface LogOptions {
 	commitOrdering?: CommitOrdering;
 	remotes?: ReadonlyArray<string>;
 	hideRemotes?: ReadonlyArray<string>;
+	hideBranches?: ReadonlyArray<string>;
 	/** The Gerrit change refs allowed into the graph; NULL disables the Gerrit integration. */
 	gerritRefs?: ReadonlyArray<string> | null;
 	gerritShowChangeRefs?: boolean;

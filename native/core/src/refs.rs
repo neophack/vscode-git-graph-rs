@@ -51,6 +51,10 @@ pub fn read_refs(repo: &Repo, options: &RefReadOptions) -> Result<RefSnapshot> {
             Some(name) => bstr_to_string(name),
             None => continue,
         };
+        // Never hide the checked-out branch
+        if branch_head.as_ref() != Some(&name) && is_hidden(&options.hide_branches, &name) {
+            continue;
+        }
         // Branches point straight at a commit, so the target is the hash: no object read needed.
         if let Some(hash) = direct_target(&reference) {
             ref_data.heads.push(GitRef {
@@ -140,6 +144,12 @@ fn read_remote_refs(
     // Refs that need peeling are collected and peeled at the end, so the common case — a
     // repository with no remote tag refs at all — pays nothing for them.
     let mut remote_tags_to_peel: Vec<(usize, String)> = Vec::new();
+    // Apply hidden branch patterns to every remote, mirroring `git log --exclude=*/<pattern>`.
+    let hide_branches: Vec<String> = options
+        .hide_branches
+        .iter()
+        .map(|pattern| format!("*/{pattern}"))
+        .collect();
 
     let platform = git.references().git_ctx("Could not read references")?;
     for mut reference in platform
@@ -157,6 +167,9 @@ fn read_remote_refs(
             .iter()
             .any(|remote| remote_ref.starts_with(&format!("{remote}/")))
         {
+            continue;
+        }
+        if is_hidden(&hide_branches, remote_ref) {
             continue;
         }
         if !options.show_remote_heads && remote_ref.ends_with("/HEAD") {
@@ -250,6 +263,17 @@ fn direct_target(reference: &gix::Reference<'_>) -> Option<String> {
         gix::refs::TargetRef::Object(id) => Some(id.to_string()),
         gix::refs::TargetRef::Symbolic(_) => None,
     }
+}
+
+/// Matches `name` against `patterns` using git's `--exclude` wildmatch rules (`*` matches `/`).
+fn is_hidden(patterns: &[String], name: &str) -> bool {
+    patterns.iter().any(|pattern| {
+        gix::glob::wildmatch(
+            pattern.as_str().into(),
+            name.into(),
+            gix::glob::wildmatch::Mode::empty(),
+        )
+    })
 }
 
 fn bstr_to_string(bytes: &[u8]) -> String {

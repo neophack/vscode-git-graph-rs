@@ -531,6 +531,14 @@ class Config {
 	}
 
 	/**
+	 * Get the value of the `git-graph-rs.repository.hideBranches` Extension Setting.
+	 */
+	get hideBranches(): string[] {
+		const patterns = this.config.get('repository.hideBranches', []);
+		return Array.isArray(patterns) ? patterns.filter((pattern) => typeof pattern === 'string') : [];
+	}
+
+	/**
 	 * Get the value of the `git-graph-rs.repository.includeCommitsMentionedByReflogs` Extension Setting.
 	 */
 	get includeCommitsMentionedByReflogs() {

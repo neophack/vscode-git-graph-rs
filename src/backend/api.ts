@@ -179,6 +179,7 @@ const DEFAULT_REF_OPTIONS: Required<RefReadOptions> = {
 	showRemoteBranches: true,
 	showRemoteHeads: false,
 	hideRemotes: [],
+	hideBranches: [],
 	showChangeRefs: false,
 	showStashes: true
 };

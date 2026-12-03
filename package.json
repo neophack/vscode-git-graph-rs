@@ -1258,6 +1258,14 @@
 					"default": false,
 					"description": "%config.git-graph-rs.repository.fetchAndPruneTags.description%"
 				},
+				"git-graph-rs.repository.hideBranches": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"default": [],
+					"markdownDescription": "%config.git-graph-rs.repository.hideBranches.markdownDescription%"
+				},
 				"git-graph-rs.repository.includeCommitsMentionedByReflogs": {
 					"type": "boolean",
 					"default": false,
