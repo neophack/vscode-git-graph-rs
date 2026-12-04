@@ -125,11 +125,12 @@ export function parseGitlabMergeRequests(body: any): PullRequestInfo[] {
 }
 
 function gitlabState(mr: any): PullRequestState {
-	// Merged/closed before the WIP flag, as in githubState: a closed WIP merge request keeps
-	// `work_in_progress: true`, and closed MRs must not be treated as still-active drafts.
+	// Merged/closed before the draft/WIP flag, as in githubState: modern GitLab (>= 14) uses
+	// `draft: true` while older instances used `work_in_progress: true`; a closed draft/WIP
+	// merge request must not be treated as still-active.
 	if (mr.state === 'merged') return 'merged';
 	if (mr.state === 'closed') return 'closed';
-	if (mr.work_in_progress === true) return 'draft';
+	if (mr.draft === true || mr.work_in_progress === true) return 'draft';
 	return 'open';
 }
 

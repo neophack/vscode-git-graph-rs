@@ -357,13 +357,15 @@ function rebaseAction(view: GitGraphView, obj: string, name: string, actionOn: G
 
 		{ type: DialogInputType.Checkbox, name: strings.ignoreDateCheckbox, value: view.config.dialogDefaults.rebase.ignoreDate, info: strings.ignoreDateInfo },
 
-		{ type: DialogInputType.Checkbox, name: strings.autosquashRebaseCheckbox, value: view.config.dialogDefaults.rebase.autosquash, info: strings.autosquashRebaseInfo }
+		{ type: DialogInputType.Checkbox, name: strings.autosquashRebaseCheckbox, value: view.config.dialogDefaults.rebase.autosquash, info: strings.autosquashRebaseInfo },
+
+		{ type: DialogInputType.Checkbox, name: strings.autostashRebaseCheckbox, value: false, info: strings.autostashRebaseInfo }
 
 	], strings.yesRebase, (values) => {
 
 		let interactive = <boolean>values[0];
 
-		runAction({ command: 'rebase', repo: view.currentRepo, obj: obj, actionOn: actionOn, ignoreDate: <boolean>values[1], interactive: interactive, autosquash: <boolean>values[2] }, interactive ? strings.launchingInteractiveRebase : formatStr(strings.rebasingOnActionOn, getRebaseActionOnName(actionOn)));
+		runAction({ command: 'rebase', repo: view.currentRepo, obj: obj, actionOn: actionOn, ignoreDate: <boolean>values[1], interactive: interactive, autosquash: <boolean>values[2], autostash: <boolean>values[3] }, interactive ? strings.launchingInteractiveRebase : formatStr(strings.rebasingOnActionOn, getRebaseActionOnName(actionOn)));
 
 	}, target);
 

@@ -29,6 +29,10 @@ function getPullRequestBadgeHtml(pr: GG.PullRequestInfo) {
 function showPullRequestDetails(view: GitGraphView, hash: string) {
 	const pr = view.pullRequestsByHead[hash];
 	if (pr === undefined) return;
+	const bodyHtml = pr.body !== ''
+		? (hasMarkdown(pr.body) ? '<div class="pr-body cdvMarkdownBody">' + renderMarkdown(pr.body) + '</div>' : '<div class="pr-body">' + escapeHtml(pr.body) + '</div>')
+		: '';
+	const targetCommit = view.commits.find((c) => c.heads.includes(pr.targetBranch));
 	dialog.showMessage(
 		'<div class="gg-dialog pr-dialog" data-number="' + pr.number + '">' +
 		'<div class="gg-head">' +
@@ -49,8 +53,26 @@ function showPullRequestDetails(view: GitGraphView, hash: string) {
 		'<div class="gg-score"><span class="gg-score-name">' + strings.prBranchesLabel + '</span><span class="gg-score-value">' + escapeHtml(pr.sourceBranch) + ' → ' + escapeHtml(pr.targetBranch) + '</span></div>' +
 		'<div class="gg-score"><span class="gg-score-name">' + strings.prHeadCommitLabel + '</span><span class="gg-score-value">' + escapeHtml(abbrevCommit(pr.headHash)) + '</span></div>' +
 		'</div>' +
-		(pr.body !== '' ? '<div class="gg-section">' + strings.prDescriptionSection + '</div><div class="pr-body">' + escapeHtml(pr.body) + '</div>' : '') +
+		'<div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;">' +
+		'<span class="roundedBtn prCheckoutBtn" role="button" tabindex="0">' + escapeHtml(strings.prCheckoutAction) + '</span>' +
+		(pr.url !== '' ? '<span class="roundedBtn prCopyUrlBtn" role="button" tabindex="0">' + escapeHtml(strings.prCopyUrlAction) + '</span>' : '') +
+		(targetCommit !== undefined ? '<span class="roundedBtn prCompareBtn" role="button" tabindex="0">' + escapeHtml(strings.prCompareAction) + '</span>' : '') +
+		'</div>' +
+		(bodyHtml !== '' ? '<div class="gg-section">' + strings.prDescriptionSection + '</div>' + bodyHtml : '') +
 		'</div>'
 	);
 	dialog.useCloseIcon();
+	dialog.onClick('.prCheckoutBtn', () => {
+		dialog.close();
+		runAction({ command: 'checkoutCommit', repo: view.currentRepo, commitHash: pr.headHash }, strings.checkingOutCommit);
+	});
+	dialog.onClick('.prCopyUrlBtn', () => {
+		sendMessage({ command: 'copyToClipboard', type: 'Pull Request URL', data: pr.url });
+	});
+	if (targetCommit !== undefined) {
+		dialog.onClick('.prCompareBtn', () => {
+			dialog.close();
+			view.openCompareTab(targetCommit.hash, pr.headHash);
+		});
+	}
 }

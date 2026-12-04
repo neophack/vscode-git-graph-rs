@@ -34,6 +34,57 @@
 	text-align:center;
 }
 
+.reflogControlsBar{
+	display:flex;
+	gap:8px;
+	align-items:center;
+	margin:0 4px 8px 4px;
+}
+.reflogRefLabel{
+	display:inline-flex;
+	align-items:center;
+	gap:4px;
+	white-space:nowrap;
+}
+#reflogRefSelect{
+	max-width:200px;
+	height:27px;
+	padding:3px 6px;
+	box-sizing:border-box;
+	outline-style:none;
+	background-color:var(--vscode-dropdown-background, var(--vscode-editorWidget-background));
+	border:1px solid var(--vscode-dropdown-border, rgba(128,128,128,0.5));
+	border-radius:4px;
+	color:var(--vscode-dropdown-foreground, var(--vscode-editorSuggestWidget-foreground));
+	font-family:var(--vscode-font-family);
+	font-size:13px;
+	line-height:17px;
+}
+#reflogRefSelect:focus{
+	border-color:var(--vscode-focusBorder);
+}
+#reflogFilterInput{
+	flex:1;
+	min-width:120px;
+	padding:4px 6px;
+	box-sizing:border-box;
+	outline-style:none;
+	background-color:rgba(128,128,128,0.1);
+	border:1px solid rgba(128,128,128,0.5);
+	border-radius:4px;
+	color:var(--vscode-editorSuggestWidget-foreground);
+	font-family:var(--vscode-font-family);
+	font-size:13px;
+	line-height:17px;
+}
+#reflogFilterInput:focus{
+	border-color:var(--vscode-focusBorder);
+}
+#reflogFilterInput::placeholder{
+	color:var(--vscode-editorSuggestWidget-foreground);
+	opacity:0.45;
+}
+
 #reflogClose{
 	position:absolute;
 	width:24px;

@@ -26,7 +26,7 @@ function getBranchContextMenuActions(view: GitGraphView, target: DialogTarget & 
 
 			onClick: () => {
 
-				const options = view.gitBranches.filter(b => b !== refName && !b.startsWith('remotes/')).map(b => ({ name: b, value: b }));
+				const options = view.gitBranches.filter(b => b !== refName).map(b => ({ name: b.startsWith('remotes/') ? b.substring(8) : b, value: b }));
 
 				if (options.length === 0) {
 
@@ -40,7 +40,9 @@ function getBranchContextMenuActions(view: GitGraphView, target: DialogTarget & 
 
 					let refCommitIndex = view.commits.findIndex(c => c.heads.includes(refName));
 
-					let compareCommitIndex = view.commits.findIndex(c => c.heads.includes(compareBranch));
+					let compareCommitIndex = compareBranch.startsWith('remotes/')
+						? view.commits.findIndex(c => c.remotes.some(r => 'remotes/' + r.name === compareBranch))
+						: view.commits.findIndex(c => c.heads.includes(compareBranch));
 
 					if (refCommitIndex > -1 && compareCommitIndex > -1) {
 
@@ -693,6 +695,38 @@ function getCommitContextMenuActions(view: GitGraphView, target: DialogTarget & 
 
 			}
 
+		},
+
+		{
+
+			title: strings.menuCopyCommitMessage,
+
+			visible: visibility.copySubject && hash !== UNCOMMITTED,
+
+			onClick: () => {
+
+				view.getCommitBody(hash, (body) => {
+
+					sendMessage({ command: 'copyToClipboard', type: 'Commit Message', data: body !== null ? body : commit.message });
+
+				});
+
+			}
+
+		},
+
+		{
+
+			title: strings.menuCreatePatch,
+
+			visible: hash !== UNCOMMITTED && commit.stash === null,
+
+			onClick: () => {
+
+				runAction({ command: 'createPatch', repo: view.currentRepo, commitHash: hash }, strings.creatingPatch);
+
+			}
+
 		}
 
 	], [
@@ -724,6 +758,18 @@ function getCommitContextMenuActions(view: GitGraphView, target: DialogTarget & 
 				if (compareSourceHash === null) return;
 
 				view.openCompareTab(hash, compareSourceHash);
+
+			}
+
+		}, {
+
+			title: strings.menuCompareWithWorkingTree,
+
+			visible: hash !== UNCOMMITTED,
+
+			onClick: () => {
+
+				view.openCompareTab(hash, UNCOMMITTED);
 
 			}
 
@@ -851,6 +897,14 @@ function getRemoteBranchContextMenuActions(view: GitGraphView, remote: string, t
 
 		}, {
 
+			title: strings.menuRebaseOnRemoteBranch + ELLIPSIS,
+
+			visible: visibility.merge,
+
+			onClick: () => rebaseAction(view, refName, refName, GG.RebaseActionOn.Branch, target)
+
+		}, {
+
 			title: strings.menuPullIntoCurrentBranch + ELLIPSIS,
 
 			visible: visibility.pull && remote !== '',
@@ -861,11 +915,13 @@ function getRemoteBranchContextMenuActions(view: GitGraphView, remote: string, t
 
 					{ type: DialogInputType.Checkbox, name: strings.noFastForwardCheckbox, value: view.config.dialogDefaults.pullBranch.noFastForward },
 
-					{ type: DialogInputType.Checkbox, name: strings.squashCommitsCheckbox, value: view.config.dialogDefaults.pullBranch.squash, info: strings.squashRemoteBranchInfo }
+					{ type: DialogInputType.Checkbox, name: strings.squashCommitsCheckbox, value: view.config.dialogDefaults.pullBranch.squash, info: strings.squashRemoteBranchInfo },
+
+					{ type: DialogInputType.Checkbox, name: strings.pullRebaseCheckbox, value: false, info: strings.pullRebaseInfo }
 
 				], strings.yesPull, (values) => {
 
-					runAction({ command: 'pullBranch', repo: view.currentRepo, branchName: branchName, remote: remote, createNewCommit: <boolean>values[0], squash: <boolean>values[1] }, strings.pullingBranch);
+					runAction({ command: 'pullBranch', repo: view.currentRepo, branchName: branchName, remote: remote, createNewCommit: <boolean>values[0], squash: <boolean>values[1], rebase: <boolean>values[2] }, strings.pullingBranch);
 
 				}, target);
 
@@ -1079,6 +1135,22 @@ function getStashContextMenuActions(view: GitGraphView, target: DialogTarget & R
 
 			}
 
+		}, {
+
+			title: strings.menuClearAllStashes + ELLIPSIS,
+
+			visible: visibility.drop,
+
+			onClick: () => {
+
+				dialog.showConfirmation(strings.clearAllStashesConfirm, strings.yesClearAllStashes, () => {
+
+					runAction({ command: 'clearStashes', repo: view.currentRepo }, strings.clearingAllStashes);
+
+				}, target);
+
+			}
+
 		}
 
 	], [
@@ -1121,6 +1193,26 @@ function getTagContextMenuActions(view: GitGraphView, isAnnotated: boolean, targ
 	return [[
 
 		{
+
+			title: strings.menuCheckoutTag,
+
+			visible: true,
+
+			onClick: () => {
+
+				runAction({ command: 'checkoutCommit', repo: view.currentRepo, commitHash: hash }, strings.checkingOutCommit);
+
+			}
+
+		}, {
+
+			title: strings.menuCreateBranchAtTag + ELLIPSIS,
+
+			visible: true,
+
+			onClick: () => createBranchAction(view, hash, '', view.config.dialogDefaults.createBranch.checkout, target)
+
+		}, {
 
 			title: strings.menuViewDetails,
 
@@ -1228,6 +1320,36 @@ function getTagContextMenuActions(view: GitGraphView, isAnnotated: boolean, targ
 
 			}
 
+		}, {
+
+			title: strings.menuPushAllTags + ELLIPSIS,
+
+			visible: visibility.push && view.gitRemotes.length > 0,
+
+			onClick: () => {
+
+				if (view.gitRemotes.length === 1) {
+
+					dialog.showConfirmation(formatStr(strings.pushAllTagsConfirm, escapeHtml(view.gitRemotes[0])), strings.yesPush, () => {
+
+						runAction({ command: 'pushAllTags', repo: view.currentRepo, remote: view.gitRemotes[0] }, strings.pushingAllTags);
+
+					}, target);
+
+				} else {
+
+					const options = view.gitRemotes.map((remote) => ({ name: remote, value: remote }));
+
+					dialog.showSelect(strings.menuPushAllTags, view.getPushRemote(), options, strings.yesPush, (remote) => {
+
+						runAction({ command: 'pushAllTags', repo: view.currentRepo, remote: remote }, strings.pushingAllTags);
+
+					}, target);
+
+				}
+
+			}
+
 		}
 
 	], [
@@ -1273,6 +1395,40 @@ function getUncommittedChangesContextMenuActions(view: GitGraphView, target: Dia
 
 		{
 
+			title: strings.menuStageAndCommit + ELLIPSIS,
+
+			visible: true,
+
+			onClick: () => {
+
+				dialog.showForm(strings.stageAndCommitTitle, [
+
+					{ type: DialogInputType.Textarea, lines: 4, name: strings.commitMessageInput, default: '', placeholder: strings.commitMessagePlaceholder },
+
+					{ type: DialogInputType.Checkbox, name: strings.stageAllCheckbox, value: true },
+
+					{ type: DialogInputType.Checkbox, name: strings.amendCommitCheckbox, value: false }
+
+				], strings.menuStageAndCommit, (values) => {
+
+					const message = (<string>values[0]).trim();
+
+					if (message === '') {
+
+						dialog.showError(strings.commitMessageEmptyError, null, null, null);
+
+						return;
+
+					}
+
+					runAction({ command: 'stageAndCommit', repo: view.currentRepo, message: message, stageAll: <boolean>values[1], amend: <boolean>values[2] }, strings.committingChanges);
+
+				}, target);
+
+			}
+
+		}, {
+
 			title: strings.menuStashUncommitted + ELLIPSIS,
 
 			visible: visibility.stash,
@@ -1283,11 +1439,13 @@ function getUncommittedChangesContextMenuActions(view: GitGraphView, target: Dia
 
 					{ type: DialogInputType.Text, name: strings.messageInput, default: '', placeholder: strings.optionalPlaceholder },
 
-					{ type: DialogInputType.Checkbox, name: strings.includeUntrackedCheckbox, value: view.config.dialogDefaults.stashUncommittedChanges.includeUntracked, info: strings.includeUntrackedInfo }
+					{ type: DialogInputType.Checkbox, name: strings.includeUntrackedCheckbox, value: view.config.dialogDefaults.stashUncommittedChanges.includeUntracked, info: strings.includeUntrackedInfo },
+
+					{ type: DialogInputType.Checkbox, name: strings.stashStagedOnlyCheckbox, value: false, info: strings.stashStagedOnlyInfo }
 
 				], strings.yesStash, (values) => {
 
-					runAction({ command: 'pushStash', repo: view.currentRepo, message: <string>values[0], includeUntracked: <boolean>values[1] }, strings.stashingUncommitted);
+					runAction({ command: 'pushStash', repo: view.currentRepo, message: <string>values[0], includeUntracked: <boolean>values[1], staged: <boolean>values[2] }, strings.stashingUncommitted);
 
 				}, target);
 
@@ -1340,6 +1498,18 @@ function getUncommittedChangesContextMenuActions(view: GitGraphView, target: Dia
 	], [
 
 		{
+
+			title: strings.menuUpdateSubmodules,
+
+			visible: true,
+
+			onClick: () => {
+
+				runAction({ command: 'updateSubmodules', repo: view.currentRepo }, strings.updatingSubmodules);
+
+			}
+
+		}, {
 
 			title: strings.menuOpenSourceControlView,
 

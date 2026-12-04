@@ -1921,3 +1921,43 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light){
 	padding:3px 12px;
 	border-radius:3px;
 }
+.conflictBannerFileLink{
+	cursor:pointer;
+	text-decoration:underline;
+}
+.conflictBannerFileLink:hover{
+	opacity:0.85;
+}
+#cdvFilesFilterBar{
+	display:flex;
+	align-items:center;
+	gap:6px;
+	padding:4px 8px 6px 8px;
+}
+#cdvFilesFilter{
+	flex:1;
+	min-width:0;
+	padding:2px 6px;
+	font-size:12px;
+	color:var(--vscode-input-foreground);
+	background:var(--vscode-input-background);
+	border:1px solid var(--vscode-input-border, rgba(128,128,128,0.35));
+	border-radius:3px;
+	outline:none;
+}
+#cdvFilesFilter:focus{
+	border-color:var(--vscode-focusBorder);
+}
+#cdvFilesFilterCount{
+	font-size:11px;
+	opacity:0.75;
+	white-space:nowrap;
+}
+.mdTaskItem{
+	list-style:none;
+	margin-left:-16px;
+}
+.mdTaskCheckbox{
+	margin-right:4px;
+	vertical-align:middle;
+}

@@ -37,7 +37,7 @@ export class RepoManager extends Disposable {
 	private repos: GitRepoSet;
 	private ignoredRepos: string[];
 	private maxDepthOfRepoSearch: number;
-	private readonly pinsWriteInFlight: Set<string> = new Set(); // repos whose pinned branches/commits are currently being persisted to the External Configuration File
+	private readonly pinsWriteInFlight: Map<string, number> = new Map(); // per-repo refcount of pin writes currently being persisted to the External Configuration File
 
 	private readonly folderWatchers: { [workspace: string]: vscode.FileSystemWatcher } = {};
 	private readonly configWatcher: vscode.FileSystemWatcher;
@@ -474,21 +474,30 @@ export class RepoManager extends Disposable {
 	 * Persist the pinned commits and branches of a repository to its External Configuration File (`.vscode/git-graph-rs.json`).
 	 * @param repo The path of the repository.
 	 */
+	private releasePinsWriteInFlight(repo: string) {
+		const remaining = (this.pinsWriteInFlight.get(repo) ?? 0) - 1;
+		if (remaining <= 0) {
+			this.pinsWriteInFlight.delete(repo);
+		} else {
+			this.pinsWriteInFlight.set(repo, remaining);
+		}
+	}
+
 	private writeRepoPins(repo: string) {
 		const state = this.repos[repo];
 		if (state === undefined) {
 			return;
 		}
-		this.pinsWriteInFlight.add(repo);
+		this.pinsWriteInFlight.set(repo, (this.pinsWriteInFlight.get(repo) ?? 0) + 1);
 		readExternalConfigFile(repo).then((file) => {
 			if (!this.isKnownRepo(repo) || this.repos[repo] !== state) {
-				this.pinsWriteInFlight.delete(repo);
+				this.releasePinsWriteInFlight(repo);
 				return;
 			}
 			const contents: ExternalRepoConfig.File = file !== null ? Object.assign({}, file) : {};
 			contents.pinnedBranches = state.pinnedBranches;
 			contents.pinnedCommits = state.pinnedCommits;
-			writeExternalConfigFile(repo, contents).catch(showErrorMessage).then(() => this.pinsWriteInFlight.delete(repo));
+			writeExternalConfigFile(repo, contents).catch(showErrorMessage).then(() => this.releasePinsWriteInFlight(repo));
 		});
 	}
 

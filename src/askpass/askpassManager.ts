@@ -44,11 +44,11 @@ export class AskpassManager extends Disposable {
 			// cannot connect and every credential prompt would fail with git's raw error
 			this.server.on('error', (err) => {
 				this.enabled = false;
-				logger?.logError('Askpass IPC server error (' + this.ipcHandlePath + '): ' + errorMessage(err));
+				logger?.logError?.('Askpass IPC server error (' + this.ipcHandlePath + '): ' + errorMessage(err));
 			});
 		} catch (err) {
 			this.enabled = false;
-			logger?.logError('Failed to start Askpass IPC server (' + this.ipcHandlePath + '): ' + errorMessage(err));
+			logger?.logError?.('Failed to start Askpass IPC server (' + this.ipcHandlePath + '): ' + errorMessage(err));
 		}
 		this.ensureScriptExecutable(path.join(__dirname, 'askpass.sh'), logger);
 		this.ensureScriptExecutable(path.join(__dirname, 'askpass-empty.sh'), logger);

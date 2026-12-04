@@ -4,19 +4,21 @@ import * as vscode from 'vscode';
 import { Logger } from './logger';
 import { getPathFromStr, getPathFromUri } from './utils/paths';
 
-const FILE_CHANGE_REGEX = /(^\.git\/(config|index|packed-refs|HEAD|refs\/stash|refs\/heads\/.*|refs\/remotes\/.*|refs\/tags\/.*)$)|(^(?!\.git).*$)|(^\.git[^\/]+$)/;
+const FILE_CHANGE_REGEX = /(^\.git\/(config|index|packed-refs|HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_LOG|rebase-merge\/.*|rebase-apply\/.*|reftable\/.*|refs\/stash|refs\/heads\/.*|refs\/remotes\/.*|refs\/tags\/.*|refs\/replace\/.*)$)|(^(?!\.git).*$)|(^\.git[^\/]+$)/;
 
 /**
- * Paths whose modification can change the commit graph itself (the checked-out branch, any ref, or
- * the config Git reads when walking it). Everything else matching `FILE_CHANGE_REGEX` - working
- * tree files, `.git/index`, top-level `.git*` files - only affects the "Uncommitted Changes"
- * count, which is computed per refresh outside the commit cache; clearing that cache for them
- * would force the staged reload whose intermediate response strips the remote refs (the pill
- * flicker / double shape change this classification exists to prevent). `packed-refs` is included
- * because a ref stored in it is updated by rewriting the whole file (e.g. by `git pack-refs` or
- * some fetches), so its modification can move refs just like a loose ref file does.
+ * Paths whose modification can change the commit graph itself (the checked-out branch, any ref,
+ * reftable updates, in-progress operation markers, or the config Git reads when walking it).
+ * Everything else matching `FILE_CHANGE_REGEX` - working tree files, `.git/index`, top-level
+ * `.git*` files - only affects the "Uncommitted Changes" count, which is computed per refresh
+ * outside the commit cache; clearing that cache for them would force the staged reload whose
+ * intermediate response strips the remote refs (the pill flicker / double shape change this
+ * classification exists to prevent). `packed-refs` and `reftable/*` are included because refs
+ * stored there are updated in place without touching loose ref files, and operation markers
+ * (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge/*`, `rebase-apply/*`) are
+ * included so external conflict starts/aborts refresh the conflict banner and graph state.
  */
-const COMMITS_AFFECTED_REGEX = /^\.git\/(config|HEAD|packed-refs|refs\/.*)$/;
+const COMMITS_AFFECTED_REGEX = /^\.git\/(config|HEAD|packed-refs|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_LOG|rebase-merge\/.*|rebase-apply\/.*|reftable\/.*|refs\/.*)$/;
 
 /**
  * Watches a Git repository for file events.
@@ -121,6 +123,7 @@ export class RepoFileWatcher {
 			this.fsWatcherCommonGit.dispose();
 			this.fsWatcherCommonGit = null;
 		}
+		this.repo = null;
 		this.externalGitDir = null;
 		this.commonGitDir = null;
 		if (this.refreshTimeout !== null) {
@@ -130,6 +133,13 @@ export class RepoFileWatcher {
 		}
 		this.pendingCommitsAffected = false;
 		this.pendingRefreshWhileMuted = false;
+	}
+
+	/**
+	 * Whether file events are currently muted (i.e. one or more Git Graph actions are in flight).
+	 */
+	public isMuted(): boolean {
+		return this.muteCount > 0;
 	}
 
 	/**
@@ -171,7 +181,7 @@ export class RepoFileWatcher {
 		} else if (this.commonGitDir !== null && pathStartsWith(fullPath, this.commonGitDir + '/')) {
 			const commonRel = fullPath.substring(this.commonGitDir.length + 1);
 			// Only shared metadata lives in commondir; per-worktree files like HEAD/index belong to the main worktree.
-			if (commonRel !== 'config' && commonRel !== 'packed-refs' && !commonRel.startsWith('refs/')) return;
+			if (commonRel !== 'config' && commonRel !== 'packed-refs' && !commonRel.startsWith('refs/') && !commonRel.startsWith('reftable/')) return;
 			relativePath = '.git/' + commonRel;
 		} else if (pathStartsWith(fullPath, this.repo + '/')) {
 			relativePath = fullPath.substring(this.repo.length + 1);

@@ -49,6 +49,7 @@ import {
 	archive,
 	copyFilePathToClipboard,
 	copyToClipboard,
+	createPatch,
 	createPullRequest,
 	openExtensionSettings,
 	openExternalUrl,
@@ -334,7 +335,8 @@ export class GitGraphView extends Disposable {
 	 * visibly vanish from the rendered graph until the follow-up response restored them a moment
 	 * later, so every watcher refresh (e.g. each file save) flickered the view.
 	 */
-	private viewHasCommits: boolean = false;
+	/** Repository whose commits the webview is currently rendering (NULL while empty). Keyed by repo path so switching repos never races between loadRepoInfo and loadCommits. */
+	private viewCommitsRepo: string | null = null;
 
 	/**
 	 * The interface language of the configuration last delivered to the webview (embedded in the
@@ -364,8 +366,12 @@ export class GitGraphView extends Disposable {
 	 */
 	private static readonly ORPHANED_TAB_STARTUP_GRACE_MS = 5000;
 	private backgroundRefreshTimer: NodeJS.Timeout | null = null;
+	/** Prevents overlapping background poll ticks on slow repositories. */
+	private backgroundCheckInFlight: boolean = false;
 	/** The last repository signature the background poll observed (NULL => record a baseline first). */
 	private lastRepoSignature: string | null = null;
+	/** Per-repository promise chain serialising mutating Git actions so concurrent writes never race on `.git/index.lock` or `.git/HEAD.lock`. */
+	private readonly repoMutationChains: Map<string, Promise<void>> = new Map();
 
 	/**
 	 * Gates the "Uncommitted Changes" count delivered to the webview (see
@@ -413,11 +419,11 @@ export class GitGraphView extends Disposable {
 	 */
 	private static readonly REPO_MUTATING_COMMANDS: ReadonlySet<string> = new Set([
 		'abortOperation', 'addRemote', 'addTag', 'applyStash', 'branchFromStash', 'checkoutBranch', 'checkoutCommit', 'cherrypickCommit',
-		'cleanUntrackedFiles', 'commitFixup', 'commitSquash', 'continueOperation', 'createBranch', 'createPullRequest', 'deleteBranch', 'deleteRemote', 'deleteRemoteBranch',
-		'deleteTag', 'dropCommit', 'dropStash', 'editRemote', 'editUserDetails', 'fetch', 'fetchIntoLocalBranch', 'gerritSetFetchRefs', 'merge',
-		'popStash', 'pruneRemote', 'pullBranch', 'pushBranch', 'pushStash', 'pushTag', 'rebase', 'renameBranch',
-		'resetFileToRevision', 'resetToCommit', 'revertCommit', 'editCommitMessage', 'undoLastCommit',
-		'worktreeAdd', 'worktreeRemove', 'worktreePrune'
+		'cleanUntrackedFiles', 'clearStashes', 'commitFixup', 'commitSquash', 'continueOperation', 'createBranch', 'createPullRequest', 'deleteBranch', 'deleteRemote', 'deleteRemoteBranch',
+		'deleteTag', 'deleteUserDetails', 'dropCommit', 'dropStash', 'editRemote', 'editUserDetails', 'fetch', 'fetchIntoLocalBranch', 'gerritSetFetchRefs', 'merge',
+		'popStash', 'pruneRemote', 'pullBranch', 'pushAllTags', 'pushBranch', 'pushStash', 'pushTag', 'rebase', 'renameBranch',
+		'resetFileToRevision', 'resetToCommit', 'revertCommit', 'editCommitMessage', 'skipOperation', 'stageAndCommit', 'undoLastCommit', 'updateSubmodules',
+		'worktreeAdd', 'worktreeLock', 'worktreeUnlock', 'worktreeRemove', 'worktreePrune'
 	]);
 
 	/**
@@ -734,8 +740,12 @@ export class GitGraphView extends Disposable {
 			// the next show's soft refresh serves the already-invalidated cache fresh.
 			this.sendMessage({ command: 'refresh' });
 		}, () => {
-			// The repository's Git config changed: drop the cached config data so the next load is fresh
-			this.dataSource.invalidateConfigCache(this.repoFileWatcher.getRepo());
+			// The repository's Git config changed externally: release the engine's warm handle
+			// (which froze `.git/config` at open time) and drop the cached config data.
+			const watchedRepo = this.repoFileWatcher.getRepo();
+			if (watchedRepo !== null) {
+				this.dataSource.closeRepository(watchedRepo);
+			}
 		});
 
 		// Poll the repository for changes the file watcher may have missed
@@ -830,21 +840,45 @@ export class GitGraphView extends Disposable {
 	 * @param msg The message that was received.
 	 */
 	private async respondToMessage(msg: RequestMessage) {
-		this.repoFileWatcher.mute();
+		const isMutating = GitGraphView.REPO_MUTATING_COMMANDS.has(msg.command);
+		const mutationRepo = isMutating && 'repo' in msg && typeof (msg as { repo?: unknown }).repo === 'string'
+			? (msg as { repo: string }).repo
+			: null;
 
+		const execute = async () => {
+			this.repoFileWatcher.mute();
+
+			try {
+				await this.handleMessage(msg);
+			} catch (error) {
+				this.logger.logError('Failed to handle "' + msg.command + '" message: ' + error);
+				showErrorMessage(t('actionHandlingError'));
+			} finally {
+				this.repoFileWatcher.unmute();
+				if (isMutating) {
+					// The handler ran with the RepoFileWatcher muted, so any repository change it made
+					// bypassed the watcher-based cache invalidation. Drop the cached commit data even
+					// when the action failed: a partially completed action (e.g. a conflicted merge)
+					// may still have moved refs, and the cost of re-running Git once is negligible.
+					this.commitCache.clear();
+				}
+			}
+		};
+
+		if (mutationRepo === null) {
+			return execute();
+		}
+
+		// Serialise mutating Git commands per repository so rapid or overlapping actions never
+		// collide on `.git/index.lock`, `.git/HEAD.lock`, or in-progress rebase directories.
+		const previous = this.repoMutationChains.get(mutationRepo) ?? Promise.resolve();
+		const next = previous.catch(() => { }).then(execute);
+		this.repoMutationChains.set(mutationRepo, next);
 		try {
-			await this.handleMessage(msg);
-		} catch (error) {
-			this.logger.logError('Failed to handle "' + msg.command + '" message: ' + error);
-			showErrorMessage(t('actionHandlingError'));
+			await next;
 		} finally {
-			this.repoFileWatcher.unmute();
-			if (GitGraphView.REPO_MUTATING_COMMANDS.has(msg.command)) {
-				// The handler ran with the RepoFileWatcher muted, so any repository change it made
-				// bypassed the watcher-based cache invalidation. Drop the cached commit data even
-				// when the action failed: a partially completed action (e.g. a conflicted merge)
-				// may still have moved refs, and the cost of re-running Git once is negligible.
-				this.commitCache.clear();
+			if (this.repoMutationChains.get(mutationRepo) === next) {
+				this.repoMutationChains.delete(mutationRepo);
 			}
 		}
 	}
@@ -879,6 +913,12 @@ export class GitGraphView extends Disposable {
 				this.sendMessage({
 					command: 'abortOperation',
 					error: await this.dataSource.abortOperation(msg.repo, msg.type)
+				});
+				break;
+			case 'skipOperation':
+				this.sendMessage({
+					command: 'skipOperation',
+					error: await this.dataSource.skipOperation(msg.repo, msg.type)
 				});
 				break;
 			case 'addRemote':
@@ -988,9 +1028,31 @@ export class GitGraphView extends Disposable {
 			case 'worktreeAdd':
 				this.sendMessage({
 					command: 'worktreeAdd',
-					error: await this.dataSource.addWorktree(msg.repo, msg.path, msg.branch, msg.newBranch)
+					error: await this.dataSource.addWorktree(msg.repo, msg.path, msg.branch, msg.newBranch, msg.detach === true)
 				});
 				break;
+			case 'worktreeLock':
+				this.sendMessage({
+					command: 'worktreeLock',
+					error: await this.dataSource.lockWorktree(msg.repo, msg.path, msg.reason)
+				});
+				break;
+			case 'worktreeUnlock':
+				this.sendMessage({
+					command: 'worktreeUnlock',
+					error: await this.dataSource.unlockWorktree(msg.repo, msg.path)
+				});
+				break;
+			case 'worktreeOpen': {
+				let openErr: ErrorInfo = null;
+				try {
+					await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(msg.path), true);
+				} catch (e) {
+					openErr = e instanceof Error ? e.message : String(e);
+				}
+				this.sendMessage({ command: 'worktreeOpen', error: openErr });
+				break;
+			}
 			case 'worktreeRemove':
 				this.sendMessage({
 					command: 'worktreeRemove',
@@ -1001,6 +1063,36 @@ export class GitGraphView extends Disposable {
 				this.sendMessage({
 					command: 'worktreePrune',
 					error: await this.dataSource.pruneWorktrees(msg.repo)
+				});
+				break;
+			case 'clearStashes':
+				this.sendMessage({
+					command: 'clearStashes',
+					error: await this.dataSource.clearStashes(msg.repo)
+				});
+				break;
+			case 'createPatch':
+				this.sendMessage({
+					command: 'createPatch',
+					error: await createPatch(msg.repo, msg.commitHash, this.dataSource)
+				});
+				break;
+			case 'stageAndCommit':
+				this.sendMessage({
+					command: 'stageAndCommit',
+					error: await this.dataSource.stageAndCommit(msg.repo, msg.message, msg.stageAll, msg.amend === true)
+				});
+				break;
+			case 'updateSubmodules':
+				this.sendMessage({
+					command: 'updateSubmodules',
+					error: await this.dataSource.updateSubmodules(msg.repo)
+				});
+				break;
+			case 'pushAllTags':
+				this.sendMessage({
+					command: 'pushAllTags',
+					error: await this.dataSource.pushAllTags(msg.repo, msg.remote)
 				});
 				break;
 			case 'reflog': {
@@ -1247,15 +1339,17 @@ export class GitGraphView extends Disposable {
 				// Remote-tracking refs dominate the ref scan on repositories with many of them (a
 				// Gerrit one above all), so the first response is sent WITHOUT them: the local
 				// branch and tag pills render immediately, and the complete ref set follows
-				// asynchronously (see `sendRemoteRefsFollowUp`). Only while the view is EMPTY: once
-				// the view renders commits, a stripped response would regress it (see `viewHasCommits`).
-				const deferRemoteRefs = msg.showRemoteBranches && !this.viewHasCommits;
+				// asynchronously (see `sendRemoteRefsFollowUp`). Only while the view is EMPTY for
+				// this repository: once it renders commits for `msg.repo`, a stripped response would
+				// regress it.
+				const deferRemoteRefs = msg.showRemoteBranches && this.viewCommitsRepo !== msg.repo;
 				// A hard refresh (e.g. the Refresh button) must observe fresh repository state even if
 				// the commit cache is still warm (e.g. a watcher event swallowed by the watcher's
 				// post-action suppression window): bypass the commit cache
 				if (!msg.gerritFetchRefs) {
 					// Gerrit integration disabled for this repository: load the commits without any Gerrit data
 					const commitData = await this.getCommitsCached(msg, null, true, msg.hard, deferRemoteRefs);
+					if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) break;
 					this.sendMessage({
 						command: 'loadCommits',
 						refreshId: msg.refreshId,
@@ -1264,7 +1358,7 @@ export class GitGraphView extends Disposable {
 						uncommittedPending: true,
 						...commitData
 					});
-					if (commitData.commits.length > 0) this.viewHasCommits = true;
+					if (commitData.commits.length > 0) this.viewCommitsRepo = msg.repo;
 					this.logger.log('Loaded ' + commitData.commits.length + ' commits in ' + (Date.now() - startTime) + ' ms');
 					// runs asynchronously (never awaited): the remote refs first, then the "Uncommitted Changes" status on top of the complete data
 					void this.sendRemoteRefsFollowUp(msg, null, commitData, null, true, msg.hard).then((complete) => this.sendUncommittedChangesFollowUp(msg, complete));
@@ -1272,6 +1366,7 @@ export class GitGraphView extends Disposable {
 					&& this.gerritCache.get(msg.repo)!.fetchLimit === this.gerritFetchLimitOf(msg)) {
 					// The Gerrit data is already cached (under the requested fetch limit): serve it instantly from the cache
 					const page = await this.loadGerritPage(msg, this.gerritCache.get(msg.repo)!, null, null, deferRemoteRefs);
+					if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) break;
 					const commitData = page.commitData;
 					this.sendMessage({
 						command: 'loadCommits',
@@ -1281,7 +1376,7 @@ export class GitGraphView extends Disposable {
 						uncommittedPending: true,
 						...commitData
 					});
-					if (commitData.commits.length > 0) this.viewHasCommits = true;
+					if (commitData.commits.length > 0) this.viewCommitsRepo = msg.repo;
 					this.logger.log('Loaded ' + commitData.commits.length + ' commits in ' + (Date.now() - startTime) + ' ms');
 					// runs asynchronously (never awaited): the remote refs first, then the "Uncommitted Changes" status on top of the complete data
 					void this.sendRemoteRefsFollowUp(msg, page.refs, commitData, page.states, true, msg.hard).then((complete) => this.sendUncommittedChangesFollowUp(msg, complete, page.states));
@@ -1302,6 +1397,7 @@ export class GitGraphView extends Disposable {
 					const staleRefs = stalePage !== null ? stalePage.refs : null;
 					const staleStates = stalePage !== null ? stalePage.states : null;
 					const commitData = stalePage !== null ? stalePage.commitData : await this.getCommitsCached(msg, null, true, msg.hard, deferRemoteRefs);
+					if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) break;
 					this.sendMessage({
 						command: 'loadCommits',
 						refreshId: msg.refreshId,
@@ -1311,7 +1407,7 @@ export class GitGraphView extends Disposable {
 						uncommittedPending: true,
 						...commitData
 					});
-					if (commitData.commits.length > 0) this.viewHasCommits = true;
+					if (commitData.commits.length > 0) this.viewCommitsRepo = msg.repo;
 					// runs asynchronously (never awaited): the remote refs, then the Gerrit pipeline
 					// on top of the complete data, then the "Uncommitted Changes" status last (on
 					// the commit data the Gerrit stages actually rendered, which may be fresher)
@@ -1358,38 +1454,39 @@ export class GitGraphView extends Disposable {
 				this.sendMessage(await this.gerritSetFetchRefs(msg));
 				break;
 			}
-			case 'loadConfig':
-				// The id rides the response back: the webview drops a response whose request was
-				// superseded by a newer one, so a slow pre-change read can never overwrite the
-				// fresh configuration a later request already applied (the loadRepoInfo/loadCommits
-				// responses carry the same guard).
+			case 'loadConfig': {
+				// The id rides the response back: drop superseded responses on the host side too,
+				// so a slow pre-change read never races a newer request.
 				this.loadConfigRefreshId = msg.refreshId;
+				const configData = await this.dataSource.getConfig(msg.repo, msg.remotes);
+				if (this.isDisposed() || this.loadConfigRefreshId !== msg.refreshId) break;
 				this.sendMessage({
 					command: 'loadConfig',
 					repo: msg.repo,
 					refreshId: msg.refreshId,
-					...await this.dataSource.getConfig(msg.repo, msg.remotes)
+					...configData
 				});
 				break;
+			}
 			case 'loadRepoInfo': {
 				this.loadRepoInfoRefreshId = msg.refreshId;
 				const startTime = Date.now();
 				// The remote-tracking refs are NOT scanned for this response while the view is
-				// EMPTY (see `viewHasCommits`): the branch dropdown starts local-only, and the
-				// complete list rides along the follow-up `loadCommits` response that carries the
-				// remote pills — the branch list and the pills come from the same ref scan, so it
-				// is run once. Once the view is populated, a deferred (local-only) list would just
-				// blink the remote entries out of the dropdown and back on a soft refresh, so the
-				// complete list is scanned for this response right away.
-				const deferRemoteRefs = msg.showRemoteBranches && !this.viewHasCommits;
+				// EMPTY for this repository (see `viewCommitsRepo`): the branch dropdown starts
+				// local-only, and the complete list rides along the follow-up `loadCommits`
+				// response that carries the remote pills — the branch list and the pills come from
+				// the same ref scan, so it is run once.
+				const deferRemoteRefs = msg.showRemoteBranches && this.viewCommitsRepo !== msg.repo;
 				const [repoInfo, operationState] = await Promise.all([
 					this.dataSource.getRepoInfo(msg.repo, msg.showRemoteBranches, msg.showStashes, msg.hideRemotes, deferRemoteRefs),
 					this.dataSource.getOperationState(msg.repo)
 				]);
+				if (this.isDisposed() || this.loadRepoInfoRefreshId !== msg.refreshId) break;
 				let isRepo = true;
 				if (repoInfo.error) {
 					// If an error occurred, check to make sure the repo still exists
 					isRepo = (await this.dataSource.repoRoot(msg.repo)) !== null;
+					if (this.isDisposed() || this.loadRepoInfoRefreshId !== msg.refreshId) break;
 					if (!isRepo) repoInfo.error = null; // If the error is caused by the repo no longer existing, clear the error message
 				}
 				this.sendMessage({
@@ -1409,9 +1506,9 @@ export class GitGraphView extends Disposable {
 					this.lastRepoSignature = null;
 					// The uncommitted count of the previous repository says nothing about this one
 					this.uncommittedStabiliser.reset();
-					// The view switches to an empty repository: the remote-refs deferral applies
-					// again until its first page of commits is rendered (see `viewHasCommits`)
-					this.viewHasCommits = false;
+					if (this.viewCommitsRepo !== msg.repo) {
+						this.viewCommitsRepo = null;
+					}
 				}
 				break;
 			}
@@ -1498,7 +1595,7 @@ export class GitGraphView extends Disposable {
 			case 'pushStash':
 				this.sendMessage({
 					command: 'pushStash',
-					error: await this.dataSource.pushStash(msg.repo, msg.message, msg.includeUntracked)
+					error: await this.dataSource.pushStash(msg.repo, msg.message, msg.includeUntracked, msg.staged === true)
 				});
 				break;
 			case 'pushTag':
@@ -1516,7 +1613,7 @@ export class GitGraphView extends Disposable {
 					command: 'rebase',
 					actionOn: msg.actionOn,
 					interactive: msg.interactive,
-					error: await this.dataSource.rebase(msg.repo, msg.obj, msg.actionOn, msg.ignoreDate, msg.interactive, msg.autosquash)
+					error: await this.dataSource.rebase(msg.repo, msg.obj, msg.actionOn, msg.ignoreDate, msg.interactive, msg.autosquash, msg.autostash === true)
 				});
 				break;
 			case 'renameBranch':
@@ -1694,10 +1791,13 @@ export class GitGraphView extends Disposable {
 		// change a commit makes while the view is a hidden tab still has to invalidate the commit
 		// cache before the next show's soft refresh serves from it (a message sent to a destroyed
 		// page is simply dropped - the invalidation, not the delivery, is what matters here).
-		if (repo === null || this.isDisposed()) return;
+		// Skip while a previous poll is still running (no re-entrant pileup) or while a Git Graph
+		// action is actively mutating the repo (avoids reading half-finished ref states mid-action).
+		if (repo === null || this.isDisposed() || this.backgroundCheckInFlight || this.repoFileWatcher.isMuted()) return;
+		this.backgroundCheckInFlight = true;
 		try {
 			const signature = await this.dataSource.getRepoChangeSignature(repo);
-			if (this.isDisposed() || repo !== this.currentRepo) return; // the view moved on while reading
+			if (this.isDisposed() || repo !== this.currentRepo || this.repoFileWatcher.isMuted()) return; // the view moved on or an action started while reading
 			if (signature === null) return; // momentarily unreadable (e.g. mid-rebase file churn): try again next tick
 			if (this.lastRepoSignature !== null && signature !== this.lastRepoSignature) {
 				this.logger.log('Background poll detected a repository change in ' + repo);
@@ -1707,6 +1807,8 @@ export class GitGraphView extends Disposable {
 			this.lastRepoSignature = signature;
 		} catch (_) {
 			// The repository is momentarily unreadable: try again next tick
+		} finally {
+			this.backgroundCheckInFlight = false;
 		}
 	}
 
@@ -2129,7 +2231,7 @@ export class GitGraphView extends Disposable {
 		// state for the next refresh to settle
 		let attemptsLeft = Math.ceil((2 * GitGraphView.UNCOMMITTED_ZERO_CONFIRM_MS) / GitGraphView.UNCOMMITTED_RECHECK_MS);
 		while (true) {
-			if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) return; // superseded by a newer load request
+			if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId || (this.currentRepo !== null && msg.repo !== this.currentRepo)) return; // superseded by a newer load request or repo switch
 
 			if (msg.hard === true) {
 				// A hard refresh wiped the view (the row included) before this pipeline started, so

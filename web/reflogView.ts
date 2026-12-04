@@ -36,6 +36,9 @@ class ReflogView {
 	private readonly contentElem: HTMLElement;
 	private isOpen: boolean = false;
 	private ref: string = 'HEAD';
+	private filterText: string = '';
+	private lastEntries: ReadonlyArray<GG.GitReflogEntry> = [];
+	private lastMoreAvailable: boolean = false;
 	private limit: number = REFLOG_PAGE_SIZE;
 
 	constructor(view: GitGraphView) {
@@ -43,7 +46,7 @@ class ReflogView {
 
 		this.widgetElem = document.createElement('div');
 		this.widgetElem.id = 'reflogWidget';
-		this.widgetElem.innerHTML = '<h2>' + escapeHtml(strings.reflogTitle) + '</h2><div id="reflogContent"></div><div id="reflogClose"></div>';
+		this.widgetElem.innerHTML = '<h2>' + escapeHtml(strings.reflogTitle) + '</h2><div id="reflogControls"></div><div id="reflogContent"></div><div id="reflogClose"></div>';
 		document.body.appendChild(this.widgetElem);
 
 		this.contentElem = document.getElementById('reflogContent')!;
@@ -62,13 +65,13 @@ class ReflogView {
 		if (this.isOpen) return;
 		this.isOpen = true;
 		this.ref = 'HEAD';
+		this.filterText = '';
 		this.limit = REFLOG_PAGE_SIZE;
-		// The slide-down overlays share the same screen region: opening one closes the others, so
-		// they can never stack invisibly on top of each other
 		this.view.settingsWidget.close();
 		this.view.statisticsView.close();
 		this.view.worktreeDialog.close();
 		this.widgetElem.classList.add(CLASS_ACTIVE);
+		this.renderControls();
 		this.load();
 	}
 
@@ -76,15 +79,39 @@ class ReflogView {
 		if (!this.isOpen) return;
 		this.isOpen = false;
 		this.widgetElem.classList.remove(CLASS_ACTIVE);
-		// The widget is hidden by sliding up to top:-158px: the content must be cleared so the
-		// widget collapses below that offset, otherwise the lower part of a tall entry list stays
-		// visible on screen (the same approach SettingsWidget.close takes)
 		this.contentElem.innerHTML = '';
+		const controls = document.getElementById('reflogControls');
+		if (controls !== null) controls.innerHTML = '';
 	}
 
 	/** Re-request the currently shown page, e.g. after a refresh-triggering action. */
 	public refresh() {
 		if (this.isOpen) this.load();
+	}
+
+	private renderControls() {
+		const controls = document.getElementById('reflogControls');
+		if (controls === null) return;
+		const refs = ['HEAD', ...this.view.gitBranches.filter((b) => !b.startsWith('remotes/'))];
+		if (!refs.includes(this.ref)) refs.push(this.ref);
+		controls.innerHTML = '<div class="reflogControlsBar">'
+			+ '<label class="reflogRefLabel">' + escapeHtml(strings.reflogRefLabel) + ' <select id="reflogRefSelect">'
+			+ refs.map((r) => '<option value="' + escapeHtml(r) + '"' + (r === this.ref ? ' selected' : '') + '>' + escapeHtml(r) + '</option>').join('')
+			+ '</select></label>'
+			+ '<input id="reflogFilterInput" type="text" value="' + escapeHtml(this.filterText) + '" placeholder="' + escapeHtml(strings.reflogFilterPlaceholder) + '"/>'
+			+ '</div>';
+
+		const refSelect = <HTMLSelectElement>document.getElementById('reflogRefSelect')!;
+		refSelect.addEventListener('change', () => {
+			this.ref = refSelect.value;
+			this.limit = REFLOG_PAGE_SIZE;
+			this.load();
+		});
+		const filterInput = <HTMLInputElement>document.getElementById('reflogFilterInput')!;
+		filterInput.addEventListener('input', () => {
+			this.filterText = filterInput.value;
+			this.render(this.lastEntries, this.lastMoreAvailable);
+		});
 	}
 
 	private load() {
@@ -93,28 +120,30 @@ class ReflogView {
 	}
 
 	public processResponse(msg: GG.ResponseReflog) {
-		// A response for another repository is stale: the host serves requests concurrently, so
-		// a slow answer for the previous repo can arrive after the switch (and after this widget
-		// was re-opened for the current one) — rendering it would offer the other repo's hashes.
-		// A response without the repo echo (a mismatched build) is accepted, like the conflict
-		// banner treats its omitted fields.
 		if (!this.isOpen || (msg.repo !== undefined && msg.repo !== this.view.currentRepo) || msg.ref !== this.ref) return;
 		if (msg.error !== null) {
 			this.contentElem.innerHTML = '<div class="reflogError">' + escapeHtml(msg.error) + '</div>';
 			return;
 		}
+		this.lastEntries = msg.entries;
+		this.lastMoreAvailable = msg.moreAvailable;
 		this.render(msg.entries, msg.moreAvailable);
 	}
 
 	private render(entries: ReadonlyArray<GG.GitReflogEntry>, moreAvailable: boolean) {
-		if (entries.length === 0) {
+		const query = this.filterText.trim().toLowerCase();
+		const filtered = query === ''
+			? entries
+			: entries.filter((e) => e.message.toLowerCase().includes(query) || e.hash.toLowerCase().includes(query) || e.selector.toLowerCase().includes(query));
+
+		if (filtered.length === 0) {
 			this.contentElem.innerHTML = '<div class="reflogEmpty">' + escapeHtml(strings.reflogEmpty) + '</div>';
 			return;
 		}
 
 		let html = '<table class="reflogTable"><tbody>';
-		for (let i = 0; i < entries.length; i++) {
-			const entry = entries[i];
+		for (let i = 0; i < filtered.length; i++) {
+			const entry = filtered[i];
 			const colourClass = classifyReflogAction(entry.message);
 			html += '<tr class="reflogRow" tabindex="0" data-index="' + i + '">'
 				+ '<td class="reflogDotCol"><span class="reflogDot ' + colourClass + '"></span></td>'
@@ -134,14 +163,12 @@ class ReflogView {
 		const rows = this.contentElem.querySelectorAll('.reflogRow');
 		for (let i = 0; i < rows.length; i++) {
 			const row = <HTMLElement>rows[i];
-			const entry = entries[i];
-		makeKeyboardActivatable(row);
-		row.addEventListener('click', (e) => {
-			// The context menu's document-level click listener would close the menu on this very
-			// click bubbling up to the document - stop it here
-			e.stopPropagation();
-			this.showRowActions(entry, row, <MouseEvent>e);
-		});
+			const entry = filtered[i];
+			makeKeyboardActivatable(row);
+			row.addEventListener('click', (e) => {
+				e.stopPropagation();
+				this.showRowActions(entry, row, <MouseEvent>e);
+			});
 		}
 
 		if (moreAvailable) {
@@ -156,8 +183,13 @@ class ReflogView {
 
 	private showRowActions(entry: GG.GitReflogEntry, row: HTMLElement, e: MouseEvent) {
 		const hash = entry.hash, selector = entry.selector, view = this.view;
+		const inGraph = typeof view.commitLookup[hash] === 'number';
 		const actions: ContextMenuActions = [[
 			{
+				title: strings.reflogMenuCreateBranch + ELLIPSIS,
+				visible: true,
+				onClick: () => createBranchAction(view, hash, '', true, { type: TargetType.Commit, elem: row, hash: hash })
+			}, {
 				title: strings.menuCheckout + ELLIPSIS,
 				visible: true,
 				onClick: () => {
@@ -172,6 +204,10 @@ class ReflogView {
 					}
 				}
 			}, {
+				title: strings.reflogMenuCherryPick,
+				visible: true,
+				onClick: () => runAction({ command: 'cherrypickCommit', repo: view.currentRepo, commitHash: hash, parentIndex: 0, recordOrigin: false, noCommit: false }, strings.cherryPickingCommit)
+			}, {
 				title: strings.reflogMenuReset + ELLIPSIS,
 				visible: true,
 				onClick: () => {
@@ -182,6 +218,13 @@ class ReflogView {
 					], strings.yesReset, (mode) => {
 						runAction({ command: 'resetToCommit', repo: view.currentRepo, commit: hash, resetMode: <GG.GitResetMode>mode }, strings.resettingToCommit);
 					}, null);
+				}
+			}, {
+				title: strings.reflogMenuJumpToCommit,
+				visible: inGraph,
+				onClick: () => {
+					this.close();
+					view.scrollToCommit(hash, true);
 				}
 			}
 		], [
@@ -195,11 +238,6 @@ class ReflogView {
 				onClick: () => sendMessage({ command: 'copyToClipboard', type: 'Reflog Selector', data: selector })
 			}
 		]];
-		// Frame the menu on document.body rather than #view or this.widgetElem: #reflogWidget is a
-		// direct child of document.body (z-index: 31), whereas #view is position:fixed and creates
-		// its own stacking context at level 0 — mounting the menu inside #view traps its z-index: 35
-		// behind #reflogWidget on desktop. document.body covers the viewport origin (position:fixed;
-		// inset:0) and shares the root stacking context with #reflogWidget.
 		contextMenu.show(actions, false, null, e, document.body);
 		row.focus();
 	}

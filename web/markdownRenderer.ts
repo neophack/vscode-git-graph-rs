@@ -34,9 +34,9 @@ function hasMarkdown(text: string): boolean {
 		|| /\[.+?\]\(\S+?\)/.test(text); // link
 }
 
-const MARKDOWN_SAFE_URL_SCHEME = /^https?:\/\//i;
+const MARKDOWN_SAFE_URL_SCHEME = /^(?:https?:\/\/|mailto:)/i;
 
-/** NULL for anything but an http(s) URL - blocks `javascript:` and other dangerous schemes from ever reaching a rendered `href`/`src`. */
+/** NULL for anything but an http(s)/mailto URL - blocks `javascript:` and other dangerous schemes from ever reaching a rendered `href`/`src`. */
 function markdownSafeUrl(url: string | number | null): string | null {
 	return typeof url === 'string' && MARKDOWN_SAFE_URL_SCHEME.test(url) ? url : null;
 }
@@ -106,8 +106,14 @@ function renderMarkdownContainer(token: MarkdownItToken, innerHtml: string): str
 			const start = token.attrGet('start');
 			return '<ol' + (start !== null && String(start) !== '1' ? ' start="' + escapeHtml(String(start)) + '"' : '') + '>' + innerHtml + '</ol>';
 		}
-		case 'list_item_open':
+		case 'list_item_open': {
+			const taskMatch = innerHtml.match(/^(\s*(?:<p>)?)\[([ xX])\]\s+/);
+			if (taskMatch) {
+				const checked = taskMatch[2].toLowerCase() === 'x';
+				return '<li class="mdTaskItem">' + taskMatch[1] + '<input type="checkbox" class="mdTaskCheckbox" disabled' + (checked ? ' checked' : '') + '> ' + innerHtml.substring(taskMatch[0].length) + '</li>';
+			}
 			return '<li>' + innerHtml + '</li>';
+		}
 		case 'table_open':
 			return '<table>' + innerHtml + '</table>';
 		case 'thead_open':
@@ -147,7 +153,12 @@ function renderMarkdownLeaf(token: MarkdownItToken): string {
 			return escapeHtml(token.content);
 		case 'code_inline':
 			return '<code>' + escapeHtml(token.content) + '</code>';
-		case 'fence':
+		case 'fence': {
+			const info = (token as { info?: string }).info;
+			const lang = typeof info === 'string' ? info.trim().split(/\s+/)[0] : '';
+			const langClass = lang !== '' && /^[a-zA-Z0-9_+-]+$/.test(lang) ? ' class="language-' + escapeHtml(lang) + '"' : '';
+			return '<pre><code' + langClass + '>' + escapeHtml(token.content) + '</code></pre>';
+		}
 		case 'code_block':
 			return '<pre><code>' + escapeHtml(token.content) + '</code></pre>';
 		case 'hr':

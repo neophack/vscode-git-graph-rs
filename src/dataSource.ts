@@ -207,12 +207,18 @@ export class DataSource extends Disposable {
 	public async trackRemoteTags(repo: string): Promise<void> {
 		try {
 			const remotes = await this.getRemotes(repo);
-			await Promise.all(remotes.map(async (remote) => {
+			let modified = false;
+			// Run sequentially: concurrent `git config --add` calls race on `.git/config.lock`.
+			for (const remote of remotes) {
 				const fetchConfigs = await this._spawnGit(['config', '--get-all', 'remote.' + remote + '.fetch'], repo, stdout => stdout, true);
 				if (!fetchConfigs.includes('refs/remotes/' + remote + '/tags/*')) {
 					await this._spawnGit(['config', '--add', 'remote.' + remote + '.fetch', '+refs/tags/*:refs/remotes/' + remote + '/tags/*'], repo, () => {}, true);
+					modified = true;
 				}
-			}));
+			}
+			if (modified) {
+				this.closeRepository(repo);
+			}
 		} catch (e) {}
 	}
 
@@ -353,6 +359,20 @@ export class DataSource extends Disposable {
 	}
 
 	/**
+	 * Skip the current conflicted commit in an in-progress rebase, am, cherry-pick or revert.
+	 * @param repo The path of the repository.
+	 * @param type The type of operation to skip.
+	 * @returns The ErrorInfo from the executed command.
+	 */
+	public async skipOperation(repo: string, type: GitOperationType) {
+		if (type === GitOperationType.Merge) {
+			return 'Skip is not supported for merge operations.';
+		}
+		const resolvedType = type === GitOperationType.Rebase && await this.isAmInProgress(repo) ? 'am' : type;
+		return this.runGitCommand(['-c', 'core.editor=true', resolvedType, '--skip'], repo, { GIT_EDITOR: 'true' });
+	}
+
+	/**
 	 * Predict whether merging `theirs` into `ours` would conflict, via a single
 	 * `git merge-tree --write-tree` probe (no working-tree side effects, so it is safe to run
 	 * ahead of the merge/rebase confirmation dialog). Requires Git 2.40+; on an older Git this
@@ -411,7 +431,7 @@ export class DataSource extends Disposable {
 			// from each entry's position in this (newest-first) page, and the unix time is read out
 			// of the same field instead of needing a second, separately-formatted column for it.
 			lines = await this.gitOutput(
-				['reflog', 'show', ref, '--format=%H\x1f%h\x1f%gd\x1f%gs', '--date=unix', '-n', String(limit + 1)],
+				['reflog', 'show', ref, '--format=%H\x1f%h\x1f%gd\x1f%gs', '--date=unix', '-n', String(limit + 1), '--'],
 				repo,
 				(stdout) => stdout.split(EOL_REGEX).filter((line) => line !== '')
 			);
@@ -511,15 +531,39 @@ export class DataSource extends Disposable {
 	 * @param newBranch A new branch name to create (starting at `branch`, or HEAD if `branch` is NULL), or NULL to check out `branch` as-is.
 	 * @returns The ErrorInfo from the executed command.
 	 */
-	public addWorktree(repo: string, path: string, branch: string | null, newBranch: string | null) {
+	public addWorktree(repo: string, path: string, branch: string | null, newBranch: string | null, detach: boolean = false) {
 		const unsafeArgs = DataSource.checkUnsafeGitArgs(['path', path, 'url'], ['branch', branch, 'ref'], ['newBranch', newBranch, 'ref']);
 		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
 
 		const args = ['worktree', 'add'];
-		if (newBranch !== null) args.push('-b', newBranch);
+		if (detach) args.push('--detach');
+		else if (newBranch !== null) args.push('-b', newBranch);
 		args.push(path);
 		if (branch !== null) args.push(branch);
 		return this.runGitCommand(args, repo);
+	}
+
+	/**
+	 * Lock a linked worktree to prevent pruning or accidental removal.
+	 */
+	public lockWorktree(repo: string, worktreePath: string, reason: string | null) {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['path', worktreePath, 'url']);
+		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
+
+		const args = ['worktree', 'lock'];
+		if (reason !== null && reason.trim() !== '') args.push('--reason', reason.trim());
+		args.push(worktreePath);
+		return this.runGitCommand(args, repo);
+	}
+
+	/**
+	 * Unlock a previously locked linked worktree.
+	 */
+	public unlockWorktree(repo: string, worktreePath: string) {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['path', worktreePath, 'url']);
+		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
+
+		return this.runGitCommand(['worktree', 'unlock', worktreePath], repo);
 	}
 
 	/**
@@ -546,6 +590,13 @@ export class DataSource extends Disposable {
 	 */
 	public pruneWorktrees(repo: string) {
 		return this.runGitCommand(['worktree', 'prune'], repo);
+	}
+
+	/**
+	 * Initialise and update all submodules recursively.
+	 */
+	public updateSubmodules(repo: string) {
+		return this.runGitCommand(['submodule', 'update', '--init', '--recursive'], repo);
 	}
 
 	/**
@@ -899,13 +950,28 @@ export class DataSource extends Disposable {
 	 * @param newFilePath The relative path of the file on the to-side (differs when renamed).
 	 * @returns The unified diff output.
 	 */
-	public getCommitFileDiff(repo: string, fromHash: string, toHash: string, oldFilePath: string, newFilePath: string): Promise<string> {
+	public async getCommitFileDiff(repo: string, fromHash: string, toHash: string, oldFilePath: string, newFilePath: string): Promise<string> {
 		if (toHash === UNCOMMITTED) toHash = '';
+		const fromBase = fromHash.endsWith('^') ? fromHash.slice(0, -1) : fromHash;
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(
+			['fromHash', fromHash === 'HEAD' ? null : fromBase, 'hash'],
+			['toHash', toHash === '' ? null : toHash, 'hash']
+		);
+		if (unsafeArgs !== null) throw unsafeArgs;
+
 		if (oldFilePath === newFilePath && toHash !== '' && isValidCommitHash(toHash) && fromHash === toHash + '^') {
 			// The diff of a single file in a single commit: the engine answers this directly
 			return this.backend.getCommitFileDiff(repo, toHash, newFilePath);
 		}
-		const args = ['diff', '--no-color', '--find-renames', fromHash];
+		let resolvedFrom = fromHash;
+		if (toHash !== '' && fromHash === toHash + '^') {
+			// A root commit has no first parent: fall back to the repository's empty tree.
+			const hasParent = await this.gitOutput(['rev-parse', '--verify', '--quiet', fromHash], repo, (out) => out.trim() !== '').catch(() => false);
+			if (!hasParent) {
+				resolvedFrom = await this.getEmptyTreeHash(repo);
+			}
+		}
+		const args = ['diff', '--no-color', '--find-renames', resolvedFrom];
 		if (toHash !== '') args.push(toHash);
 		args.push('--');
 		if (oldFilePath !== newFilePath) args.push(oldFilePath);
@@ -1061,7 +1127,17 @@ export class DataSource extends Disposable {
 	 * @returns TRUE => Staged Changes, FALSE => No Staged Changes.
 	 */
 	private areStagedChanges(repo: string) {
-		return this.spawnGit(['diff-index', '--cached', 'HEAD'], repo, (stdout) => stdout !== '').then(changes => changes, () => false);
+		// `git diff --cached --name-only` works on both normal commits and unborn HEAD (orphan branches),
+		// whereas `git diff-index --cached HEAD` fails when HEAD does not yet exist.
+		return this.spawnGit(['diff', '--cached', '--name-only'], repo, (stdout) => stdout.trim() !== '').then(changes => changes, () => false);
+	}
+
+	private getEmptyTreeHash(repo: string): Promise<string> {
+		const sha1Empty = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+		const sha256Empty = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321';
+		return this.gitOutput(['rev-parse', '--verify', '--quiet', sha1Empty + '^{tree}'], repo, () => sha1Empty)
+			.catch(() => this.gitOutput(['rev-parse', '--verify', '--quiet', sha256Empty + '^{tree}'], repo, () => sha256Empty))
+			.catch(() => sha1Empty);
 	}
 
 	/**
@@ -1251,7 +1327,9 @@ export class DataSource extends Disposable {
 		if (unsafeArgs !== null) return unsafeArgs;
 
 		if (deleteOnRemote !== null) {
-			let status = await this.runGitCommand(['push', deleteOnRemote, '--delete', tagName], repo);
+			// Use the fully-qualified `refs/tags/` refspec so a remote branch sharing the tag's name
+			// neither triggers an ambiguity error nor gets deleted by mistake.
+			let status = await this.runGitCommand(['push', deleteOnRemote, '--delete', 'refs/tags/' + tagName], repo);
 			if (status !== null && !status.includes('remote ref does not exist')) return status;
 			await this._spawnGit(['update-ref', '-d', 'refs/remotes/' + deleteOnRemote + '/tags/' + tagName], repo, () => {}, true);
 		}
@@ -1313,7 +1391,8 @@ export class DataSource extends Disposable {
 		}
 
 		let args = ['push'];
-		args.push(remote, branchName);
+		// Fully qualify `refs/heads/` so a tag with the same name doesn't make the src refspec ambiguous.
+		args.push(remote, 'refs/heads/' + branchName);
 		if (setUpstream) args.push('--set-upstream');
 		if (mode !== GitPushBranchMode.Normal) args.push('--' + mode);
 
@@ -1332,6 +1411,11 @@ export class DataSource extends Disposable {
 	public async pushBranchToMultipleRemotes(repo: string, branchName: string, remotes: string[], setUpstream: boolean, mode: GitPushBranchMode, confirmed: boolean = false): Promise<(ErrorInfo | LossWarning)[]> {
 		if (remotes.length === 0) {
 			return ['No remote(s) were specified to push the branch ' + branchName + ' to.'];
+		}
+		if (mode === GitPushBranchMode.Force && !confirmed) {
+			const unsafeBranch = DataSource.checkUnsafeGitArgs(['branchName', branchName, 'ref']);
+			if (unsafeBranch !== null) return [unsafeBranch];
+			return [{ message: t('forcePushOverwrites', branchName, remotes.join(', ')) }];
 		}
 
 		const results: (ErrorInfo | LossWarning)[] = [];
@@ -1375,11 +1459,21 @@ export class DataSource extends Disposable {
 
 		const results: ErrorInfo[] = [];
 		for (let i = 0; i < remotes.length; i++) {
-			const result = await this.runGitCommand(['push', remotes[i], tagName], repo);
+			// Fully qualify `refs/tags/` so a branch with the same name doesn't make the src refspec ambiguous.
+			const result = await this.runGitCommand(['push', remotes[i], 'refs/tags/' + tagName], repo);
 			results.push(result);
 			if (result !== null) break;
 		}
 		return results;
+	}
+
+	/**
+	 * Push all local tags to a remote.
+	 */
+	public pushAllTags(repo: string, remote: string) {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['remote', remote, 'ref']);
+		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
+		return this.runGitCommand(['push', remote, '--tags'], repo);
 	}
 
 
@@ -1408,8 +1502,8 @@ export class DataSource extends Disposable {
 		}
 
 		let args = ['checkout'];
-		if (remoteBranch === null) args.push(branchName);
-		else args.push('-b', branchName, remoteBranch);
+		if (remoteBranch === null) args.push(branchName, '--');
+		else args.push('-b', branchName, remoteBranch, '--');
 
 		return this.runGitCommand(args, repo);
 	}
@@ -1534,7 +1628,9 @@ export class DataSource extends Disposable {
 		const unsafeArgs = DataSource.checkUnsafeGitArgs(['branchName', branchName, 'ref'], ['remote', remote, 'ref']);
 		if (unsafeArgs !== null) return unsafeArgs;
 
-		let remoteStatus = await this.runGitCommand(['push', remote, '--delete', branchName], repo);
+		// Use the fully-qualified `refs/heads/` refspec so a remote tag sharing the branch's name
+		// neither triggers an ambiguity error nor gets deleted by mistake.
+		let remoteStatus = await this.runGitCommand(['push', remote, '--delete', 'refs/heads/' + branchName], repo);
 		if (remoteStatus !== null && (new RegExp('remote ref does not exist', 'i')).test(remoteStatus)) {
 			let trackingBranchStatus = await this.runGitCommand(['branch', '-d', '-r', remote + '/' + branchName], repo);
 			return trackingBranchStatus === null ? null : 'Branch does not exist on the remote, deleting the remote tracking branch ' + remote + '/' + branchName + '.\n' + trackingBranchStatus;
@@ -1559,7 +1655,7 @@ export class DataSource extends Disposable {
 
 		if (currentBranch === localBranch) {
 			if (!force) {
-				return this.runGitCommand(['pull', remote, remoteBranch], repo);
+				return this.runGitCommand(['-c', 'core.editor=true', 'pull', remote, remoteBranch], repo, { GIT_EDITOR: 'true' });
 			}
 
 			// A forced fetch-into-the-current-branch is a hard reset: uncommitted changes are
@@ -1581,12 +1677,12 @@ export class DataSource extends Disposable {
 			return this.runGitCommand(['reset', '--hard', 'FETCH_HEAD'], repo);
 		}
 
-		// If the branch is not checked out, we can use fetch
+		// If the branch is not checked out, we can use fetch with fully-qualified branch refs
 		const args = ['fetch'];
 		if (force) {
 			args.push('-f');
 		}
-		args.push(remote, remoteBranch + ':' + localBranch);
+		args.push(remote, 'refs/heads/' + remoteBranch + ':refs/heads/' + localBranch);
 		return this.runGitCommand(args, repo);
 	}
 
@@ -1604,7 +1700,9 @@ export class DataSource extends Disposable {
 		const unsafeArgs = DataSource.checkUnsafeGitArgs(['branchName', branchName, 'ref'], ['remote', remote, 'ref']);
 		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
 
-		const args = ['pull'], config = getConfig();
+		// Neutralise any interactive editor (e.g. merge.autoEdit=true or exported GIT_EDITOR)
+		// so a headless pull never hangs waiting for a terminal.
+		const args = ['-c', 'core.editor=true', 'pull'], config = getConfig();
 		if (rebase) {
 			args.push('--rebase');
 		} else if (squash) {
@@ -1616,7 +1714,7 @@ export class DataSource extends Disposable {
 			args.push('-S');
 		}
 		args.push(remote, branchName);
-		return this.runGitCommand(args, repo).then((pullStatus) => {
+		return this.runGitCommand(args, repo, { GIT_EDITOR: 'true' }).then((pullStatus) => {
 			return pullStatus === null && !rebase && squash
 				? this.commitSquashIfStagedChangesExist(repo, remote + '/' + branchName, MergeActionOn.Branch, config.squashPullMessageFormat, config.signCommits)
 				: pullStatus;
@@ -1656,7 +1754,9 @@ export class DataSource extends Disposable {
 			: DataSource.checkUnsafeGitArgs(['obj', obj, 'ref']);
 		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
 
-		const args = ['merge', obj], config = getConfig();
+		// Neutralise any interactive editor (e.g. merge.autoEdit=true or exported GIT_EDITOR)
+		// so a headless merge never hangs waiting for a terminal.
+		const args = ['-c', 'core.editor=true', 'merge', obj], config = getConfig();
 		if (squash) {
 			args.push('--squash');
 		} else if (createNewCommit) {
@@ -1668,7 +1768,7 @@ export class DataSource extends Disposable {
 		if (config.signCommits) {
 			args.push('-S');
 		}
-		return this.runGitCommand(args, repo).then((mergeStatus) => {
+		return this.runGitCommand(args, repo, { GIT_EDITOR: 'true' }).then((mergeStatus) => {
 			return mergeStatus === null && squash && !noCommit
 				? this.commitSquashIfStagedChangesExist(repo, obj, actionOn, config.squashMergeMessageFormat, config.signCommits)
 				: mergeStatus;
@@ -1686,7 +1786,7 @@ export class DataSource extends Disposable {
 	 * a headless rebase without an explicit `rebase.autoSquash` config).
 	 * @returns The ErrorInfo from the executed command.
 	 */
-	public rebase(repo: string, obj: string, actionOn: RebaseActionOn, ignoreDate: boolean, interactive: boolean, autosquash: boolean = false) {
+	public rebase(repo: string, obj: string, actionOn: RebaseActionOn, ignoreDate: boolean, interactive: boolean, autosquash: boolean = false, autostash: boolean = false) {
 		const unsafeArgs = actionOn === RebaseActionOn.Branch
 			? DataSource.checkUnsafeGitArgs(['obj', obj, 'ref'])
 			: DataSource.checkUnsafeGitArgs(['obj', obj, 'hash']);
@@ -1707,19 +1807,50 @@ export class DataSource extends Disposable {
 			}
 			return this.openGitTerminal(
 				repo,
-				'rebase --interactive ' + (autosquash ? '--autosquash ' : '') + (getConfig().signCommits ? '-S ' : '') + terminalObj,
+				'rebase --interactive ' + (autosquash ? '--autosquash ' : '') + (autostash ? '--autostash ' : '') + (getConfig().signCommits ? '-S ' : '') + terminalObj,
 				'Rebase on "' + (actionOn === RebaseActionOn.Branch ? obj : abbrevCommit(obj)) + '"'
 			);
 		} else {
-			const args = ['rebase', obj];
+			const args = ['-c', 'core.editor=true', 'rebase', obj];
 			if (ignoreDate) {
 				args.push('--ignore-date');
+			}
+			if (autostash) {
+				args.push('--autostash');
 			}
 			if (getConfig().signCommits) {
 				args.push('-S');
 			}
-			return this.runGitCommand(args, repo);
+			return this.runGitCommand(args, repo, { GIT_EDITOR: 'true' });
 		}
+	}
+
+	/**
+	 * Format a single commit as a standard Git patch (`git format-patch -1 --stdout`).
+	 */
+	public formatPatch(repo: string, commitHash: string): Promise<string> {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['commitHash', commitHash, 'hash']);
+		if (unsafeArgs !== null) return Promise.reject(unsafeArgs);
+		return this.gitOutput(['format-patch', '-1', '--stdout', commitHash], repo, (stdout) => stdout);
+	}
+
+	/**
+	 * Optionally stage all working tree changes and create a commit (or amend HEAD).
+	 */
+	public async stageAndCommit(repo: string, message: string, stageAll: boolean, amend: boolean = false): Promise<ErrorInfo> {
+		if (stageAll) {
+			const addErr = await this.runGitCommand(['add', '-A'], repo);
+			if (addErr !== null) return addErr;
+		}
+		const args = ['-c', 'core.editor=true', 'commit'];
+		if (amend) args.push('--amend');
+		if (message.trim() !== '') {
+			args.push('-m', message);
+		} else if (amend) {
+			args.push('--no-edit');
+		}
+		if (getConfig().signCommits) args.push('-S');
+		return this.runGitCommand(args, repo, { GIT_EDITOR: 'true' });
 	}
 
 
@@ -1775,7 +1906,7 @@ export class DataSource extends Disposable {
 		const unsafeArgs = DataSource.checkUnsafeGitArgs(['commitHash', commitHash, 'hash']);
 		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
 
-		const args = ['cherry-pick'];
+		const args = ['-c', 'core.editor=true', 'cherry-pick'];
 		if (noCommit) {
 			args.push('--no-commit');
 		}
@@ -1789,7 +1920,7 @@ export class DataSource extends Disposable {
 			args.push('-m', parentIndex.toString());
 		}
 		args.push(commitHash);
-		return this.runGitCommand(args, repo);
+		return this.runGitCommand(args, repo, { GIT_EDITOR: 'true' });
 	}
 
 	/**
@@ -1899,7 +2030,13 @@ export class DataSource extends Disposable {
 	 * @param repo The path of the repository.
 	 * @returns The ErrorInfo from the executed command.
 	 */
-	public undoLastCommit(repo: string) {
+	public async undoLastCommit(repo: string) {
+		// A root (initial) commit has no parent `HEAD^`: `git update-ref -d HEAD` undoes it while
+		// leaving all its files staged in the index, matching `git reset --soft HEAD^` semantics.
+		const parents = await this.gitOutput(['rev-list', '--parents', '-n', '1', 'HEAD'], repo, (stdout) => stdout.trim().split(/\s+/).filter(Boolean)).catch(() => [] as string[]);
+		if (parents.length === 1) {
+			return this.runGitCommand(['update-ref', '-d', 'HEAD'], repo);
+		}
 		return this.runGitCommand(['reset', '--soft', 'HEAD^'], repo);
 	}
 
@@ -1980,7 +2117,8 @@ export class DataSource extends Disposable {
 			if (isHead) {
 				// `--only` keeps the amend message/author-only: a bare `git commit --amend` folds the index's
 				// staged changes into the rewritten commit, silently consuming the user's uncommitted work.
-				const args = ['commit', '--amend', '--only'];
+				// `--allow-empty` allows editing the message/author of empty commits as well.
+				const args = ['commit', '--amend', '--only', '--allow-empty'];
 				if (author !== null) args.push('--author=' + author);
 				args.push('-m', message);
 				if (getConfig().signCommits) {
@@ -1989,9 +2127,13 @@ export class DataSource extends Disposable {
 				return this.runGitCommand(args, repo);
 			}
 
+			// `commit.cleanup=verbatim` prevents `reword` from stripping `#`-prefixed lines (such as
+			// `#123` issue references or Markdown headings) when applying the user's new message.
+			// `--rebase-merges` (Git >= 2.22) preserves merge commits between `commitHash` and HEAD.
+			const supportsRebaseMerges = this.gitExecutable === null || doesVersionMeetRequirement(this.gitExecutable.version, '2.22.0' as GitVersionRequirement);
 			const rebaseArgs = parents.length === 1
-				? ['-c', 'rebase.abbreviateCommands=false', 'rebase', '-i', '--autostash', '--root']
-				: ['-c', 'rebase.abbreviateCommands=false', 'rebase', '-i', '--autostash', commitHash + '^'];
+				? ['-c', 'rebase.abbreviateCommands=false', '-c', 'commit.cleanup=verbatim', 'rebase', '-i', '--autostash', ...(supportsRebaseMerges ? ['--rebase-merges'] : []), '--root']
+				: ['-c', 'rebase.abbreviateCommands=false', '-c', 'commit.cleanup=verbatim', 'rebase', '-i', '--autostash', ...(supportsRebaseMerges ? ['--rebase-merges'] : []), commitHash + '^'];
 			// Recreated commits are only signed when asked for explicitly: the rebase itself and
 			// the exec'd amend must both carry the sign flag, or a signature-bearing branch loses
 			// its signatures after a reword.
@@ -2045,7 +2187,7 @@ export class DataSource extends Disposable {
 				// already written behind in the temp directory.
 				fs.writeFileSync(seqEditorFile, author === null
 					? 'const fs=require("fs");const hash=process.argv[2];const todo=process.argv[process.argv.length-1];const text=fs.readFileSync(todo,"utf8").replace(/^pick ([0-9a-f]+)/gm,(line,abbrev)=>hash.startsWith(abbrev)?line.replace(/^pick/,"reword"):line);fs.writeFileSync(todo,text);'
-					: 'const fs=require("fs");const hash=process.argv[2];const todo=process.argv[process.argv.length-1];const amend="exec git commit --amend --only'
+					: 'const fs=require("fs");const hash=process.argv[2];const todo=process.argv[process.argv.length-1];const amend="exec git commit --amend --only --allow-empty'
 						+ (getConfig().signCommits ? ' -S' : '')
 						+ ' --no-edit --author=\\"$(cat \\"$GG_AMEND_AUTHOR_FILE\\")\\" -F \\"$GG_AMEND_MESSAGE\\"";const text=fs.readFileSync(todo,"utf8").replace(/^pick ([0-9a-f]+)[^\\r\\n]*/gm,(line,abbrev)=>hash.startsWith(abbrev)?line+"\\n"+amend:line);fs.writeFileSync(todo,text);');
 				fs.writeFileSync(msgEditorFile, 'const fs=require("fs");fs.writeFileSync(process.argv[process.argv.length-1],fs.readFileSync(process.argv[2],"utf8"));');
@@ -2209,7 +2351,7 @@ export class DataSource extends Disposable {
 	 * @param includeUntracked Is `--include-untracked` enabled.
 	 * @returns The ErrorInfo from the executed command.
 	 */
-	public pushStash(repo: string, message: string, includeUntracked: boolean): Promise<ErrorInfo> {
+	public pushStash(repo: string, message: string, includeUntracked: boolean, staged: boolean = false): Promise<ErrorInfo> {
 		if (this.gitExecutable === null) {
 			return Promise.resolve(unableToFindGitMsg());
 		} else if (!doesVersionMeetRequirement(this.gitExecutable.version, GitVersionRequirement.PushStash)) {
@@ -2217,9 +2359,17 @@ export class DataSource extends Disposable {
 		}
 
 		let args = ['stash', 'push'];
-		if (includeUntracked) args.push('--include-untracked');
+		if (staged) args.push('--staged');
+		else if (includeUntracked) args.push('--include-untracked');
 		if (message !== '') args.push('--message', message);
 		return this.runGitCommand(args, repo);
+	}
+
+	/**
+	 * Clear all stashes in a repository (`git stash clear`).
+	 */
+	public clearStashes(repo: string): Promise<ErrorInfo> {
+		return this.runGitCommand(['stash', 'clear'], repo);
 	}
 
 
@@ -2233,56 +2383,59 @@ export class DataSource extends Disposable {
 	 * @param isGui Is the external diff tool GUI based.
 	 * @returns The ErrorInfo from the executed command.
 	 */
-	public openExternalDirDiff(repo: string, fromHash: string, toHash: string, isGui: boolean) {
+	public async openExternalDirDiff(repo: string, fromHash: string, toHash: string, isGui: boolean) {
 		// The hashes are interpolated into a shell command sent to the integrated terminal when the
 		// external diff tool is not GUI based, so they must be validated to prevent command injection.
 		const unsafeArgs = DataSource.checkUnsafeGitArgs(
 			['fromHash', fromHash === UNCOMMITTED ? null : fromHash, 'hash'],
 			['toHash', toHash === UNCOMMITTED ? null : toHash, 'hash']
 		);
-		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
+		if (unsafeArgs !== null) return unsafeArgs;
 
-		return new Promise<ErrorInfo>((resolve) => {
-			if (this.gitExecutable === null) {
-				resolve(unableToFindGitMsg());
+		if (this.gitExecutable === null) {
+			return unableToFindGitMsg();
+		}
+
+		const args = ['difftool', '--dir-diff'];
+		const config = getConfig(repo);
+		if (config.extDiffToolArgs && config.extDiffToolArgs.length > 0) {
+			args.push(...config.extDiffToolArgs);
+		}
+		if (isGui) {
+			args.push('-g');
+		}
+		if (fromHash === toHash) {
+			if (toHash === UNCOMMITTED) {
+				args.push('HEAD');
 			} else {
-				const args = ['difftool', '--dir-diff'];
-				const config = getConfig(repo);
-				if (config.extDiffToolArgs && config.extDiffToolArgs.length > 0) {
-					args.push(...config.extDiffToolArgs);
-				}
-				if (isGui) {
-					args.push('-g');
-				}
-				if (fromHash === toHash) {
-					if (toHash === UNCOMMITTED) {
-						args.push('HEAD');
-					} else {
-						args.push(toHash + '^..' + toHash);
-					}
+				const hasParent = await this.gitOutput(['rev-parse', '--verify', '--quiet', toHash + '^'], repo, (out) => out.trim() !== '').catch(() => false);
+				if (hasParent) {
+					args.push(toHash + '^..' + toHash);
 				} else {
-					if (toHash === UNCOMMITTED) {
-						args.push(fromHash);
-					} else {
-						args.push(fromHash + '..' + toHash);
-					}
+					args.push((await this.getEmptyTreeHash(repo)) + '..' + toHash);
 				}
-				if (isGui) {
-					this.logger.log('External diff tool is being opened (' + args[args.length - 1] + ')');
-					this.runGitCommand(args, repo).then((errorInfo) => {
-						this.logger.log('External diff tool has exited (' + args[args.length - 1] + ')');
-						if (errorInfo !== null) {
-							const errorMessage = errorInfo.replace(EOL_REGEX, ' ');
-							this.logger.logError(errorMessage);
-							showErrorMessage(errorMessage);
-						}
-					});
-				} else {
-					openGitTerminal(repo, this.gitExecutable.path, args.join(' '), t('openExternalDirDiffTerminalName'));
-				}
-				setTimeout(() => resolve(null), 1500);
 			}
-		});
+		} else {
+			if (toHash === UNCOMMITTED) {
+				args.push(fromHash);
+			} else {
+				args.push(fromHash + '..' + toHash);
+			}
+		}
+		if (isGui) {
+			this.logger.log('External diff tool is being opened (' + args[args.length - 1] + ')');
+			this.runGitCommand(args, repo).then((errorInfo) => {
+				this.logger.log('External diff tool has exited (' + args[args.length - 1] + ')');
+				if (errorInfo !== null) {
+					const errorMessage = errorInfo.replace(EOL_REGEX, ' ');
+					this.logger.logError(errorMessage);
+					showErrorMessage(errorMessage);
+				}
+			});
+		} else {
+			openGitTerminal(repo, this.gitExecutable.path, args.join(' '), t('openExternalDirDiffTerminalName'));
+		}
+		return new Promise<ErrorInfo>((resolve) => setTimeout(() => resolve(null), 1500));
 	}
 
 	/**
@@ -2410,7 +2563,7 @@ export class DataSource extends Disposable {
 	private commitSquashIfStagedChangesExist(repo: string, obj: string, actionOn: MergeActionOn, squashMessageFormat: SquashMessageFormat, signCommits: boolean): Promise<ErrorInfo> {
 		return this.areStagedChanges(repo).then((changes) => {
 			if (changes) {
-				const args = ['commit'];
+				const args = ['-c', 'core.editor=true', 'commit'];
 				if (signCommits) {
 					args.push('-S');
 				}
@@ -2419,7 +2572,7 @@ export class DataSource extends Disposable {
 				} else {
 					args.push('--no-edit');
 				}
-				return this.runGitCommand(args, repo);
+				return this.runGitCommand(args, repo, { GIT_EDITOR: 'true' });
 			} else {
 				return null;
 			}

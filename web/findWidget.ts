@@ -39,12 +39,36 @@ class FindWidget {
 
 		this.inputElem = <HTMLInputElement>document.getElementById('findInput')!;
 		let keyupTimeout: NodeJS.Timeout | null = null;
+		const scheduleSearch = () => {
+			if (keyupTimeout !== null) clearTimeout(keyupTimeout);
+			keyupTimeout = setTimeout(() => {
+				keyupTimeout = null;
+				if (this.text !== this.inputElem.value) {
+					this.text = this.inputElem.value;
+					// Matching only sees rows that are in the DOM, so leave windowed rendering
+					// before scanning (a no-op unless the view is currently windowed)
+					this.view.exitWindowedRender();
+					this.clearMatches();
+					this.findMatches(this.getCurrentHash(), true);
+					this.openCommitDetailsViewForCurrentMatchIfEnabled();
+					if (this.text === '') {
+						// The query is gone: windowed rendering may resume (a no-op unless a
+						// query had forced the full render)
+						this.view.updateVirtualWindow();
+					}
+				}
+			}, 200);
+		};
+		this.inputElem.addEventListener('input', () => scheduleSearch());
 		this.inputElem.addEventListener('keyup', (e) => {
 			// The Enter of an IME composition commit also reports keyCode 13 — jumping to the
 			// next match of the PREVIOUS query on the very keystroke that confirms the new one
 			// is wrong; skip it and let the text-change path below handle the new query.
 			if (e.isComposing || e.keyCode === 229) return;
-			if ((e.keyCode ? e.keyCode === 13 : e.key === 'Enter') && this.text !== '') {
+			if (e.key === 'Escape' || e.keyCode === 27) {
+				this.close();
+				handledEvent(e);
+			} else if ((e.keyCode ? e.keyCode === 13 : e.key === 'Enter') && this.text !== '') {
 				if (e.shiftKey) {
 					this.prev();
 				} else {
@@ -52,24 +76,7 @@ class FindWidget {
 				}
 				handledEvent(e);
 			} else {
-				if (keyupTimeout !== null) clearTimeout(keyupTimeout);
-				keyupTimeout = setTimeout(() => {
-					keyupTimeout = null;
-					if (this.text !== this.inputElem.value) {
-						this.text = this.inputElem.value;
-						// Matching only sees rows that are in the DOM, so leave windowed rendering
-						// before scanning (a no-op unless the view is currently windowed)
-						this.view.exitWindowedRender();
-						this.clearMatches();
-						this.findMatches(this.getCurrentHash(), true);
-						this.openCommitDetailsViewForCurrentMatchIfEnabled();
-						if (this.text === '') {
-							// The query is gone: windowed rendering may resume (a no-op unless a
-							// query had forced the full render)
-							this.view.updateVirtualWindow();
-						}
-					}
-				}, 200);
+				scheduleSearch();
 			}
 		});
 

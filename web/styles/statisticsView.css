@@ -72,6 +72,37 @@
 	animation:loadingIconAnimation 2s linear infinite;
 }
 
+.statisticsAuthorsHeader{
+	display:flex;
+	align-items:center;
+	justify-content:space-between;
+	gap:8px;
+	margin:14px 4px 6px 4px;
+}
+#statisticsContent .statisticsAuthorsHeader h3{
+	margin:0;
+}
+#statisticsAuthorFilter{
+	width:180px;
+	padding:4px 6px;
+	box-sizing:border-box;
+	outline-style:none;
+	background-color:rgba(128,128,128,0.1);
+	border:1px solid rgba(128,128,128,0.5);
+	border-radius:4px;
+	color:var(--vscode-editorSuggestWidget-foreground);
+	font-family:var(--vscode-font-family);
+	font-size:13px;
+	line-height:17px;
+}
+#statisticsAuthorFilter:focus{
+	border-color:var(--vscode-focusBorder);
+}
+#statisticsAuthorFilter::placeholder{
+	color:var(--vscode-editorSuggestWidget-foreground);
+	opacity:0.45;
+}
+
 .statisticsAuthorsTable{
 	width:100%;
 	border-collapse:collapse;
@@ -97,8 +128,9 @@
 	background-color:var(--vscode-button-background, #0085d9);
 }
 .statisticsAuthorCount{
-	width:40px;
+	width:96px;
 	text-align:right;
+	white-space:nowrap;
 	opacity:0.8;
 }
 
@@ -107,6 +139,7 @@
 	flex-direction:column;
 	gap:2px;
 }
+.statisticsHeatmapHeaderRow,
 .statisticsHeatmapRow{
 	display:flex;
 	align-items:center;

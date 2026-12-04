@@ -195,10 +195,10 @@ describe('git-graph-rs.view', () => {
 describe('git-graph-rs.filterByFile', () => {
 	beforeEach(() => { doubles.repoManager.repos['/ws/repo'] = { name: null }; doubles.repoManager.repos['/ws/other'] = { name: null }; });
 
-	it('filters by the first selected file, relative to the repository root', async () => {
+	it('filters by all selected files within the first repository, deduplicated and relative to its root', async () => {
 		vscode.runCommand('git-graph-rs.filterByFile', [vscode.Uri.file('/ws/repo/src/a.ts'), { resourceUri: vscode.Uri.file('/ws/repo/src/b.ts') }, { uri: vscode.Uri.file('/ws/repo/src/a.ts') }]);
 		await flush();
-		assert.deepEqual(viewCalls[0][6], { repo: '/ws/repo', filterPath: 'src/a.ts' });
+		assert.deepEqual(viewCalls[0][6], { repo: '/ws/repo', filterPath: 'src/a.ts,src/b.ts' });
 
 		vscode.runCommand('git-graph-rs.filterByFile', [vscode.Uri.file('/ws/other/b.ts'), vscode.Uri.file('/ws/repo/a.ts')]);
 		await flush();
@@ -271,14 +271,16 @@ describe('git-graph-rs.addGitRepository / removeGitRepository', () => {
 		assert.equal(lastError(), t('repoNotKnown', 'gone'));
 	});
 
-	it('both refuse to run without a Git executable', async () => {
+	it('both still run when no Git CLI executable is configured', async () => {
 		onDidChangeGitExecutable.emit(null);
+		vscode.responses.showOpenDialog = [undefined];
+		vscode.responses.showQuickPick = [undefined];
 		vscode.runCommand('git-graph-rs.addGitRepository');
 		vscode.runCommand('git-graph-rs.removeGitRepository');
 		await flush();
-		assert.equal(vscode.callsTo('showErrorMessage').length, 2);
-		assert.equal(lastError(), t('unableToFindGit'));
-		assert.equal(vscode.callsTo('showOpenDialog').length, 0);
+		assert.equal(vscode.callsTo('showErrorMessage').length, 0);
+		assert.equal(vscode.callsTo('showOpenDialog').length, 1);
+		assert.equal(vscode.callsTo('showQuickPick').length, 1);
 	});
 });
 
@@ -482,16 +484,19 @@ describe('git-graph-rs.searchCommits', () => {
 		assert.equal(lastError(), t('searchCommitsError'));
 	});
 
-	it('does nothing without repositories, and refuses without Git', async () => {
+	it('does nothing without repositories, and still works without a Git CLI executable', async () => {
 		delete doubles.repoManager.repos['/ws/repo'];
 		vscode.runCommand('git-graph-rs.searchCommits');
 		await flush();
 		assert.equal(vscode.callsTo('showQuickPick').length + vscode.callsTo('showInputBox').length + vscode.callsTo('showErrorMessage').length, 0);
 
+		doubles.repoManager.repos['/ws/repo'] = { name: null };
 		onDidChangeGitExecutable.emit(null);
+		vscode.responses.showInputBox = ['   '];
 		vscode.runCommand('git-graph-rs.searchCommits');
 		await flush();
-		assert.equal(lastError(), t('unableToFindGit'));
+		assert.equal(vscode.callsTo('showErrorMessage').length, 0);
+		assert.equal(vscode.callsTo('showInputBox').length, 1);
 	});
 });
 

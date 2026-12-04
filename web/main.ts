@@ -3022,6 +3022,24 @@ window.addEventListener('load', () => {
 			case 'continueOperation':
 				refreshOrDisplayError(msg.error, strings.errContinueOperation, false, true);
 				break;
+			case 'skipOperation':
+				refreshOrDisplayError(msg.error, strings.errSkipOperation, false, true);
+				break;
+			case 'clearStashes':
+				refreshOrDisplayError(msg.error, strings.errClearAllStashes);
+				break;
+			case 'createPatch':
+				finishOrDisplayError(msg.error, strings.errCreatePatch, true);
+				break;
+			case 'stageAndCommit':
+				refreshOrDisplayError(msg.error, strings.errStageAndCommit);
+				break;
+			case 'updateSubmodules':
+				refreshOrDisplayError(msg.error, strings.errUpdateSubmodules);
+				break;
+			case 'pushAllTags':
+				refreshOrDisplayError(msg.error, strings.errPushAllTags);
+				break;
 			case 'predictConflicts': {
 				// Only patches the dialog if it is still showing (or fading out) for the same
 				// ours/theirs pair the prediction was requested for - a stale response for a
@@ -3160,6 +3178,17 @@ window.addEventListener('load', () => {
 			case 'worktreePrune':
 				refreshOrDisplayError(msg.error, strings.errWorktreePrune);
 				gitGraph.worktreeDialog.refresh();
+				break;
+			case 'worktreeLock':
+				refreshOrDisplayError(msg.error, strings.errWorktreeLock);
+				gitGraph.worktreeDialog.refresh();
+				break;
+			case 'worktreeUnlock':
+				refreshOrDisplayError(msg.error, strings.errWorktreeUnlock);
+				gitGraph.worktreeDialog.refresh();
+				break;
+			case 'worktreeOpen':
+				finishOrDisplayError(msg.error, strings.errWorktreeOpen, true);
 				break;
 			case 'loadRepos':
 				gitGraph.loadRepos(msg.repos, msg.lastActiveRepo, msg.loadViewTo);
@@ -3585,6 +3614,8 @@ function getDataLossRisk(msg: GG.RequestMessage): string | null {
 			return msg.deleteOnRemote !== null ? formatStr(strings.riskDeleteTagRemote, escapeHtml(msg.tagName), escapeHtml(msg.deleteOnRemote)) : null;
 		case 'abortOperation':
 			return strings.riskAbortOperation;
+		case 'clearStashes':
+			return strings.clearAllStashesConfirm;
 		default:
 			return null;
 	}

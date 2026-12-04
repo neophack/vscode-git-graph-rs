@@ -43,19 +43,43 @@ class ConflictBanner {
 		let html = '<span class="conflictBannerIcon">' + SVG_ICONS.alert + '</span>';
 		html += '<span class="conflictBannerTitle">' + escapeHtml(title) + '</span>';
 		if (conflictedFiles.length > 0) {
-			html += '<span class="conflictBannerFiles"><b>' + escapeHtml(strings.conflictBannerFilesLabel) + '</b> ' + conflictedFiles.map((file) => escapeHtml(file)).join(', ') + '</span>';
+			html += '<span class="conflictBannerFiles"><b>' + escapeHtml(strings.conflictBannerFilesLabel) + '</b> '
+				+ conflictedFiles.map((file) => '<a class="conflictBannerFileLink" data-file="' + escapeHtml(file) + '" title="' + escapeHtml(formatStr(strings.conflictBannerOpenFileTitle, file)) + '" role="button" tabindex="0">' + escapeHtml(file) + '</a>').join(', ')
+				+ '</span>';
 		}
 		html += '<div id="conflictBannerContinueBtn" class="roundedBtn" role="button" tabindex="0">' + escapeHtml(strings.conflictBannerContinue) + '</div>';
+		if (type !== GG.GitOperationType.Merge) {
+			html += '<div id="conflictBannerSkipBtn" class="roundedBtn" role="button" tabindex="0">' + escapeHtml(strings.conflictBannerSkip) + '</div>';
+		}
 		html += '<div id="conflictBannerAbortBtn" class="roundedBtn" role="button" tabindex="0">' + escapeHtml(strings.conflictBannerAbort) + '</div>';
+		html += '<div id="conflictBannerScmBtn" class="roundedBtn" role="button" tabindex="0">' + escapeHtml(strings.conflictBannerOpenScm) + '</div>';
 		this.elem.innerHTML = html;
 		this.elem.style.display = 'flex';
 
+		const fileLinks = this.elem.querySelectorAll('.conflictBannerFileLink');
+		for (let i = 0; i < fileLinks.length; i++) {
+			const link = <HTMLElement>fileLinks[i];
+			const filePath = link.getAttribute('data-file')!;
+			makeKeyboardActivatable(link);
+			link.addEventListener('click', () => {
+				sendMessage({ command: 'openFile', repo: this.view.currentRepo, filePath: filePath, hash: UNCOMMITTED });
+			});
+		}
+
 		const continueBtn = document.getElementById('conflictBannerContinueBtn')!;
+		const skipBtn = document.getElementById('conflictBannerSkipBtn');
 		const abortBtn = document.getElementById('conflictBannerAbortBtn')!;
+		const scmBtn = document.getElementById('conflictBannerScmBtn')!;
 		makeKeyboardActivatable(continueBtn);
 		makeKeyboardActivatable(abortBtn);
+		makeKeyboardActivatable(scmBtn);
 		continueBtn.addEventListener('click', () => this.continueOperation());
+		if (skipBtn !== null) {
+			makeKeyboardActivatable(skipBtn);
+			skipBtn.addEventListener('click', () => this.skipOperation());
+		}
 		abortBtn.addEventListener('click', () => this.abortOperation());
+		scmBtn.addEventListener('click', () => sendMessage({ command: 'viewScm' }));
 	}
 
 	/**
@@ -70,6 +94,14 @@ class ConflictBanner {
 	private continueOperation() {
 		if (this.type === null) return;
 		runAction({ command: 'continueOperation', repo: this.view.currentRepo, type: this.type }, strings.conflictBannerContinue);
+	}
+
+	private skipOperation() {
+		if (this.type === null || this.type === GG.GitOperationType.Merge) return;
+		const type = this.type;
+		dialog.showConfirmation(formatStr(strings.conflictBannerSkipConfirm, this.titleFor(type)), strings.conflictBannerSkip, () => {
+			runAction({ command: 'skipOperation', repo: this.view.currentRepo, type: type }, strings.conflictBannerSkip);
+		}, null);
 	}
 
 	private abortOperation() {

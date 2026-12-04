@@ -768,7 +768,8 @@ function renderCommitDetailsView(view: GitGraphView, refresh: boolean) {
 
 		}
 
-		html += '</div>' + (isMobile ? renderMobileFilesHeader(expandedCommit.fileChanges!, expandedCommit.lineCounts.pending, fileViewBtnsHtml) : '') + '<div id="cdvFiles">' + generateFileViewHtml(expandedCommit.fileTree!, expandedCommit.fileChanges!, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, getFileViewType(view), commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending) + '</div><div id="cdvDivider"></div>';
+		const filesFilterHtml = expandedCommit.fileChanges!.length > 0 ? '<div id="cdvFilesFilterBar"><input id="cdvFilesFilter" type="text" placeholder="' + escapeHtml(strings.cdvFilterFilesPlaceholder) + '" autocomplete="off"><span id="cdvFilesFilterCount"></span></div>' : '';
+		html += '</div>' + (isMobile ? renderMobileFilesHeader(expandedCommit.fileChanges!, expandedCommit.lineCounts.pending, fileViewBtnsHtml) : '') + '<div id="cdvFiles">' + filesFilterHtml + generateFileViewHtml(expandedCommit.fileTree!, expandedCommit.fileChanges!, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, getFileViewType(view), commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending) + '</div><div id="cdvDivider"></div>';
 
 	}
 
@@ -1506,15 +1507,27 @@ function changeFileViewType(view: GitGraphView, type: GG.FileViewType) {
 
 	if (expandedCommit === null || expandedCommit.fileTree === null || expandedCommit.fileChanges === null || filesElem === null) return;
 
+	const prevFilterInput = <HTMLInputElement | null>document.getElementById('cdvFilesFilter');
+	const prevQuery = prevFilterInput !== null ? prevFilterInput.value : '';
+
 	closeCdvContextMenuIfOpen(expandedCommit);
 
 	setFileViewType(view, type);
 
 	const commitOrder = getCommitOrder(view, expandedCommit.commitHash, expandedCommit.compareWithHash === null ? expandedCommit.commitHash : expandedCommit.compareWithHash);
 
-	filesElem.innerHTML = generateFileViewHtml(expandedCommit.fileTree, expandedCommit.fileChanges, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, type, commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending);
+	const filesFilterHtml = expandedCommit.fileChanges.length > 0 ? '<div id="cdvFilesFilterBar"><input id="cdvFilesFilter" type="text" placeholder="' + escapeHtml(strings.cdvFilterFilesPlaceholder) + '" autocomplete="off"><span id="cdvFilesFilterCount"></span></div>' : '';
+	filesElem.innerHTML = filesFilterHtml + generateFileViewHtml(expandedCommit.fileTree, expandedCommit.fileChanges, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, type, commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending);
 
 	makeCdvFileViewInteractive(view);
+
+	if (prevQuery !== '') {
+		const newFilterInput = <HTMLInputElement | null>document.getElementById('cdvFilesFilter');
+		if (newFilterInput !== null) {
+			newFilterInput.value = prevQuery;
+			newFilterInput.dispatchEvent(new Event('input'));
+		}
+	}
 
 	renderCdvFileViewTypeBtns(view);
 
@@ -1573,6 +1586,48 @@ function openFolders(view: GitGraphView, open: boolean) {
 
 
 function makeCdvFileViewInteractive(view: GitGraphView) {
+
+	const filterInput = <HTMLInputElement | null>document.getElementById('cdvFilesFilter');
+	if (filterInput !== null) {
+		filterInput.addEventListener('input', () => {
+			const expandedCommit = view.expandedCommit, filesElem = document.getElementById('cdvFiles');
+			if (expandedCommit === null || expandedCommit.fileChanges === null || filesElem === null) return;
+			const query = filterInput.value.trim().toLowerCase();
+			const records = filesElem.querySelectorAll<HTMLElement>('.fileTreeFileRecord');
+			let visibleCount = 0;
+			for (let i = 0; i < records.length; i++) {
+				const idx = parseInt(records[i].dataset.index!);
+				const file = expandedCommit.fileChanges[idx];
+				const match = query === '' || (file !== undefined && (file.newFilePath.toLowerCase().includes(query) || file.oldFilePath.toLowerCase().includes(query)));
+				const li = records[i].parentElement;
+				if (li !== null) li.style.display = match ? '' : 'none';
+				if (match) visibleCount++;
+			}
+			// Hide folder items whose descendant files are all hidden
+			const folders = Array.from(filesElem.querySelectorAll<HTMLElement>('.fileTreeFolder')).reverse();
+			for (let i = 0; i < folders.length; i++) {
+				const li = folders[i].parentElement;
+				if (li === null) continue;
+				if (query === '') {
+					li.style.display = '';
+				} else {
+					const childFiles = li.querySelectorAll<HTMLElement>('.fileTreeFileRecord');
+					let anyVisible = false;
+					for (let j = 0; j < childFiles.length; j++) {
+						if (childFiles[j].parentElement && childFiles[j].parentElement!.style.display !== 'none') {
+							anyVisible = true;
+							break;
+						}
+					}
+					li.style.display = anyVisible ? '' : 'none';
+				}
+			}
+			const countElem = document.getElementById('cdvFilesFilterCount');
+			if (countElem !== null) {
+				countElem.textContent = query === '' ? '' : visibleCount + '/' + records.length;
+			}
+		});
+	}
 
 	const getFileElemOfEventTarget = (target: EventTarget) => <HTMLElement>(<Element>target).closest('.fileTreeFileRecord');
 

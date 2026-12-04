@@ -255,7 +255,7 @@ export class CommandManager extends Disposable {
 		if (errorInfo !== null) {
 			showErrorMessage(t('unableToAmendLastCommit', errorInfo));
 		} else {
-			showInformationMessage(t('amendedLastCommit', this.repoManager.getRepos()[repo].name || getRepoName(repo)));
+			showInformationMessage(t('amendedLastCommit', this.repoManager.getRepos()[repo]?.name || getRepoName(repo)));
 		}
 	}
 
@@ -500,9 +500,17 @@ export class CommandManager extends Disposable {
 			return;
 		}
 
-		// Compute the path of the file relative to the repository root (using forward slashes, as		// expected by git)
-		let filterPath = getPathFromStr(path.relative(repo, getPathFromUri(uris[0])));
-		if (filterPath === '') filterPath = '.';
+		// Support multi-file selection in Explorer: collect all selected URIs inside the same
+		// repository and join their relative POSIX paths with commas (DataSource splits on ',').
+		const relPaths: string[] = [];
+		for (const uri of uris) {
+			const filePath = getPathFromUri(uri);
+			if (this.repoManager.getRepoContainingFile(filePath) !== repo) continue;
+			let rel = getPathFromStr(path.relative(repo, filePath));
+			if (rel === '') rel = '.';
+			if (!relPaths.includes(rel)) relPaths.push(rel);
+		}
+		const filterPath = relPaths.length > 0 ? relPaths.join(',') : '.';
 
 		GitGraphView.createOrShow(this.context.extensionPath, this.dataSource, this.extensionState, this.avatarManager, this.repoManager, this.logger, { repo: repo, filterPath: filterPath });
 	}
@@ -531,11 +539,6 @@ export class CommandManager extends Disposable {
 	 * The method run when the `git-graph-rs.addGitRepository` command is invoked.
 	 */
 	private addGitRepository() {
-		if (this.gitExecutable === null) {
-			showErrorMessage(unableToFindGitMsg());
-			return;
-		}
-
 		vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false }).then(uris => {
 			if (uris && uris.length > 0) {
 				let path = getPathFromUri(uris[0]);
@@ -558,10 +561,6 @@ export class CommandManager extends Disposable {
 	 * The method run when the `git-graph-rs.removeGitRepository` command is invoked.
 	 */
 	private removeGitRepository() {
-		if (this.gitExecutable === null) {
-			showErrorMessage(unableToFindGitMsg());
-			return;
-		}
 
 		const repos = this.repoManager.getRepos();
 		const items: vscode.QuickPickItem[] = getSortedRepositoryPaths(repos, getConfig().repoDropdownOrder).map((path) => ({
@@ -726,10 +725,6 @@ export class CommandManager extends Disposable {
 	 * The method run when the `git-graph-rs.searchCommits` command is invoked.
 	 */
 	private async searchCommits() {
-		if (this.gitExecutable === null) {
-			showErrorMessage(unableToFindGitMsg());
-			return;
-		}
 		const repos = this.repoManager.getRepos();
 		const repoOptions = Object.keys(repos).sort();
 		if (repoOptions.length === 0) return;

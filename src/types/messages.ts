@@ -523,6 +523,14 @@ export interface ResponseContinueOperation extends ResponseWithErrorInfo {
 	readonly command: 'continueOperation';
 }
 
+export interface RequestSkipOperation extends RepoRequest {
+	readonly command: 'skipOperation';
+	readonly type: GitOperationType;
+}
+export interface ResponseSkipOperation extends ResponseWithErrorInfo {
+	readonly command: 'skipOperation';
+}
+
 export interface RequestRepoStatistics extends RepoRequest {
 	readonly command: 'repoStatistics';
 }
@@ -547,6 +555,7 @@ export interface RequestWorktreeAdd extends RepoRequest {
 	readonly path: string;
 	readonly branch: string | null;
 	readonly newBranch: string | null;
+	readonly detach?: boolean;
 }
 export interface ResponseWorktreeAdd extends ResponseWithErrorInfo {
 	readonly command: 'worktreeAdd';
@@ -561,11 +570,76 @@ export interface ResponseWorktreeRemove extends ResponseWithErrorInfo {
 	readonly command: 'worktreeRemove';
 }
 
+export interface RequestWorktreeLock extends RepoRequest {
+	readonly command: 'worktreeLock';
+	readonly path: string;
+	readonly reason: string | null;
+}
+export interface ResponseWorktreeLock extends ResponseWithErrorInfo {
+	readonly command: 'worktreeLock';
+}
+
+export interface RequestWorktreeUnlock extends RepoRequest {
+	readonly command: 'worktreeUnlock';
+	readonly path: string;
+}
+export interface ResponseWorktreeUnlock extends ResponseWithErrorInfo {
+	readonly command: 'worktreeUnlock';
+}
+
+export interface RequestWorktreeOpen extends BaseMessage {
+	readonly command: 'worktreeOpen';
+	readonly path: string;
+}
+export interface ResponseWorktreeOpen extends ResponseWithErrorInfo {
+	readonly command: 'worktreeOpen';
+}
+
 export interface RequestWorktreePrune extends RepoRequest {
 	readonly command: 'worktreePrune';
 }
 export interface ResponseWorktreePrune extends ResponseWithErrorInfo {
 	readonly command: 'worktreePrune';
+}
+
+export interface RequestClearStashes extends RepoRequest {
+	readonly command: 'clearStashes';
+}
+export interface ResponseClearStashes extends ResponseWithErrorInfo {
+	readonly command: 'clearStashes';
+}
+
+export interface RequestCreatePatch extends RepoRequest {
+	readonly command: 'createPatch';
+	readonly commitHash: string;
+}
+export interface ResponseCreatePatch extends ResponseWithErrorInfo {
+	readonly command: 'createPatch';
+}
+
+export interface RequestStageAndCommit extends RepoRequest {
+	readonly command: 'stageAndCommit';
+	readonly message: string;
+	readonly stageAll: boolean;
+	readonly amend?: boolean;
+}
+export interface ResponseStageAndCommit extends ResponseWithErrorInfo {
+	readonly command: 'stageAndCommit';
+}
+
+export interface RequestUpdateSubmodules extends RepoRequest {
+	readonly command: 'updateSubmodules';
+}
+export interface ResponseUpdateSubmodules extends ResponseWithErrorInfo {
+	readonly command: 'updateSubmodules';
+}
+
+export interface RequestPushAllTags extends RepoRequest {
+	readonly command: 'pushAllTags';
+	readonly remote: string;
+}
+export interface ResponsePushAllTags extends ResponseWithErrorInfo {
+	readonly command: 'pushAllTags';
 }
 
 export interface RequestReflog extends RepoRequest {
@@ -735,6 +809,7 @@ export interface RequestPushStash extends RepoRequest {
 	readonly command: 'pushStash';
 	readonly message: string;
 	readonly includeUntracked: boolean;
+	readonly staged?: boolean;
 }
 export interface ResponsePushStash extends ResponseWithErrorInfo {
 	readonly command: 'pushStash';
@@ -766,6 +841,7 @@ export interface RequestRebase extends RepoRequest {
 	readonly ignoreDate: boolean;
 	readonly interactive: boolean;
 	readonly autosquash: boolean;
+	readonly autostash?: boolean;
 }
 export interface ResponseRebase extends ResponseWithErrorInfo {
 	readonly command: 'rebase';
@@ -1110,7 +1186,16 @@ export type RequestMessage =
 	| RequestWorktreeList
 	| RequestWorktreeAdd
 	| RequestWorktreeRemove
-	| RequestWorktreePrune;
+	| RequestWorktreeLock
+	| RequestWorktreeUnlock
+	| RequestWorktreeOpen
+	| RequestWorktreePrune
+	| RequestSkipOperation
+	| RequestClearStashes
+	| RequestCreatePatch
+	| RequestStageAndCommit
+	| RequestUpdateSubmodules
+	| RequestPushAllTags;
 
 export type ResponseMessage =
 	ResponseAbortOperation
@@ -1194,4 +1279,13 @@ export type ResponseMessage =
 	| ResponseWorktreeList
 	| ResponseWorktreeAdd
 	| ResponseWorktreeRemove
-	| ResponseWorktreePrune;
+	| ResponseWorktreeLock
+	| ResponseWorktreeUnlock
+	| ResponseWorktreeOpen
+	| ResponseWorktreePrune
+	| ResponseSkipOperation
+	| ResponseClearStashes
+	| ResponseCreatePatch
+	| ResponseStageAndCommit
+	| ResponseUpdateSubmodules
+	| ResponsePushAllTags;

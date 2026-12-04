@@ -1,6 +1,7 @@
 // Visual Studio Code command wrappers: the user-facing actions (diffs, files,
 // archives, pull requests, dialogs) shared across the extension host.
 
+import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { getConfig } from '../config';
@@ -10,6 +11,68 @@ import { t } from '../i18n';
 import { ErrorInfo, GitFileStatus, PullRequestConfig, PullRequestProvider } from '../types';
 import { UNCOMMITTED, abbrevCommit } from './git';
 import { doesFileExist } from './paths';
+
+/**
+ * Derive a default `.patch` file name for a commit from its formatted patch subject (mirroring
+ * `git format-patch`'s `0001-<subject>.patch` convention), falling back to `<abbrevHash>.patch`.
+ */
+export function defaultPatchFileName(commitHash: string, patch: string): string {
+	const subjectMatch = patch.match(/^Subject:\s*(?:\[PATCH[^\]]*\]\s*)?(.+)$/m);
+	if (subjectMatch !== null) {
+		const slug = subjectMatch[1]
+			.trim()
+			.replace(/[^a-zA-Z0-9._-]+/g, '-')
+			.replace(/^[-.]+|[-.]+$/g, '')
+			.substring(0, 50)
+			.replace(/[-.]+$/, '');
+		if (slug !== '') {
+			return '0001-' + slug + '.patch';
+		}
+	}
+	return abbrevCommit(commitHash) + '.patch';
+}
+
+/**
+ * Create a patch for a commit (`git format-patch -1`), prompt the user for a destination path,
+ * write the patch to disk, and open the saved file in an editor.
+ * @param repo The path of the repository.
+ * @param commitHash The hash of the commit to format as a patch.
+ * @param dataSource The DataSource instance used to generate the patch.
+ * @returns A promise resolving to the ErrorInfo of the executed command (NULL on success or user cancellation).
+ */
+export async function createPatch(repo: string, commitHash: string, dataSource: DataSource): Promise<ErrorInfo> {
+	let patch: string;
+	try {
+		patch = await dataSource.formatPatch(repo, commitHash);
+	} catch (e) {
+		return e instanceof Error ? e.message : String(e);
+	}
+
+	let uri: vscode.Uri | undefined;
+	try {
+		uri = await vscode.window.showSaveDialog({
+			defaultUri: vscode.Uri.file(path.join(repo, defaultPatchFileName(commitHash, patch))),
+			saveLabel: t('patchSaveLabel'),
+			filters: { [t('patchFileFilter')]: ['patch', 'diff'] }
+		});
+	} catch (_) {
+		return t('patchNoSaveDialog');
+	}
+
+	if (!uri) {
+		return null;
+	}
+
+	try {
+		await fs.promises.writeFile(uri.fsPath, patch, 'utf8');
+		const doc = await vscode.workspace.openTextDocument(uri);
+		await vscode.window.showTextDocument(doc, { preview: false });
+		void showInformationMessage(t('patchSaved', uri.fsPath));
+		return null;
+	} catch (e) {
+		return e instanceof Error ? e.message : String(e);
+	}
+}
 
 /**
  * Create an archive of a repository at a specific reference, and save to disk.

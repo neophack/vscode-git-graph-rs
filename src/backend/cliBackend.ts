@@ -653,21 +653,26 @@ export class CliBackend implements GitBackend {
 	/** A tag in full, read from the ref as `for-each-ref` reports it. */
 	public async getTagDetails(repo: string, tagName: string): Promise<GitTagDetails> {
 		const ref = `refs/tags/${tagName}`;
+		// Include %(refname) and a record terminator so nested tag namespaces (e.g. `v1` alongside
+		// `v1/alpha`, which `git for-each-ref refs/tags/v1` matches as a prefix) never bleed into
+		// the requested tag's message or impersonate a missing tag.
 		const format = [
+			'%(refname)',
 			'%(objectname)',
 			'%(taggername)',
 			'%(taggeremail)',
 			'%(taggerdate:unix)',
 			'%(contents:signature)',
 			'%(contents)'
-		].join(SEPARATOR);
+		].join(SEPARATOR) + '%00';
 		const out = await this.run(['for-each-ref', ref, `--format=${format}`], repo);
-		const data = out.split(SEPARATOR);
-		if (data.length < 6 || data[0] === '') {
+		const records = out.split('\0').map((record) => record.replace(/^\r?\n/, '')).filter((record) => record !== '');
+		const matched = records.map((record) => record.split(SEPARATOR)).find((fields) => fields.length >= 7 && fields[0] === ref);
+		if (matched === undefined || matched[1] === '') {
 			throw new GitBackendError('NotFound', `Could not find the tag ${tagName}`);
 		}
-		const signed = data[4] !== '';
-		const taggerDate = parseInt(data[3], 10);
+		const signed = matched[5] !== '';
+		const taggerDate = parseInt(matched[4], 10);
 		const signature = signed
 			? (await this.getTagSignature(repo, tagName)) ?? {
 				key: '',
@@ -676,17 +681,17 @@ export class CliBackend implements GitBackend {
 			}
 			: null;
 		return {
-			hash: data[0],
-			taggerName: data[1],
-			taggerEmail: data[2].substring(data[2].startsWith('<') ? 1 : 0, data[2].length - (data[2].endsWith('>') ? 1 : 0)),
+			hash: matched[1],
+			taggerName: matched[2],
+			taggerEmail: matched[3].substring(matched[3].startsWith('<') ? 1 : 0, matched[3].length - (matched[3].endsWith('>') ? 1 : 0)),
 			// A lightweight tag has no tagger date to parse; the epoch stands in where the
 			// original's parse produced nothing.
 			taggerDate: Number.isNaN(taggerDate) ? 0 : taggerDate,
 			message: removeTrailingBlankLines(
-				data
-					.slice(5)
+				matched
+					.slice(6)
 					.join(SEPARATOR)
-					.replace(data[4], '')
+					.replace(matched[5], '')
 					.split(EOL)
 			).join('\n'),
 			signature

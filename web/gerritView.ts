@@ -78,26 +78,24 @@ function showGerritReviewInfo(view: GitGraphView, hash: string) {
 		dialog.showError(strings.gerritReviewDialogTitle, strings.gerritNoReviewInfo, null, null);
 		return;
 	}
-	showGerritDialog(state);
+	showGerritDialog(view, state);
 }
 
-function showGerritDialog(state: GG.GerritChangeState) {
+function showGerritDialog(view: GitGraphView, state: GG.GerritChangeState) {
 	const score = formatGerritScore;
 	const statusClass = state.status === 'merged' ? 'st-merged' : state.status === 'abandoned' ? 'st-abandoned' : (state.wip ? 'st-wip' : 'st-open');
 	const statusText = statusClass === 'st-merged' ? strings.gerritStatusMerged : statusClass === 'st-abandoned' ? strings.gerritStatusAbandoned : (statusClass === 'st-wip' ? strings.gerritStatusWip : strings.gerritStatusOpen);
 	const icons = GERRIT_EVENT_ICONS;
 
-	// state.events is newest → oldest: the change author is the actor of the oldest "Create change" event
 	const createdEvent = state.events.slice().reverse().find((event) => event.type === 'created');
 	const owner = createdEvent !== undefined && createdEvent.reviewer !== undefined ? createdEvent.reviewer : null;
 
 	let timeline = '', hasDetails = false;
 	for (const event of state.events) {
-		// Older webview states (persisted before rawFull existed) may lack the full record
 		const hasFull = typeof event.rawFull === 'string' && event.rawFull.trim() !== '';
 		if (hasFull) hasDetails = true;
 		const detail = hasFull ? '<pre class="gg-event-detail">' + escapeHtml(event.rawFull) + '</pre>' : '';
-		timeline += '<div class="gg-event' + (hasFull ? ' gg-event-expandable' : '') + '"' + (hasFull ? ' title="' + strings.gerritToggleNoteDb + '"' : '') + '>' +
+		timeline += '<div class="gg-event' + (hasFull ? ' gg-event-expandable' : '') + '" data-event-type="' + escapeHtml(event.type) + '"' + (hasFull ? ' title="' + strings.gerritToggleNoteDb + '"' : '') + '>' +
 			'<div class="gg-event-row">' +
 			(detail !== '' ? '<span class="gg-event-toggle">' + SVG_ICONS.chevronDown + '</span>' : '') +
 			'<span class="gg-event-icon">' + (icons[event.type] || '•') + '</span>' +
@@ -108,8 +106,6 @@ function showGerritDialog(state: GG.GerritChangeState) {
 			detail +
 			'</div>';
 	}
-	// The staged Gerrit load sends the badges' part of the states first and the timelines last: a
-	// dialog opened in between says so, rather than showing a silently empty timeline
 	const timelinePending = state.events.length === 0 && state.eventsPending === true;
 
 	dialog.showMessage(
@@ -132,24 +128,50 @@ function showGerritDialog(state: GG.GerritChangeState) {
 		'<div class="gg-score"><span class="gg-score-name">' + strings.gerritCodeReviewLabel + '</span><span class="gg-score-value cr' + state.codeReview + '">' + score(state.codeReview) + '</span></div>' +
 		'<div class="gg-score"><span class="gg-score-name">' + strings.gerritVerifiedLabel + '</span><span class="gg-score-value v' + state.verified + '">' + score(state.verified) + '</span></div>' +
 		'</div>' +
+		'<div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;">' +
+		'<span class="roundedBtn gerritCheckoutBtn" role="button" tabindex="0">' + escapeHtml(strings.gerritCheckoutAction) + '</span>' +
+		'<span class="roundedBtn gerritCherryPickBtn" role="button" tabindex="0">' + escapeHtml(strings.gerritCherryPickAction) + '</span>' +
+		'<span class="roundedBtn gerritCopyChangeBtn" role="button" tabindex="0">' + escapeHtml(strings.gerritCopyChangeAction) + '</span>' +
+		'</div>' +
+		'<div style="display:flex;align-items:center;justify-content:space-between;">' +
 		'<div class="gg-section">' + strings.gerritTimelineLabel + '</div>' +
+		'<div class="gerritEventFilters" style="display:flex;gap:4px;font-size:11px;">' +
+		'<span class="roundedBtn gerritFilterBtn active" data-filter="all" role="button" tabindex="0">' + escapeHtml(strings.gerritFilterAll) + '</span>' +
+		'<span class="roundedBtn gerritFilterBtn" data-filter="vote" role="button" tabindex="0">' + escapeHtml(strings.gerritFilterVotes) + '</span>' +
+		'<span class="roundedBtn gerritFilterBtn" data-filter="comment" role="button" tabindex="0">' + escapeHtml(strings.gerritFilterComments) + '</span>' +
+		'<span class="roundedBtn gerritFilterBtn" data-filter="patchset" role="button" tabindex="0">' + escapeHtml(strings.gerritFilterPatchsets) + '</span>' +
+		'</div></div>' +
 		'<div class="gg-timeline">' + (timelinePending ? '<span class="gg-hint">' + SVG_ICONS.loading + strings.gerritEventsPending + '</span>' : timeline) + '</div>' +
 		(hasDetails && !timelinePending ? '<span class="gg-hint">' + strings.gerritEventsHint + '</span>' : '') +
 		'</div>'
 	);
 
-	// Show an ✕ close icon in the top-right corner instead of the bottom Close button
 	dialog.useCloseIcon();
-
-	// Expand/collapse the detailed NoteDb record of an event when its row is clicked
 	dialog.onClick('.gg-event-expandable', (elem) => elem.classList.toggle('expanded'));
+	dialog.onClick('.gerritCheckoutBtn', () => {
+		dialog.close();
+		runAction({ command: 'checkoutCommit', repo: view.currentRepo, commitHash: state.headHash }, strings.checkingOutCommit);
+	});
+	dialog.onClick('.gerritCherryPickBtn', () => {
+		dialog.close();
+		runAction({ command: 'cherrypickCommit', repo: view.currentRepo, commitHash: state.headHash, parentIndex: 0, recordOrigin: false, noCommit: false }, strings.cherryPickingCommit);
+	});
+	dialog.onClick('.gerritCopyChangeBtn', () => {
+		sendMessage({ command: 'copyToClipboard', type: 'Gerrit Change', data: state.url !== null ? state.url : String(state.change) });
+	});
+	dialog.onClick('.gerritFilterBtn', (btn) => {
+		const filter = btn.getAttribute('data-filter') || 'all';
+		const allBtns = document.querySelectorAll('.gerritFilterBtn');
+		for (let i = 0; i < allBtns.length; i++) alterClass(<HTMLElement>allBtns[i], 'active', allBtns[i] === btn);
+		const events = document.querySelectorAll('.gg-timeline .gg-event');
+		for (let i = 0; i < events.length; i++) {
+			const ev = <HTMLElement>events[i];
+			const evType = ev.getAttribute('data-event-type') || '';
+			ev.style.display = filter === 'all' || evType === filter ? '' : 'none';
+		}
+	});
 }
 
-/**
- * Refresh the review information dialog of a change whose events just arrived (the last stage of
- * the Gerrit load), in place. Does nothing when no review dialog is open: any other dialog that
- * replaced it removed its marker element from the DOM.
- */
 function refreshGerritReviewDialog(view: GitGraphView) {
 	const elem = document.querySelector<HTMLElement>('.dialog .gg-dialog[data-change]');
 	if (elem === null) return;
@@ -157,7 +179,7 @@ function refreshGerritReviewDialog(view: GitGraphView) {
 	for (const hash of Object.keys(view.gerritStates)) {
 		const state = view.gerritStates[hash];
 		if (state.change === change && !state.eventsPending) {
-			showGerritDialog(state);
+			showGerritDialog(view, state);
 			return;
 		}
 	}

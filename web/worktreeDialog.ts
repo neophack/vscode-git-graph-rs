@@ -81,17 +81,19 @@ class WorktreeDialog {
 		} else {
 			html = '<table class="worktreeTable"><tbody>';
 			for (const worktree of this.worktrees) {
-				// The tooltip targets (the prunable badge, the remove button) must pass their own
-				// classes through helpTooltipAttrs' className parameter: a separate class attribute
-				// before it would win over the tooltip's, and the parser would drop the latter -
-				// silently disabling the tooltip
 				const badges = (worktree.isMain ? ' <span class="worktreeBadge worktreeBadgeMain">' + escapeHtml(strings.worktreeMainBadge) + '</span>' : '')
 					+ (worktree.locked ? ' <span class="worktreeBadge worktreeBadgeLocked">' + escapeHtml(strings.worktreeLocked) + '</span>' : '')
 					+ (worktree.prunable ? ' <span ' + helpTooltipAttrs(strings.worktreePrunableInfo, 'worktreeBadge worktreeBadgePrunable') + '>' + escapeHtml(strings.worktreePrunable) + '</span>' : '');
+				const lockBtn = worktree.isMain ? '' : (worktree.locked
+					? '<span ' + helpTooltipAttrs(strings.worktreeUnlockTitle, 'worktreeUnlockBtn') + ' role="button" tabindex="0">🔓</span>'
+					: '<span ' + helpTooltipAttrs(strings.worktreeLockTitle, 'worktreeLockBtn') + ' role="button" tabindex="0">🔒</span>');
 				html += '<tr class="worktreeRow" data-path="' + escapeHtml(worktree.path) + '">'
 					+ '<td class="worktreePathCol">' + escapeHtml(worktree.path) + badges + '</td>'
 					+ '<td class="worktreeBranchCol">' + (worktree.branch !== null ? escapeHtml(worktree.branch) : '<i>' + escapeHtml(strings.worktreeDetached) + ' (' + abbrevCommit(worktree.hash) + ')</i>') + '</td>'
 					+ '<td class="worktreeActionsCol">'
+					+ '<span ' + helpTooltipAttrs(strings.worktreeOpenTitle, 'worktreeOpenBtn') + ' role="button" tabindex="0">' + SVG_ICONS.openFile + '</span>'
+					+ '<span ' + helpTooltipAttrs(strings.worktreeCopyPathTitle, 'worktreeCopyBtn') + ' role="button" tabindex="0">' + SVG_ICONS.copy + '</span>'
+					+ lockBtn
 					+ (worktree.isMain ? '' : '<span ' + helpTooltipAttrs(strings.worktreeRemoveTitle, 'worktreeRemoveBtn') + ' role="button">' + SVG_ICONS.trash + '</span>')
 					+ '</td></tr>';
 			}
@@ -101,16 +103,39 @@ class WorktreeDialog {
 			+ '<div id="worktreePruneBtn" class="roundedBtn" role="button" tabindex="0">' + escapeHtml(strings.worktreePruneTitle) + '</div>';
 		this.contentElem.innerHTML = html;
 
-		const removeBtns = this.contentElem.querySelectorAll('.worktreeRemoveBtn');
-		for (let i = 0; i < removeBtns.length; i++) {
-			const btn = <HTMLElement>removeBtns[i];
-			const path = (<HTMLElement>btn.closest('.worktreeRow'))!.getAttribute('data-path')!;
-			makeKeyboardActivatable(btn);
-			btn.addEventListener('click', (e) => {
-				e.stopPropagation();
-				this.removeWorktreeAction(path);
-			});
-		}
+		const bindAction = (selector: string, handler: (wtPath: string) => void) => {
+			const btns = this.contentElem.querySelectorAll(selector);
+			for (let i = 0; i < btns.length; i++) {
+				const btn = <HTMLElement>btns[i];
+				const wtPath = (<HTMLElement>btn.closest('.worktreeRow'))!.getAttribute('data-path')!;
+				makeKeyboardActivatable(btn);
+				btn.addEventListener('click', (e) => {
+					e.stopPropagation();
+					handler(wtPath);
+				});
+			}
+		};
+
+		bindAction('.worktreeOpenBtn', (wtPath) => {
+			sendMessage({ command: 'worktreeOpen', path: wtPath });
+		});
+		bindAction('.worktreeCopyBtn', (wtPath) => {
+			sendMessage({ command: 'copyToClipboard', type: 'Worktree Path', data: wtPath });
+		});
+		bindAction('.worktreeLockBtn', (wtPath) => {
+			dialog.showForm(strings.worktreeLockTitle, [
+				{ type: DialogInputType.Text, name: strings.worktreeLockReasonLabel, default: '', placeholder: strings.worktreeLockReasonPlaceholder }
+			], strings.worktreeLockTitle, (values) => {
+				const reason = (<string>values[0]).trim();
+				runAction({ command: 'worktreeLock', repo: this.view.currentRepo, path: wtPath, reason: reason === '' ? null : reason }, strings.worktreeLocking);
+			}, null);
+		});
+		bindAction('.worktreeUnlockBtn', (wtPath) => {
+			runAction({ command: 'worktreeUnlock', repo: this.view.currentRepo, path: wtPath }, strings.worktreeUnlocking);
+		});
+		bindAction('.worktreeRemoveBtn', (wtPath) => {
+			this.removeWorktreeAction(wtPath);
+		});
 
 		const addBtn = document.getElementById('worktreeAddBtn')!;
 		makeKeyboardActivatable(addBtn);
@@ -131,28 +156,26 @@ class WorktreeDialog {
 		const branchOptions = view.gitBranches
 			.filter((b) => !b.startsWith('remotes/'))
 			.map((b) => ({ name: b + (checkedOutBranches.has(b) ? ' ' + strings.worktreeAlreadyCheckedOut : ''), value: b }));
-		// Default to a branch git will actually accept: an already-checked-out branch cannot be
-		// checked out in a NEW worktree (git refuses), so defaulting to the current branch made
-		// the dialog's own default submission fail every time. A branch that is checked out is
-		// still selectable explicitly — as the start point of a new branch.
 		const defaultStartPoint = (branchOptions.find((option) => !checkedOutBranches.has(option.value)) ?? branchOptions[0] ?? { value: '' }).value;
 
 		dialog.showForm(strings.worktreeAddTitle, [
 			{ type: DialogInputType.Text, name: strings.worktreePathLabel, default: '', placeholder: strings.worktreePathPlaceholder },
 			{ type: DialogInputType.Select, name: strings.worktreeStartPointLabel, options: branchOptions, default: defaultStartPoint },
-			{ type: DialogInputType.Text, name: strings.worktreeNewBranchLabel, default: '', placeholder: strings.worktreeNewBranchPlaceholder, info: strings.worktreeNewBranchInfo }
+			{ type: DialogInputType.Text, name: strings.worktreeNewBranchLabel, default: '', placeholder: strings.worktreeNewBranchPlaceholder, info: strings.worktreeNewBranchInfo },
+			{ type: DialogInputType.Checkbox, name: strings.worktreeDetachCheckbox, value: false, info: strings.worktreeDetachInfo }
 		], strings.worktreeAddTitle, (values) => {
-			const path = (<string>values[0]).trim(), startPoint = <string>values[1], newBranch = (<string>values[2]).trim();
-			if (path === '') {
+			const wtPath = (<string>values[0]).trim(), startPoint = <string>values[1], newBranch = (<string>values[2]).trim(), detach = <boolean>values[3];
+			if (wtPath === '') {
 				dialog.showError(strings.worktreeAddTitle, strings.worktreePathEmptyError, null, null);
 				return;
 			}
 			runAction({
 				command: 'worktreeAdd',
 				repo: view.currentRepo,
-				path: path,
+				path: wtPath,
 				branch: startPoint,
-				newBranch: newBranch === '' ? null : newBranch
+				newBranch: detach || newBranch === '' ? null : newBranch,
+				detach: detach
 			}, strings.addingWorktree);
 		}, null);
 	}
