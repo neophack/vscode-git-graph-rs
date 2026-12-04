@@ -3003,18 +3003,26 @@ function safeRealpath(dir: string): string {
 }
 
 function parseSubmoduleStatusLine(line: string): { status: GitSubmoduleStatus, hash: string, path: string, describe: string | null } | null {
-	const match = line.match(/^([ +\-U])([0-9a-f]{40,64}) (.+?)(?: \(([^)]+)\))?$/);
+	const match = line.match(/^([ +\-U])([0-9a-f]{40,64}) (.+)$/);
 	if (match === null) return null;
 	const prefix = match[1];
 	const status = prefix === '-' ? GitSubmoduleStatus.Uninitialized
 		: prefix === '+' ? GitSubmoduleStatus.Modified
 			: prefix === 'U' ? GitSubmoduleStatus.Conflict
 				: GitSubmoduleStatus.Clean;
+	let path = match[3], describe: string | null = null;
+	if (status !== GitSubmoduleStatus.Uninitialized) {
+		const describeMatch = path.match(/^(.*) \(([^)]+)\)$/);
+		if (describeMatch !== null) {
+			path = describeMatch[1];
+			describe = describeMatch[2];
+		}
+	}
 	return {
 		status,
 		hash: match[2],
-		path: match[3].replace(/\\/g, '/').replace(/\/+$/, ''),
-		describe: match[4] !== undefined ? match[4] : null
+		path: path.replace(/\\/g, '/').replace(/\/+$/, ''),
+		describe
 	};
 }
 

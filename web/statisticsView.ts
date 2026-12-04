@@ -111,7 +111,7 @@ class StatisticsView {
 			makeKeyboardActivatable(row);
 			row.addEventListener('click', () => {
 				this.close();
-				this.view.authorDropdown.selectOption(authorName);
+				this.view.authorDropdown.selectOnlyOption(authorName);
 			});
 		}
 	}

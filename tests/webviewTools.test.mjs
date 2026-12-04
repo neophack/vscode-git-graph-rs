@@ -143,6 +143,57 @@ describe('closing a tool overlay clears its content', () => {
 	});
 });
 
+describe('new repository tool actions', () => {
+	it('selects only the clicked statistics author instead of leaving All Authors active', async () => {
+		const h = await bootView(5);
+		const requests = spyOnRequests(h);
+		click(h, h.document.getElementById('settingsBtn'));
+		const configRequest = requests.filter((message) => message.command === 'loadConfig').at(-1);
+		assert.ok(configRequest !== undefined);
+		h.dispatch({
+			command: 'loadConfig', repo: configRequest.repo, refreshId: configRequest.refreshId, error: null,
+			config: {
+				branches: {}, authors: [{ name: 'Alice', email: 'alice@example.com' }, { name: 'Bob', email: 'bob@example.com' }],
+				diffTool: null, guiDiffTool: null, pushDefault: null, remotes: [],
+				user: { name: { local: null, global: null }, email: { local: null, global: null } }
+			}
+		});
+		click(h, h.document.getElementById('settingsClose'));
+		click(h, h.document.getElementById('statisticsBtn'));
+		h.dispatch({
+			command: 'repoStatistics',
+			authors: [{ name: 'Alice', email: 'alice@example.com', commits: 3 }, { name: 'Bob', email: 'bob@example.com', commits: 2 }],
+			activity: []
+		});
+		requests.length = 0;
+
+		click(h, h.document.querySelector('.statisticsAuthorRow[data-author="Alice"]'));
+		const reload = requests.find((message) => message.command === 'loadCommits');
+		assert.ok(reload !== undefined, 'clicking an author reloads the graph');
+		assert.deepEqual(Array.from(reload.authors), ['Alice']);
+	});
+
+	it('asks only once before clearing all stashes', async () => {
+		const h = await bootView(1);
+		h.state.history[0] = {
+			...h.state.history[0],
+			stash: { baseHash: h.state.history[0].hash, selector: 'stash@{0}', untrackedFilesHash: null }
+		};
+		h.dispatch({ command: 'refresh' });
+		await h.pump();
+		const requests = spyOnRequests(h);
+		const description = h.document.querySelector('#commitTable tr.commit .description');
+		description.dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+		const clearItem = [...h.document.querySelectorAll('.contextMenuItem')].find((item) => item.textContent.includes('Clear All Stashes'));
+		assert.ok(clearItem !== undefined);
+		click(h, clearItem);
+		assert.equal(requests.some((message) => message.command === 'clearStashes'), false, 'the action waits for confirmation');
+
+		click(h, h.document.getElementById('dialogAction'));
+		assert.equal(requests.filter((message) => message.command === 'clearStashes').length, 1, 'one confirmation sends the action');
+	});
+});
+
 describe('the Statistics heatmap tooltips', () => {
 	/** Boot the view and render the overlay with one active cell (Mon 09:00, 4 commits). */
 	async function bootWithHeatmap() {

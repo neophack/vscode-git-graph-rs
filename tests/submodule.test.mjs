@@ -214,6 +214,20 @@ describe('Nested Submodule tree operations (DataSource)', () => {
 		assert.equal(betaCleaned.children.length, 0);
 	});
 
+	it('preserves parentheses in an uninitialized submodule path', async () => {
+		const repo = createOriginRepo('parenthesized-path-parent');
+		git(['submodule', 'add', remoteBeta, 'libs/beta (mirror)'], repo);
+		git(['commit', '-m', 'add parenthesized submodule'], repo);
+		git(['submodule', 'deinit', '-f', '--', 'libs/beta (mirror)'], repo);
+
+		const result = await dataSource.getSubmoduleTree(repo);
+		assert.equal(result.error, null);
+		assert.equal(result.submodules.length, 1);
+		assert.equal(result.submodules[0].path, 'libs/beta (mirror)');
+		assert.equal(result.submodules[0].status, 'uninitialized');
+		assert.equal(result.submodules[0].describe, null);
+	});
+
 	it('rejects option-like paths and URLs to prevent git argument injection', async () => {
 		assert.notEqual(await dataSource.addSubmodule(mainRepo, '--upload-pack=evil', 'libs/x', null), null);
 		assert.notEqual(await dataSource.addSubmodule(mainRepo, 'https://example.com/a.git', '--bad-path', null), null);
