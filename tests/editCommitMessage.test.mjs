@@ -76,15 +76,30 @@ function makeDataSource() {
 	);
 }
 
-/** The gg-amend-* temporary files currently present in the system temp directory. */
+/** The gg-amend-* temporary files currently present in this suite's private temp directory. */
 const amendTempFiles = () => fs.readdirSync(os.tmpdir()).filter((name) => /^gg-amend-(seq|msg|message)-/.test(name));
 
 /** Wait until no gg-amend-* file beyond the ones in `before` is left (unlink is asynchronous). */
 async function waitForTempCleanup(before) {
-	for (let i = 0; i < 100; i++) {
+	for (let i = 0; i < 500; i++) {
 		if (amendTempFiles().every((name) => before.includes(name))) return;
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		await new Promise((resolve) => setTimeout(resolve, 20));
 	}
+}
+
+/**
+ * Assert that the operation left no gg-amend-* file behind. The files present *before* the
+ * operation are exempt: this suite's own earlier tests unlink theirs asynchronously, and under
+ * load that deletion completes seconds later — mid-way through a later test — so a file counted
+ * into a baseline may legitimately be gone by the assertion, while a file that is still beyond
+ * the baseline is one this operation failed to clean up.
+ */
+function assertTempCleaned(before, message) {
+	assert.deepEqual(
+		amendTempFiles().filter((name) => !before.includes(name)),
+		[],
+		message
+	);
 }
 
 /** Initialise a repository with the given commit subjects, each commit adding its own file. */
@@ -142,10 +157,11 @@ describe('editing the message of an earlier commit', () => {
 		assert.equal(subject(rootHash()), 'first', 'the earlier history is untouched');
 		assert.equal(commitCount(), 3, 'no commit is lost or added');
 		await waitForTempCleanup(tempFilesBefore);
-		assert.deepEqual(amendTempFiles(), tempFilesBefore, 'the temporary editor and message files are cleaned up');
+		assertTempCleaned(tempFilesBefore, 'the temporary editor and message files are cleaned up');
 	});
 
 	it('rewords the root commit', async () => {
+		const tempFilesBefore = amendTempFiles();
 		const error = await dataSource.editCommitMessage(repoPath, rootHash(), 'first, reworded at the root\n\nroot body');
 
 		assert.equal(error, null, `the root reword must succeed, got: ${error}`);
@@ -153,6 +169,8 @@ describe('editing the message of an earlier commit', () => {
 		assert.equal(body(rootHash()), 'root body');
 		assert.equal(subject('HEAD'), 'third');
 		assert.equal(commitCount(), 3);
+		await waitForTempCleanup(tempFilesBefore);
+		assertTempCleaned(tempFilesBefore, 'the temporary editor and message files are cleaned up');
 	});
 
 	it('amends the HEAD commit directly', async () => {
@@ -184,6 +202,7 @@ describe('editing the message of an earlier commit', () => {
 	});
 
 	it('keeps uncommitted changes across the reword (autostash)', async () => {
+		const tempFilesBefore = amendTempFiles();
 		fs.writeFileSync(path.join(repoPath, 'uncommitted.txt'), 'work in progress\n');
 
 		const error = await dataSource.editCommitMessage(repoPath, hash('HEAD~1'), 'second, reworded around a dirty tree');
@@ -191,6 +210,8 @@ describe('editing the message of an earlier commit', () => {
 		assert.equal(error, null, `the reword must succeed, got: ${error}`);
 		assert.equal(fs.readFileSync(path.join(repoPath, 'uncommitted.txt'), 'utf8'), 'work in progress\n');
 		assert.equal(git(['status', '--porcelain']).trim(), '?? uncommitted.txt');
+		await waitForTempCleanup(tempFilesBefore);
+		assertTempCleaned(tempFilesBefore, 'the temporary editor and message files are cleaned up');
 	});
 
 	it('changes the author of the HEAD commit, keeping its message and author date', async () => {
@@ -221,7 +242,7 @@ describe('editing the message of an earlier commit', () => {
 		assert.equal(author('HEAD'), 'Head Author <head@example.com>', 'the re-created descendant keeps its rewritten author');
 		assert.equal(commitCount(), 3, 'no commit is lost or added');
 		await waitForTempCleanup(tempFilesBefore);
-		assert.deepEqual(amendTempFiles(), tempFilesBefore, 'the temporary editor and message files are cleaned up');
+		assertTempCleaned(tempFilesBefore, 'the temporary editor and message files are cleaned up');
 	});
 
 	it('changes the author of the root commit', async () => {
@@ -268,7 +289,7 @@ describe('editing the message of an earlier commit', () => {
 		assert.match(String(error), /ENOSPC/);
 		assert.equal(subject('HEAD~1'), subjectBefore, 'the failed edit changes nothing');
 		await waitForTempCleanup(tempFilesBefore);
-		assert.deepEqual(amendTempFiles(), tempFilesBefore, 'the temp files written before the failure are cleaned up');
+		assertTempCleaned(tempFilesBefore, 'the temp files written before the failure are cleaned up');
 	});
 });
 
