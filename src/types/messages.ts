@@ -1,7 +1,7 @@
 import type { GerritChangeState, GerritStatusFilter } from './gerrit';
 import type {
 	GitCommit, GitCommitDetails, GitCommitStash,
-	GitActivityCell, GitAuthorStat, GitConfigLocation, GitConflictPrediction, GitFileChange, GitFileStatus, GitLineCounts, GitOperationState, GitOperationType, GitPushBranchMode, GitReflogEntry, GitRepoConfig, GitWorktree,
+	GitActivityCell, GitAuthorStat, GitConfigLocation, GitConflictPrediction, GitFileChange, GitFileStatus, GitLineCounts, GitOperationState, GitOperationType, GitPushBranchMode, GitReflogEntry, GitRepoConfig, GitSubmoduleNode, GitWorktree,
 	GitResetMode, GitStash, GitTagDetails
 } from './git';
 import type { PullRequestConfig, PullRequestInfo } from './pullRequest';
@@ -634,6 +634,76 @@ export interface ResponseUpdateSubmodules extends ResponseWithErrorInfo {
 	readonly command: 'updateSubmodules';
 }
 
+export interface RequestSubmoduleList extends RepoRequest {
+	readonly command: 'submoduleList';
+}
+export interface ResponseSubmoduleList extends ResponseWithErrorInfo {
+	readonly command: 'submoduleList';
+	readonly repo: string;
+	readonly submodules: ReadonlyArray<GitSubmoduleNode>;
+}
+
+export interface RequestSubmoduleUpdate extends RepoRequest {
+	readonly command: 'submoduleUpdate';
+	readonly targetRepo: string;
+	readonly submodulePath: string | null;
+	readonly init: boolean;
+	readonly recursive: boolean;
+	readonly remote: boolean;
+}
+export interface ResponseSubmoduleUpdate extends ResponseWithErrorInfo {
+	readonly command: 'submoduleUpdate';
+}
+
+export interface RequestSubmoduleSync extends RepoRequest {
+	readonly command: 'submoduleSync';
+	readonly targetRepo: string;
+	readonly submodulePath: string | null;
+	readonly recursive: boolean;
+}
+export interface ResponseSubmoduleSync extends ResponseWithErrorInfo {
+	readonly command: 'submoduleSync';
+}
+
+export interface RequestSubmoduleAdd extends RepoRequest {
+	readonly command: 'submoduleAdd';
+	readonly targetRepo: string;
+	readonly url: string;
+	readonly path: string;
+	readonly branch: string | null;
+}
+export interface ResponseSubmoduleAdd extends ResponseWithErrorInfo {
+	readonly command: 'submoduleAdd';
+}
+
+export interface RequestSubmoduleDeinit extends RepoRequest {
+	readonly command: 'submoduleDeinit';
+	readonly targetRepo: string;
+	readonly submodulePath: string;
+	readonly force: boolean;
+}
+export interface ResponseSubmoduleDeinit extends ResponseWithErrorInfo {
+	readonly command: 'submoduleDeinit';
+}
+
+export interface RequestSubmoduleRemove extends RepoRequest {
+	readonly command: 'submoduleRemove';
+	readonly targetRepo: string;
+	readonly submodulePath: string;
+	readonly force: boolean;
+}
+export interface ResponseSubmoduleRemove extends ResponseWithErrorInfo {
+	readonly command: 'submoduleRemove';
+}
+
+export interface RequestSubmoduleOpen extends BaseMessage {
+	readonly command: 'submoduleOpen';
+	readonly path: string;
+}
+export interface ResponseSubmoduleOpen extends ResponseWithErrorInfo {
+	readonly command: 'submoduleOpen';
+}
+
 export interface RequestPushAllTags extends RepoRequest {
 	readonly command: 'pushAllTags';
 	readonly remote: string;
@@ -1195,6 +1265,13 @@ export type RequestMessage =
 	| RequestCreatePatch
 	| RequestStageAndCommit
 	| RequestUpdateSubmodules
+	| RequestSubmoduleList
+	| RequestSubmoduleUpdate
+	| RequestSubmoduleSync
+	| RequestSubmoduleAdd
+	| RequestSubmoduleDeinit
+	| RequestSubmoduleRemove
+	| RequestSubmoduleOpen
 	| RequestPushAllTags;
 
 export type ResponseMessage =
@@ -1288,4 +1365,11 @@ export type ResponseMessage =
 	| ResponseCreatePatch
 	| ResponseStageAndCommit
 	| ResponseUpdateSubmodules
+	| ResponseSubmoduleList
+	| ResponseSubmoduleUpdate
+	| ResponseSubmoduleSync
+	| ResponseSubmoduleAdd
+	| ResponseSubmoduleDeinit
+	| ResponseSubmoduleRemove
+	| ResponseSubmoduleOpen
 	| ResponsePushAllTags;

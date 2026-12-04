@@ -70,24 +70,34 @@ class ContextMenu {
 		menu.className = 'contextMenu' + (checked ? ' checked' : '') + (className !== null ? ' ' + className : '');
 		menu.style.opacity = '0';
 		menu.innerHTML = html;
+		const isMobile = document.body.classList.contains(CLASS_MOBILE_MODE);
 		// The mobile layout shows the menu as a full-screen action sheet (mobile.css), so it must
 		// live on <body>: inside a frame such as #view (position:fixed, a stacking context of its
 		// own) no z-index could lift it above the Commit Details sheet it is often opened from.
-		// Its position is set by the stylesheet there, so the frame-relative maths below is moot.
-		(document.body.classList.contains(CLASS_MOBILE_MODE) ? document.body : frameElem).appendChild(menu);
-		const menuBounds = menu.getBoundingClientRect(), frameBounds = frameElem.getBoundingClientRect();
-		const relativeX = event.pageX + menuBounds.width < frameBounds.right
-			? -2 // context menu fits to the right
-			: event.pageX - menuBounds.width > frameBounds.left
-				? 2 - menuBounds.width // context menu fits to the left
-				: -2 - (menuBounds.width - (frameBounds.width - (event.pageX - frameBounds.left))); // Overlap the context menu horizontally with the cursor
-		const relativeY = event.pageY + menuBounds.height < frameBounds.bottom
-			? -2 // context menu fits below
-			: event.pageY - menuBounds.height > frameBounds.top
-				? 2 - menuBounds.height // context menu fits above
-				: -2 - (menuBounds.height - (frameBounds.height - (event.pageY - frameBounds.top))); // Overlap the context menu vertically with the cursor
-		menu.style.left = (frameElem.scrollLeft + Math.max(event.pageX - frameBounds.left + relativeX, 2)) + 'px';
-		menu.style.top = Math.max(event.clientY - frameBounds.top + relativeY, 2) + 'px';
+		// Its position is set by the stylesheet there, so the viewport maths below is skipped.
+		(isMobile ? document.body : frameElem).appendChild(menu);
+		if (!isMobile) {
+			const margin = 4;
+			const viewportWidth = window.innerWidth;
+			const viewportHeight = window.innerHeight;
+			const maxHeight = Math.max(80, Math.floor(viewportHeight - margin * 2));
+			menu.style.maxHeight = maxHeight + 'px';
+
+			const menuBounds = menu.getBoundingClientRect();
+			const menuHeight = Math.min(menuBounds.height, maxHeight);
+			const left = event.clientX + menuBounds.width <= viewportWidth - margin
+				? event.clientX - 2 // fits to the right of the cursor
+				: event.clientX - menuBounds.width >= margin
+					? event.clientX - menuBounds.width + 2 // fits to the left of the cursor
+					: viewportWidth - menuBounds.width - margin; // clamp within the right edge
+			const top = event.clientY + menuHeight <= viewportHeight - margin
+				? event.clientY - 2 // fits below the cursor
+				: event.clientY - menuHeight >= margin
+					? event.clientY - menuHeight + 2 // fits above the cursor
+					: viewportHeight - menuHeight - margin; // clamp within the bottom edge
+			menu.style.left = Math.max(margin, Math.round(left)) + 'px';
+			menu.style.top = Math.max(margin, Math.round(top)) + 'px';
+		}
 		menu.style.opacity = '1';
 		this.elem = menu;
 		this.onClose = onClose;

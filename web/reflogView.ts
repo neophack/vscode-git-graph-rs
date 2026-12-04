@@ -70,6 +70,7 @@ class ReflogView {
 		this.view.settingsWidget.close();
 		this.view.statisticsView.close();
 		this.view.worktreeDialog.close();
+		this.view.submoduleDialog.close();
 		this.widgetElem.classList.add(CLASS_ACTIVE);
 		this.renderControls();
 		this.load();

@@ -10,7 +10,7 @@ import { getConfig } from './config';
 import { GerritDataSource } from './gerrit';
 import { t } from './i18n';
 import { Logger } from './logger';
-import { ActionedUser, CommitOrdering, ErrorInfo, ErrorInfoExtensionPrefix, GerritChangeState, GitActivityCell, GitAuthorStat, GitCommit, GitCommitDetails, GitCommitStash, GitConfigLocation, GitConflictPrediction, GitFileChange, GitLineCounts, GitOperationState, GitOperationType, GitPushBranchMode, GitReflogEntry, GitWorktree, GitRepoConfig, GitRepoConfigBranches, GitResetMode, GitSignature, GitSignatureStatus, GitStash, GitTagDetails, LossWarning, MergeActionOn, RebaseActionOn, SquashMessageFormat, TagType } from './types';
+import { ActionedUser, CommitOrdering, ErrorInfo, ErrorInfoExtensionPrefix, GerritChangeState, GitActivityCell, GitAuthorStat, GitCommit, GitCommitDetails, GitCommitStash, GitConfigLocation, GitConflictPrediction, GitFileChange, GitLineCounts, GitOperationState, GitOperationType, GitPushBranchMode, GitReflogEntry, GitSubmoduleNode, GitSubmoduleStatus, GitWorktree, GitRepoConfig, GitRepoConfigBranches, GitResetMode, GitSignature, GitSignatureStatus, GitStash, GitTagDetails, LossWarning, MergeActionOn, RebaseActionOn, SquashMessageFormat, TagType } from './types';
 import { GitExecutable, unableToFindGitMsg } from './utils/findGit';
 import {
 	GitVersionRequirement,
@@ -597,6 +597,218 @@ export class DataSource extends Disposable {
 	 */
 	public updateSubmodules(repo: string) {
 		return this.runGitCommand(['submodule', 'update', '--init', '--recursive'], repo);
+	}
+
+	/**
+	 * Build the recursive submodule tree of a repository, supporting nested submodules
+	 * (submodules that themselves contain submodules).
+	 */
+	public async getSubmoduleTree(repo: string): Promise<{ submodules: GitSubmoduleNode[], error: ErrorInfo }> {
+		try {
+			const visited = new Set<string>();
+			visited.add(safeRealpath(repo));
+			const submodules = await this.buildSubmoduleTree(repo, '', visited, 0);
+			return { submodules, error: null };
+		} catch (error) {
+			return { submodules: [], error: error instanceof Error ? error.message : String(error) };
+		}
+	}
+
+	private async buildSubmoduleTree(repoDir: string, prefix: string, visited: Set<string>, depth: number): Promise<GitSubmoduleNode[]> {
+		if (depth > 16) return [];
+
+		let statusLines: string[];
+		try {
+			statusLines = await this.gitOutput(['submodule', 'status'], repoDir, (stdout) =>
+				stdout.split(EOL_REGEX).filter((line) => line.length > 0)
+			);
+		} catch (_) {
+			return [];
+		}
+		if (statusLines.length === 0) return [];
+
+		const metaByPath = await this.readGitmodulesMeta(repoDir);
+		const parentRepoPath = getPathFromUri(vscode.Uri.file(path.normalize(repoDir)));
+
+		const nodes: GitSubmoduleNode[] = [];
+		for (const line of statusLines) {
+			const parsed = parseSubmoduleStatusLine(line);
+			if (parsed === null) continue;
+			const relPath = parsed.path;
+			const meta = metaByPath.get(relPath);
+			const name = meta !== undefined ? meta.name : relPath;
+			const url = meta !== undefined ? meta.url : null;
+			const configuredBranch = meta !== undefined ? meta.branch : null;
+			const fullRelativePath = prefix !== '' ? prefix + '/' + relPath : relPath;
+			const absolutePath = getPathFromUri(vscode.Uri.file(path.normalize(path.join(repoDir, relPath))));
+
+			let currentBranch: string | null = null;
+			let dirty = false;
+			let children: GitSubmoduleNode[] = [];
+
+			if (parsed.status !== GitSubmoduleStatus.Uninitialized && fs.existsSync(path.join(absolutePath, '.git'))) {
+				const canonical = safeRealpath(absolutePath);
+				const [branchResult, dirtyResult] = await Promise.all([
+					this.gitOutput(['symbolic-ref', '--short', 'HEAD'], absolutePath, (stdout) => stdout.trim() || null).catch(() => null),
+					this.gitOutput(['status', '--porcelain'], absolutePath, (stdout) => stdout.trim() !== '').catch(() => false)
+				]);
+				currentBranch = branchResult;
+				dirty = dirtyResult;
+				if (!visited.has(canonical)) {
+					visited.add(canonical);
+					children = await this.buildSubmoduleTree(absolutePath, fullRelativePath, visited, depth + 1);
+				}
+			}
+
+			nodes.push({
+				name,
+				path: relPath,
+				fullRelativePath,
+				absolutePath,
+				parentRepoPath,
+				url,
+				configuredBranch,
+				currentBranch,
+				hash: parsed.hash,
+				describe: parsed.describe,
+				status: parsed.status,
+				dirty,
+				children
+			});
+		}
+		return nodes;
+	}
+
+	private async readGitmodulesMeta(repoDir: string): Promise<Map<string, { name: string, url: string | null, branch: string | null }>> {
+		const result = new Map<string, { name: string, url: string | null, branch: string | null }>();
+		const gitmodulesPath = path.join(repoDir, '.gitmodules');
+		if (!fs.existsSync(gitmodulesPath)) return result;
+
+		let lines: string[];
+		try {
+			lines = await this.gitOutput(['config', '--file', '.gitmodules', '--list'], repoDir, (stdout) =>
+				stdout.split(EOL_REGEX).filter((line) => line !== '')
+			);
+		} catch (_) {
+			return result;
+		}
+
+		const byName = new Map<string, { path?: string, url: string | null, branch: string | null }>();
+		for (const line of lines) {
+			const eqIdx = line.indexOf('=');
+			if (eqIdx === -1) continue;
+			const key = line.substring(0, eqIdx);
+			const value = line.substring(eqIdx + 1);
+			const match = key.match(/^submodule\.(.+)\.(path|url|branch)$/);
+			if (match === null) continue;
+			const name = match[1], prop = match[2];
+			let entry = byName.get(name);
+			if (entry === undefined) {
+				entry = { url: null, branch: null };
+				byName.set(name, entry);
+			}
+			if (prop === 'path') entry.path = value.replace(/\\/g, '/').replace(/\/+$/, '');
+			else if (prop === 'url') entry.url = value;
+			else if (prop === 'branch') entry.branch = value;
+		}
+
+		for (const [name, entry] of byName) {
+			if (entry.path !== undefined) {
+				result.set(entry.path, { name, url: entry.url, branch: entry.branch });
+			}
+		}
+		return result;
+	}
+
+	/**
+	 * Update one or all submodules in `targetRepo`.
+	 */
+	public updateSubmodule(targetRepo: string, submodulePath: string | null, init: boolean, recursive: boolean, remote: boolean) {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['submodulePath', submodulePath, 'url']);
+		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
+
+		const args = ['submodule', 'update'];
+		if (init) args.push('--init');
+		if (recursive) args.push('--recursive');
+		if (remote) args.push('--remote');
+		if (submodulePath !== null && submodulePath.trim() !== '') args.push('--', submodulePath.trim());
+		return this.runGitCommand(args, targetRepo);
+	}
+
+	/**
+	 * Sync URL configuration of one or all submodules in `targetRepo`.
+	 */
+	public syncSubmodule(targetRepo: string, submodulePath: string | null, recursive: boolean) {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['submodulePath', submodulePath, 'url']);
+		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
+
+		const args = ['submodule', 'sync'];
+		if (recursive) args.push('--recursive');
+		if (submodulePath !== null && submodulePath.trim() !== '') args.push('--', submodulePath.trim());
+		return this.runGitCommand(args, targetRepo);
+	}
+
+	/**
+	 * Add a new submodule under `targetRepo`.
+	 */
+	public addSubmodule(targetRepo: string, url: string, submodulePath: string, branch: string | null) {
+		const trimmedUrl = url.trim(), trimmedPath = submodulePath.trim(), trimmedBranch = branch !== null && branch.trim() !== '' ? branch.trim() : null;
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['url', trimmedUrl, 'url'], ['path', trimmedPath, 'url'], ['branch', trimmedBranch, 'ref']);
+		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
+
+		const args = ['submodule', 'add'];
+		if (trimmedBranch !== null) args.push('-b', trimmedBranch);
+		args.push('--', trimmedUrl, trimmedPath);
+		return this.runGitCommand(args, targetRepo);
+	}
+
+	/**
+	 * Deinitialise a submodule in `targetRepo`.
+	 */
+	public deinitSubmodule(targetRepo: string, submodulePath: string, force: boolean) {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['submodulePath', submodulePath, 'url']);
+		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
+
+		const args = ['submodule', 'deinit'];
+		if (force) args.push('-f');
+		args.push('--', submodulePath);
+		return this.runGitCommand(args, targetRepo);
+	}
+
+	/**
+	 * Completely remove a submodule from `targetRepo` (deinit + git rm + clean `.git/modules/<name>`).
+	 */
+	public async removeSubmodule(targetRepo: string, submodulePath: string, force: boolean): Promise<ErrorInfo> {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['submodulePath', submodulePath, 'url']);
+		if (unsafeArgs !== null) return unsafeArgs;
+
+		const metaByPath = await this.readGitmodulesMeta(targetRepo);
+		const moduleName = metaByPath.get(submodulePath)?.name ?? submodulePath;
+
+		const deinitErr = await this.deinitSubmodule(targetRepo, submodulePath, force);
+		if (deinitErr !== null) return deinitErr;
+
+		const rmArgs = ['rm'];
+		if (force) rmArgs.push('-f');
+		rmArgs.push('--', submodulePath);
+		const rmErr = await this.runGitCommand(rmArgs, targetRepo);
+		if (rmErr !== null) return rmErr;
+
+		// Clean up the cached gitdir under `<git-dir>/modules/<name>` so re-adding at the same path works cleanly.
+		try {
+			const gitDirOutput = await this.gitOutput(['rev-parse', '--git-dir'], targetRepo, (stdout) => stdout.trim());
+			const gitDir = path.isAbsolute(gitDirOutput) ? gitDirOutput : path.join(targetRepo, gitDirOutput);
+			const modulesRoot = path.resolve(gitDir, 'modules');
+			for (const candidate of new Set([moduleName, submodulePath])) {
+				const target = path.resolve(modulesRoot, candidate);
+				if (target.startsWith(modulesRoot + path.sep) && fs.existsSync(target)) {
+					fs.rmSync(target, { recursive: true, force: true });
+				}
+			}
+		} catch (_) {
+			// Best-effort cleanup of `.git/modules`: the submodule itself is already removed from index and `.gitmodules`.
+		}
+		return null;
 	}
 
 	/**
@@ -2780,6 +2992,30 @@ export class DataSource extends Disposable {
  */
 function getConfigValue(configs: GitConfigSet, key: string) {
 	return typeof configs[key] !== 'undefined' ? configs[key] : null;
+}
+
+function safeRealpath(dir: string): string {
+	try {
+		return fs.realpathSync(dir);
+	} catch (_) {
+		return path.resolve(dir);
+	}
+}
+
+function parseSubmoduleStatusLine(line: string): { status: GitSubmoduleStatus, hash: string, path: string, describe: string | null } | null {
+	const match = line.match(/^([ +\-U])([0-9a-f]{40,64}) (.+?)(?: \(([^)]+)\))?$/);
+	if (match === null) return null;
+	const prefix = match[1];
+	const status = prefix === '-' ? GitSubmoduleStatus.Uninitialized
+		: prefix === '+' ? GitSubmoduleStatus.Modified
+			: prefix === 'U' ? GitSubmoduleStatus.Conflict
+				: GitSubmoduleStatus.Clean;
+	return {
+		status,
+		hash: match[2],
+		path: match[3].replace(/\\/g, '/').replace(/\/+$/, ''),
+		describe: match[4] !== undefined ? match[4] : null
+	};
 }
 
 /**

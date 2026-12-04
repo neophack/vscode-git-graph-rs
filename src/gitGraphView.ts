@@ -423,6 +423,7 @@ export class GitGraphView extends Disposable {
 		'deleteTag', 'deleteUserDetails', 'dropCommit', 'dropStash', 'editRemote', 'editUserDetails', 'fetch', 'fetchIntoLocalBranch', 'gerritSetFetchRefs', 'merge',
 		'popStash', 'pruneRemote', 'pullBranch', 'pushAllTags', 'pushBranch', 'pushStash', 'pushTag', 'rebase', 'renameBranch',
 		'resetFileToRevision', 'resetToCommit', 'revertCommit', 'editCommitMessage', 'skipOperation', 'stageAndCommit', 'undoLastCommit', 'updateSubmodules',
+		'submoduleUpdate', 'submoduleSync', 'submoduleAdd', 'submoduleDeinit', 'submoduleRemove',
 		'worktreeAdd', 'worktreeLock', 'worktreeUnlock', 'worktreeRemove', 'worktreePrune'
 	]);
 
@@ -1089,6 +1090,51 @@ export class GitGraphView extends Disposable {
 					error: await this.dataSource.updateSubmodules(msg.repo)
 				});
 				break;
+			case 'submoduleList': {
+				const result = await this.dataSource.getSubmoduleTree(msg.repo);
+				this.sendMessage({
+					command: 'submoduleList',
+					repo: msg.repo,
+					submodules: result.submodules,
+					error: result.error
+				});
+				break;
+			}
+			case 'submoduleUpdate': {
+				const err = await this.dataSource.updateSubmodule(msg.targetRepo, msg.submodulePath, msg.init, msg.recursive, msg.remote);
+				this.sendMessage({ command: 'submoduleUpdate', error: err });
+				break;
+			}
+			case 'submoduleSync': {
+				const err = await this.dataSource.syncSubmodule(msg.targetRepo, msg.submodulePath, msg.recursive);
+				this.sendMessage({ command: 'submoduleSync', error: err });
+				break;
+			}
+			case 'submoduleAdd': {
+				const err = await this.dataSource.addSubmodule(msg.targetRepo, msg.url, msg.path, msg.branch);
+				this.sendMessage({ command: 'submoduleAdd', error: err });
+				break;
+			}
+			case 'submoduleDeinit': {
+				const err = await this.dataSource.deinitSubmodule(msg.targetRepo, msg.submodulePath, msg.force);
+				this.sendMessage({ command: 'submoduleDeinit', error: err });
+				break;
+			}
+			case 'submoduleRemove': {
+				const err = await this.dataSource.removeSubmodule(msg.targetRepo, msg.submodulePath, msg.force);
+				this.sendMessage({ command: 'submoduleRemove', error: err });
+				break;
+			}
+			case 'submoduleOpen': {
+				let openErr: ErrorInfo = null;
+				try {
+					await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(msg.path), true);
+				} catch (e) {
+					openErr = e instanceof Error ? e.message : String(e);
+				}
+				this.sendMessage({ command: 'submoduleOpen', error: openErr });
+				break;
+			}
 			case 'pushAllTags':
 				this.sendMessage({
 					command: 'pushAllTags',

@@ -1153,6 +1153,7 @@ body.mobileMode .contextMenu{
 	left:0 !important;
 	right:0;
 	bottom:0;
+	max-height:none;
 	display:flex;
 	flex-direction:column;
 	padding:0 max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
@@ -1398,7 +1399,7 @@ body.mobileMode #findPosition{
 
 /* ---------- Full-screen panels: settings, reflog, statistics, worktrees ---------- */
 
-body.mobileMode #settingsWidget, body.mobileMode #reflogWidget, body.mobileMode #statisticsWidget, body.mobileMode #worktreeWidget{
+body.mobileMode #settingsWidget, body.mobileMode #reflogWidget, body.mobileMode #statisticsWidget, body.mobileMode #worktreeWidget, body.mobileMode #submoduleWidget{
 	top:-110vh;
 	left:0;
 	right:0;
@@ -1424,7 +1425,7 @@ body.mobileMode #settingsWidget, body.mobileMode #reflogWidget, body.mobileMode 
 	visibility:hidden;
 	transition:none;
 }
-body.mobileMode #settingsWidget.active, body.mobileMode #reflogWidget.active, body.mobileMode #statisticsWidget.active, body.mobileMode #worktreeWidget.active{
+body.mobileMode #settingsWidget.active, body.mobileMode #reflogWidget.active, body.mobileMode #statisticsWidget.active, body.mobileMode #worktreeWidget.active, body.mobileMode #submoduleWidget.active{
 	top:0;
 	visibility:visible;
 	animation:ggMobilePanelIn 200ms var(--gg-ease, ease-out);
@@ -1433,7 +1434,7 @@ body.mobileMode #settingsWidget.active, body.mobileMode #reflogWidget.active, bo
 	from{ opacity:0; transform:translateY(-14px); }
 	to{ opacity:1; transform:none; }
 }
-body.mobileMode #settingsClose, body.mobileMode #reflogClose, body.mobileMode #statisticsClose, body.mobileMode #worktreeClose{
+body.mobileMode #settingsClose, body.mobileMode #reflogClose, body.mobileMode #statisticsClose, body.mobileMode #worktreeClose, body.mobileMode #submoduleClose{
 	width:36px;
 	height:36px;
 	top:max(8px, env(safe-area-inset-top));
@@ -1444,7 +1445,7 @@ body.mobileMode #settingsClose, body.mobileMode #reflogClose, body.mobileMode #s
 	border-radius:50%;
 	background-color:var(--m-fill);
 }
-body.mobileMode #settingsClose svg, body.mobileMode #reflogClose svg, body.mobileMode #statisticsClose svg, body.mobileMode #worktreeClose svg{
+body.mobileMode #settingsClose svg, body.mobileMode #reflogClose svg, body.mobileMode #statisticsClose svg, body.mobileMode #worktreeClose svg, body.mobileMode #submoduleClose svg{
 	position:static;
 }
 body.mobileMode .settingsGlobalCheckbox, body.mobileMode #settingsWidget label{
@@ -1452,7 +1453,7 @@ body.mobileMode .settingsGlobalCheckbox, body.mobileMode #settingsWidget label{
 	align-items:center;
 	min-height:var(--m-target);
 }
-body.mobileMode #settingsWidget .roundedBtn, body.mobileMode #reflogLoadMoreBtn, body.mobileMode #worktreeWidget .roundedBtn{
+body.mobileMode #settingsWidget .roundedBtn, body.mobileMode #reflogLoadMoreBtn, body.mobileMode #worktreeWidget .roundedBtn, body.mobileMode #submoduleWidget .roundedBtn{
 	min-height:var(--m-target);
 	line-height:var(--m-target);
 	border:none;

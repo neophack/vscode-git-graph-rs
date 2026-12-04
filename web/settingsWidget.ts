@@ -71,6 +71,7 @@ class SettingsWidget {
 		// they can never stack invisibly on top of each other
 		this.view.reflogView.close();
 		this.view.worktreeDialog.close();
+		this.view.submoduleDialog.close();
 		this.view.statisticsView.close();
 		alterClass(this.widgetElem, CLASS_TRANSITION, isInitialLoad);
 		this.widgetElem.classList.add(CLASS_ACTIVE);
@@ -309,6 +310,7 @@ class SettingsWidget {
 			repoHtml += '<div class="settingsSection"><h3>' + strings.settingsSectionTools + '</h3><div class="settingsSectionButtons">' +
 				'<div id="openReflogView" class="toolBtn">' + SVG_ICONS.commit + strings.settingsOpenReflog + '</div>' +
 				'<div id="openWorktreeDialog" class="toolBtn">' + SVG_ICONS.package + strings.settingsOpenWorktrees + '</div>' +
+				'<div id="openSubmoduleDialog" class="toolBtn">' + SVG_ICONS.fileTree + strings.settingsOpenSubmodules + '</div>' +
 				'</div></div>';
 
 			repoHtml += '<div class="settingsSection"><h3>' + strings.settingsSectionConfig + '</h3><div class="settingsSectionButtons">' +
@@ -871,6 +873,7 @@ class SettingsWidget {
 			// so the tool slides down in its place instead of the two overlays stacking
 			document.getElementById('openReflogView')!.addEventListener('click', () => this.openRepositoryTool(this.view.reflogView));
 			document.getElementById('openWorktreeDialog')!.addEventListener('click', () => this.openRepositoryTool(this.view.worktreeDialog));
+			document.getElementById('openSubmoduleDialog')!.addEventListener('click', () => this.openRepositoryTool(this.view.submoduleDialog));
 
 			makeKeyboardActivatableCollection(this.widgetElem, '.settingsSectionButtons > div, .settingsSection > table td.btns > div, .hideRemoteBtn, .authorSwitchRow');
 		}

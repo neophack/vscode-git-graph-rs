@@ -142,6 +142,44 @@ export interface GitWorktree {
 	readonly isMain: boolean;
 }
 
+/** Status of a submodule entry relative to its parent repository's recorded commit. */
+export const enum GitSubmoduleStatus {
+	Clean = 'clean',
+	Uninitialized = 'uninitialized',
+	Modified = 'modified',
+	Conflict = 'conflict'
+}
+
+/** One node in the recursive submodule tree of a repository. */
+export interface GitSubmoduleNode {
+	/** Submodule name from `.gitmodules` (defaults to its relative path if unnamed). */
+	readonly name: string;
+	/** Path relative to its immediate parent repository (POSIX forward slashes). */
+	readonly path: string;
+	/** Full path relative to the root repository (POSIX forward slashes). */
+	readonly fullRelativePath: string;
+	/** Absolute filesystem path of the submodule directory on disk. */
+	readonly absolutePath: string;
+	/** Absolute filesystem path of the immediate parent repository containing this submodule. */
+	readonly parentRepoPath: string;
+	/** Configured remote URL from `.gitmodules` or `.git/config`, or NULL if unknown. */
+	readonly url: string | null;
+	/** Configured tracking branch from `.gitmodules`, or NULL if unset. */
+	readonly configuredBranch: string | null;
+	/** Currently checked-out branch inside the initialized submodule, or NULL if detached/uninitialized. */
+	readonly currentBranch: string | null;
+	/** Commit hash reported by `git submodule status` (or recorded hash if uninitialized). */
+	readonly hash: string;
+	/** Optional describe/ref text from `git submodule status` (e.g. `heads/main`). */
+	readonly describe: string | null;
+	/** Status relative to the parent repository's index. */
+	readonly status: GitSubmoduleStatus;
+	/** TRUE if the initialized submodule has uncommitted working-tree changes. */
+	readonly dirty: boolean;
+	/** Nested child submodules inside this submodule (empty if uninitialized or none). */
+	readonly children: ReadonlyArray<GitSubmoduleNode>;
+}
+
 /** One entry of a reflog page, newest first. */
 export interface GitReflogEntry {
 	readonly hash: string;

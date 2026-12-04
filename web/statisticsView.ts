@@ -36,6 +36,7 @@ class StatisticsView {
 		this.view.settingsWidget.close();
 		this.view.reflogView.close();
 		this.view.worktreeDialog.close();
+		this.view.submoduleDialog.close();
 		this.widgetElem.classList.add(CLASS_ACTIVE);
 		this.contentElem.innerHTML = '<div class="statisticsLoading">' + SVG_ICONS.loading + '</div>';
 		sendMessage({ command: 'repoStatistics', repo: this.view.currentRepo });

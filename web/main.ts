@@ -149,6 +149,7 @@ class GitGraphView {
 	public readonly conflictBanner: ConflictBanner;
 	public readonly reflogView: ReflogView;
 	public readonly worktreeDialog: WorktreeDialog;
+	public readonly submoduleDialog: SubmoduleDialog;
 	public readonly statisticsView: StatisticsView;
 	public readonly repoDropdown: Dropdown;
 	public readonly branchDropdown: Dropdown;
@@ -256,6 +257,7 @@ class GitGraphView {
 		this.conflictBanner = new ConflictBanner(this);
 		this.reflogView = new ReflogView(this);
 		this.worktreeDialog = new WorktreeDialog(this);
+		this.submoduleDialog = new SubmoduleDialog(this);
 		this.statisticsView = new StatisticsView(this);
 
 		alterClass(document.body, CLASS_BRANCH_LABELS_ALIGNED_TO_GRAPH, this.config.referenceLabels.branchLabelsAlignedToGraph);
@@ -460,6 +462,7 @@ class GitGraphView {
 		if (switchingRepo) this.settingsWidget.close();
 		this.reflogView.close();
 		this.worktreeDialog.close();
+		this.submoduleDialog.close();
 		this.statisticsView.close();
 		this.saveState();
 		this.refresh(true);
@@ -3164,6 +3167,32 @@ window.addEventListener('load', () => {
 			case 'worktreeList':
 				gitGraph.worktreeDialog.processListResponse(msg);
 				break;
+			case 'submoduleList':
+				gitGraph.submoduleDialog.processListResponse(msg);
+				break;
+			case 'submoduleUpdate':
+				refreshOrDisplayError(msg.error, strings.errSubmoduleUpdate);
+				gitGraph.submoduleDialog.refresh();
+				break;
+			case 'submoduleSync':
+				refreshOrDisplayError(msg.error, strings.errSubmoduleSync);
+				gitGraph.submoduleDialog.refresh();
+				break;
+			case 'submoduleAdd':
+				refreshOrDisplayError(msg.error, strings.errSubmoduleAdd);
+				gitGraph.submoduleDialog.refresh();
+				break;
+			case 'submoduleDeinit':
+				refreshOrDisplayError(msg.error, strings.errSubmoduleDeinit);
+				gitGraph.submoduleDialog.refresh();
+				break;
+			case 'submoduleRemove':
+				refreshOrDisplayError(msg.error, strings.errSubmoduleRemove);
+				gitGraph.submoduleDialog.refresh();
+				break;
+			case 'submoduleOpen':
+				finishOrDisplayError(msg.error, strings.errSubmoduleOpen, true);
+				break;
 			case 'repoStatistics':
 				gitGraph.statisticsView.processResponse(msg);
 				break;
@@ -3606,6 +3635,10 @@ function getDataLossRisk(msg: GG.RequestMessage): string | null {
 			return formatStr(strings.riskResetFile, escapeHtml(msg.filePath));
 		case 'worktreeRemove':
 			return msg.force ? formatStr(strings.riskWorktreeRemoveForce, escapeHtml(msg.path)) : null;
+		case 'submoduleDeinit':
+			return msg.force ? formatStr(strings.riskSubmoduleDeinitForce, escapeHtml(msg.submodulePath)) : null;
+		case 'submoduleRemove':
+			return formatStr(strings.riskSubmoduleRemove, escapeHtml(msg.submodulePath));
 		case 'createBranch':
 			return msg.force ? formatStr(strings.riskCreateBranchForce, escapeHtml(msg.branchName)) : null;
 		case 'addTag':

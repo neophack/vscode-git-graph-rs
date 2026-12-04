@@ -36,6 +36,7 @@ class WorktreeDialog {
 		this.view.settingsWidget.close();
 		this.view.statisticsView.close();
 		this.view.reflogView.close();
+		this.view.submoduleDialog.close();
 		this.widgetElem.classList.add(CLASS_ACTIVE);
 		this.load();
 	}

@@ -1,0 +1,342 @@
+/* Submodule Management Widget: mirrors the Settings Widget / Reflog / Worktree fixed-overlay pattern */
+
+#submoduleWidget{
+	display:block;
+	position:fixed;
+	top:-158px;
+	right:28px;
+	width:720px;
+	max-width:calc(100vw - 56px);
+	box-sizing:border-box;
+	min-height:80px;
+	max-height:82vh;
+	padding:0 12px 12px 12px;
+	z-index:31;
+	background-color:var(--vscode-editorWidget-background);
+	box-shadow:var(--gg-shadow-2, 0 2px 8px var(--vscode-widget-shadow));
+	color:var(--vscode-editorSuggestWidget-foreground);
+	fill:var(--vscode-editorSuggestWidget-foreground);
+	fill-opacity:0.75;
+	font-size:13px;
+	overflow-x:hidden;
+	overflow-y:auto;
+	transition:top var(--gg-dur-base, 180ms) var(--gg-ease, ease-out);
+}
+#submoduleWidget.active{
+	top:0;
+}
+
+#submoduleWidget h2{
+	margin:8px 10px;
+	padding:0;
+	font-size:16px;
+	line-height:24px;
+	text-align:center;
+}
+
+#submoduleClose{
+	position:absolute;
+	width:24px;
+	height:24px;
+	top:8px;
+	right:10px;
+	cursor:pointer;
+	z-index:33;
+}
+#submoduleClose svg{
+	position:absolute;
+	left:4px;
+	top:4px;
+	width:16px !important;
+	height:16px !important;
+}
+#submoduleClose:hover{
+	fill-opacity:1;
+}
+
+.submoduleControlsBar{
+	display:flex;
+	align-items:center;
+	gap:6px;
+	margin:4px 0 6px 0;
+}
+#submoduleFilterInput{
+	flex:1 1 auto;
+	min-width:0;
+	height:26px;
+	padding:2px 8px;
+	box-sizing:border-box;
+	border:1px solid rgba(128,128,128,0.4);
+	border-radius:3px;
+	background-color:var(--vscode-input-background);
+	color:var(--vscode-input-foreground);
+	font-size:12px;
+}
+.submoduleIconBtn{
+	display:inline-flex;
+	align-items:center;
+	justify-content:center;
+	width:26px;
+	height:26px;
+	border-radius:3px;
+	cursor:pointer;
+	flex-shrink:0;
+}
+.submoduleIconBtn:hover{
+	background-color:rgba(128,128,128,0.18);
+	fill-opacity:1;
+}
+.submoduleIconBtn svg{
+	width:14px !important;
+	height:14px !important;
+}
+
+.submoduleToolbarActions{
+	display:flex;
+	flex-wrap:wrap;
+	gap:6px;
+	margin:0 0 8px 0;
+}
+#submoduleWidget .submoduleToolbarActions .roundedBtn{
+	display:inline-block;
+	height:25px;
+	margin:0;
+	padding:0 14px;
+	border-radius:13px;
+	line-height:25px;
+	font-size:12px;
+	text-align:center;
+}
+
+.submoduleSummaryBar{
+	display:flex;
+	flex-wrap:wrap;
+	gap:10px;
+	padding:4px 8px;
+	margin-bottom:6px;
+	border-radius:4px;
+	background-color:rgba(128,128,128,0.1);
+	font-size:11.5px;
+}
+.submoduleSummaryWarn{
+	color:var(--vscode-editorWarning-foreground, #cca700);
+}
+.submoduleSummaryDirty{
+	color:var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d);
+}
+
+.submoduleLoading, .submoduleEmpty, .submoduleError{
+	text-align:center;
+	padding:20px 0;
+	opacity:0.75;
+}
+.submoduleError{
+	color:var(--vscode-errorForeground, #f48771);
+	opacity:1;
+}
+.submoduleLoading svg{
+	width:24px;
+	height:32px;
+	animation:loadingIconAnimation 2s linear infinite;
+}
+
+.submoduleTree{
+	border:1px solid rgba(128,128,128,0.22);
+	border-radius:4px;
+	overflow:hidden;
+}
+
+.submoduleRootRow{
+	display:flex;
+	align-items:center;
+	gap:6px;
+	padding:6px 10px;
+	background-color:rgba(128,128,128,0.12);
+	border-bottom:1px solid rgba(128,128,128,0.25);
+	font-weight:600;
+}
+.submoduleRootIcon{
+	display:inline-flex;
+	align-items:center;
+	flex-shrink:0;
+}
+.submoduleRootIcon svg{
+	width:14px !important;
+	height:14px !important;
+}
+.submoduleRootName{
+	overflow:hidden;
+	text-overflow:ellipsis;
+	white-space:nowrap;
+}
+
+.submoduleTreeList{
+	list-style:none;
+	margin:0;
+	padding:0;
+}
+.submoduleTreeItem{
+	margin:0;
+	padding:0;
+}
+
+.submoduleNodeRow{
+	display:flex;
+	align-items:flex-start;
+	gap:6px;
+	padding:6px 8px 6px calc(10px + var(--depth, 0) * 20px);
+	border-bottom:1px solid rgba(128,128,128,0.18);
+	position:relative;
+}
+.submoduleNodeRow:hover{
+	background-color:rgba(128,128,128,0.08);
+}
+
+.submoduleToggleBtn, .submoduleToggleSpacer{
+	display:inline-flex;
+	align-items:center;
+	justify-content:center;
+	width:18px;
+	height:18px;
+	margin-top:1px;
+	flex-shrink:0;
+}
+.submoduleToggleBtn{
+	cursor:pointer;
+	border-radius:3px;
+}
+.submoduleToggleBtn:hover{
+	background-color:rgba(128,128,128,0.2);
+	fill-opacity:1;
+}
+.submoduleToggleBtn svg{
+	width:11px !important;
+	height:11px !important;
+	transition:transform 120ms ease-out;
+}
+.submoduleToggleBtn.collapsed svg{
+	transform:rotate(-90deg);
+}
+
+.submoduleFolderIcon{
+	display:inline-flex;
+	align-items:center;
+	margin-top:2px;
+	flex-shrink:0;
+}
+.submoduleFolderIcon svg{
+	width:15px !important;
+	height:15px !important;
+}
+
+.submoduleNodeMain{
+	flex:1 1 auto;
+	min-width:0;
+}
+.submoduleNodeHeader{
+	display:flex;
+	align-items:center;
+	flex-wrap:wrap;
+	gap:4px;
+}
+.submoduleNodePath{
+	font-weight:600;
+	word-break:break-all;
+}
+.submoduleNodeMeta{
+	display:flex;
+	align-items:center;
+	flex-wrap:wrap;
+	gap:6px;
+	margin-top:2px;
+	font-size:11.5px;
+	opacity:0.85;
+}
+.submoduleBranchName{
+	display:inline-flex;
+	align-items:center;
+	gap:3px;
+}
+.submoduleBranchName svg{
+	width:10px !important;
+	height:12px !important;
+}
+.submoduleCommitHash{
+	font-family:var(--vscode-editor-font-family, monospace);
+	font-size:11px;
+	padding:0 4px;
+	border-radius:3px;
+	background-color:rgba(128,128,128,0.16);
+}
+.submoduleTrackBranch{
+	opacity:0.8;
+}
+.submoduleUrl{
+	margin-top:2px;
+	font-size:11px;
+	opacity:0.65;
+	overflow:hidden;
+	text-overflow:ellipsis;
+	white-space:nowrap;
+}
+
+.submoduleNodeActions{
+	display:flex;
+	align-items:center;
+	gap:3px;
+	flex-shrink:0;
+	margin-top:1px;
+}
+.submoduleActionBtn{
+	display:inline-flex;
+	align-items:center;
+	justify-content:center;
+	width:22px;
+	height:22px;
+	border-radius:3px;
+	cursor:pointer;
+}
+.submoduleActionBtn:hover{
+	background-color:rgba(128,128,128,0.22);
+	fill-opacity:1;
+}
+.submoduleActionBtn svg{
+	width:13px !important;
+	height:13px !important;
+}
+
+.submoduleBadge{
+	display:inline-block;
+	padding:0 6px;
+	border-radius:8px;
+	font-size:10.5px;
+	line-height:16px;
+	font-weight:500;
+	vertical-align:middle;
+	background-color:rgba(128,128,128,0.2);
+}
+.submoduleBadgeRoot{
+	background-color:rgba(0,122,204,0.22);
+}
+.submoduleBadgeClean{
+	background-color:rgba(0,150,80,0.2);
+}
+.submoduleBadgeUninit{
+	background-color:rgba(150,150,150,0.25);
+	cursor:default;
+}
+.submoduleBadgeModified{
+	background-color:rgba(200,150,0,0.24);
+	cursor:default;
+}
+.submoduleBadgeConflict{
+	background-color:rgba(217,64,64,0.24);
+	cursor:default;
+}
+.submoduleBadgeDirty{
+	background-color:rgba(217,119,6,0.24);
+	cursor:default;
+}
+.submoduleBadgeChildren{
+	background-color:rgba(100,149,237,0.2);
+}

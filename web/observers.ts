@@ -509,7 +509,7 @@ function observeKeyboardEvents(view: GitGraphView) {
 			const activeElem = document.activeElement;
 			if ((activeElem !== null && (activeElem.tagName === 'INPUT' || activeElem.tagName === 'TEXTAREA' || activeElem.tagName === 'SELECT'))
 				|| view.repoDropdown.isOpen() || view.branchDropdown.isOpen() || view.authorDropdown.isOpen()
-				|| view.settingsWidget.isVisible() || view.statisticsView.isVisible() || view.reflogView.isVisible() || view.worktreeDialog.isVisible()) {
+				|| view.settingsWidget.isVisible() || view.statisticsView.isVisible() || view.reflogView.isVisible() || view.worktreeDialog.isVisible() || view.submoduleDialog.isVisible()) {
 				return;
 			}
 
@@ -675,6 +675,12 @@ function observeKeyboardEvents(view: GitGraphView) {
 			} else if (view.worktreeDialog.isVisible()) {
 
 				view.worktreeDialog.close();
+
+				handledEvent(e);
+
+			} else if (view.submoduleDialog.isVisible()) {
+
+				view.submoduleDialog.close();
 
 				handledEvent(e);
 
