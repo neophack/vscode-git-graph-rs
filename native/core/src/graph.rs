@@ -214,15 +214,19 @@ fn resolve_tips(
                 );
             }
             revisions.push("HEAD".to_string());
-        }
-    }
 
-    // Stashes hang off commits that may not be reachable from any branch being shown — under a
-    // branch filter their base can sit outside the filtered history — so their bases are walk
-    // tips in both modes (the CLI reference appends them after its own branch selection, and a
-    // base that no longer resolves is skipped rather than failing the load).
-    for stash in stashes {
-        revisions.push(stash.base_hash.clone());
+            // Stashes hang off commits that may not be reachable from any branch, so their bases
+            // are walk tips here (a base that no longer resolves is skipped rather than failing
+            // the load). A branch filter is the one mode that must not add them: the base sits
+            // outside the filtered history, and walking from it would drag the hidden branches'
+            // whole history back into the graph (issue #18: a stash taken on "dev" resurrected
+            // "dev" and every branch touching the page while only "qa" was selected). This is
+            // where the CLI reference appends the stash bases too — inside its Show All branch.
+            // A stash whose base is on screen anyway is still spliced in by `insert_stashes`.
+            for stash in stashes {
+                revisions.push(stash.base_hash.clone());
+            }
+        }
     }
 
     // The Gerrit change refs allowed through the filter are walked whether the view is showing all

@@ -261,6 +261,55 @@ fn skips_the_stash_rows_when_the_view_hides_stashes() {
 }
 
 #[test]
+fn a_stash_does_not_resurrect_a_hidden_branch_under_a_branch_filter() {
+    require_git!();
+    let mut repo = TestRepo::new();
+    repo.commit_file("a.txt", "1", "first");
+    repo.git(&["checkout", "--quiet", "-b", "qa"]);
+    let qa_tip = repo.commit_file("c.txt", "3", "qa work");
+    // The stash is taken on "dev", a branch the filter below keeps out of the view — its base
+    // commit sits outside the filtered history, exactly where issue #18 leaked it back in.
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.git(&["checkout", "--quiet", "-b", "dev"]);
+    let dev_tip = repo.commit_file("b.txt", "2", "dev work");
+    repo.write("a.txt", "stashed on dev");
+    repo.git(&["stash", "push", "--quiet", "-m", "stashed on dev"]);
+    let stash_hash = repo.rev_parse("refs/stash");
+    repo.git(&["checkout", "--quiet", "qa"]);
+
+    let engine = open(&repo);
+
+    let mut options = view_options(100);
+    options.branches = Some(vec!["qa".to_string()]);
+    let filtered = graph::load_commits(&engine, &options).unwrap();
+    let hashes: Vec<&str> = filtered.commits.iter().map(|c| c.hash.as_str()).collect();
+    assert!(hashes.contains(&qa_tip.as_str()));
+    assert!(
+        !hashes.contains(&dev_tip.as_str()),
+        "the stash taken on dev must not drag dev's history into a filtered graph"
+    );
+    assert!(
+        !hashes.contains(&stash_hash.as_str()),
+        "a stash whose base is outside the filtered history has no row"
+    );
+    assert!(
+        filtered.commits.iter().all(|commit| commit.stash.is_none()),
+        "no stash may be marked on a filtered page"
+    );
+
+    // A base the filter keeps on screen still gains its stash row, hanging off the commit the
+    // stash was taken from.
+    let mut options = view_options(100);
+    options.branches = Some(vec!["dev".to_string()]);
+    let dev_only = graph::load_commits(&engine, &options).unwrap();
+    assert!(dev_only.commits.iter().any(|commit| commit.hash == dev_tip));
+    assert!(
+        dev_only.commits.iter().any(|commit| commit.stash.is_some()),
+        "a stash whose base is in the filtered history is still spliced in"
+    );
+}
+
+#[test]
 fn declines_a_branch_filter_given_as_a_glob_pattern() {
     require_git!();
     let mut repo = TestRepo::new();
@@ -895,13 +944,16 @@ fn flags_the_unmerged_paths_of_a_stopped_merge() {
 }
 
 #[test]
-fn a_stash_hanging_off_the_filtered_branchs_history_is_still_shown() {
+fn a_stash_off_the_filtered_history_stays_out_of_a_filtered_graph() {
     require_git!();
     let mut repo = TestRepo::new();
     repo.commit_file("a.txt", "1", "base");
-    // The stash hangs off the feature branch's head, which a `main`-only view does not reach:
-    // its base is a walk tip in its own right (the CLI reference appends it after its own branch
-    // selection), so the stash survives the branch filter instead of vanishing from the page.
+    // The stash hangs off the feature branch's head, which a `main`-only view does not reach.
+    // Its base must NOT become a walk tip under a branch filter (issue #18): tipping the walk
+    // from it resurrected feature's whole history — and every branch label on the page — in a
+    // view filtered to main alone. The stash bases tip the walk only when the view shows all
+    // branches, as the original extension's Show All branch does; a stash whose base is in the
+    // filtered history is covered by the resurrection test above.
     repo.git(&["checkout", "--quiet", "-b", "feature"]);
     let feature_head = repo.commit_file("f.txt", "f", "feature work");
     repo.write("f.txt", "edited\n");
@@ -914,33 +966,28 @@ fn a_stash_hanging_off_the_filtered_branchs_history_is_still_shown() {
     options.branches = Some(vec!["main".to_string()]);
     let data = graph::load_commits(&engine, &options).unwrap();
 
-    let shown = data
-        .commits
-        .iter()
-        .any(|commit| commit.hash == feature_head);
+    let hashes: Vec<&str> = data.commits.iter().map(|c| c.hash.as_str()).collect();
     assert!(
-        shown,
-        "the stash's base is a walk tip under a branch filter: the feature head must be on the page"
+        !hashes.contains(&feature_head.as_str()),
+        "the stash's base must not be a walk tip under a branch filter (issue #18)"
     );
     assert!(
-        data.commits.iter().any(|commit| commit.stash.is_some()),
-        "the stash row is attached to its base commit"
+        data.commits.iter().all(|commit| commit.stash.is_none()),
+        "no stash row without its base on screen"
     );
 
-    // The reference answer: git walks the branch AND the stash base together. The stash's own
-    // synthetic row (inserted above its base by the engine) is filtered out before comparing.
+    // The reference answer: git walks the branch selection alone, without the stash base. The
+    // unfiltered view tips the walk from the stash bases, which the stash-row tests cover.
     let expected = repo.log_hashes(&[
         "--date-order",
         "-n",
         "101",
         "--ignore-missing",
         "main",
-        &feature_head,
     ]);
     let shown_hashes: Vec<&str> = data
         .commits
         .iter()
-        .filter(|commit| commit.stash.is_none())
         .map(|commit| commit.hash.as_str())
         .collect();
     assert_eq!(

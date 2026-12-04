@@ -141,7 +141,20 @@ export class CliBackend implements GitBackend {
 			const stashesPromise: Promise<GitStash[]> = options.showStashes === false
 				? Promise.resolve([])
 				: this.getStashes(repo).catch(() => [] as GitStash[]);
-			const logPromise = stashesPromise.then((stashes) => this.getLog(repo, options, stashes.map((stash) => stash.baseHash)));
+			// The base hashes become walk tips only when the view shows all branches. Under a
+			// branch filter a stash's base sits outside the filtered history, and tipping the walk
+			// from it would drag the hidden branches' whole history back into the graph (issue
+			// #18: a stash taken on "dev" resurrected "dev" and every branch touching the page
+			// while only "qa" was selected) — the original extension appends the unique stash
+			// bases inside its Show All branch alone, so that is where they go here. A stash whose
+			// base is on screen anyway is still spliced in below.
+			const logPromise = stashesPromise.then((stashes) =>
+				this.getLog(
+					repo,
+					options,
+					options.branches === undefined ? Array.from(new Set(stashes.map((stash) => stash.baseHash))) : []
+				)
+			);
 			const refsPromise = this.readRefs(repo, {
 				showRemoteBranches: options.showRemoteBranches ?? true,
 				showRemoteHeads: options.showRemoteHeads ?? false,

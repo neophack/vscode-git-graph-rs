@@ -667,6 +667,21 @@ describe('the Rust engine and the git CLI agree', () => {
 		assert.ok(!hashes.includes(fixture.feature), 'the second-parent side must be excluded');
 	});
 
+	it('keeps a stash from resurrecting a branch a filter hides the same way', async () => {
+		// The fixture's stash was taken on main (issue #18): under a filter to feature its base
+		// sits outside the filtered history, and tipping the walk from it would drag main's whole
+		// history — and a stash row — back into the graph.
+		const options = { maxCommits: 100, branches: ['feature'], showRemoteBranches: true };
+		const [a, b] = await Promise.all([rust.getCommits(root, options), cli.getCommits(root, options)]);
+		assertSameCommits(a.commits, b.commits, 'branch filter with a stash off history');
+		const real = a.commits.filter((commit) => commit.stash === null);
+		assert.deepEqual(real.map((commit) => commit.hash), [fixture.feature, fixture.first]);
+		assert.ok(
+			a.commits.every((commit) => commit.stash === null),
+			'no stash row without its base on screen'
+		);
+	});
+
 	it('hides the named remotes the same way', async () => {
 		const options = { showRemoteBranches: true, hideRemotes: ['origin'] };
 		const [a, b] = await Promise.all([rust.getRefs(root, options), cli.getRefs(root, options)]);
