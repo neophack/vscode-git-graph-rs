@@ -65,6 +65,40 @@ function initRepo(dir) {
 	git(dir, ['config', 'core.autocrlf', 'false']);
 }
 
+/**
+ * Poll `getWorktrees` until the worktree at `wtPath` satisfies `predicate`, and return it.
+ *
+ * `git worktree lock`/`unlock` resolve the worktree directly through the `.git` file inside it,
+ * but `git worktree list` enumerates the freshly written administrative directory under
+ * `.git/worktrees` — and on the CI runners (a fresh VM whose real-time scanner holds pending
+ * state on just-created files) that enumeration has been observed to come up empty moments
+ * after the worktree was created. `getWorktrees` maps a failed read to `[]` by design (gits
+ * without worktree support report no worktrees), so such a read is indistinguishable from a
+ * genuine miss and is simply retried here. An entry whose own path can no longer be resolved
+ * (e.g. pruned while polling) is skipped rather than aborting the search.
+ *
+ * On expiry, fail with the paths the last read actually returned, so a persistent mismatch is
+ * diagnosable from the CI log alone.
+ */
+async function findWorktree(dataSource, repo, wtPath, predicate, description) {
+	const wanted = fs.realpathSync(wtPath);
+	let lastPaths = [];
+	for (let i = 0; i < 100; i++) {
+		const worktrees = await dataSource.getWorktrees(repo);
+		lastPaths = worktrees.map((w) => w.path);
+		const found = worktrees.find((w) => {
+			try {
+				return fs.realpathSync(w.path) === wanted && predicate(w);
+			} catch (_) {
+				return false;
+			}
+		});
+		if (found !== undefined) return found;
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	}
+	assert.ok(false, `${description}, got: ${JSON.stringify(lastPaths)}`);
+}
+
 describe('Completed 20 modules - DataSource Git operations', () => {
 	let tmpDir;
 	let dataSource;
@@ -125,14 +159,11 @@ describe('Completed 20 modules - DataSource Git operations', () => {
 		assert.equal(fs.existsSync(path.join(wtPath, 'a.txt')), true);
 
 		assert.equal(await dataSource.lockWorktree(repo, wtPath, 'testing lock'), null);
-		const listLocked = await dataSource.getWorktrees(repo);
-		const lockedWt = listLocked.find((w) => fs.realpathSync(w.path) === fs.realpathSync(wtPath));
-		assert.ok(lockedWt, 'detached worktree should appear in getWorktrees');
+		const lockedWt = await findWorktree(dataSource, repo, wtPath, (w) => w.locked === true, 'the locked detached worktree should appear in getWorktrees');
 		assert.equal(lockedWt.locked, true);
 
 		assert.equal(await dataSource.unlockWorktree(repo, wtPath), null);
-		const listUnlocked = await dataSource.getWorktrees(repo);
-		const unlockedWt = listUnlocked.find((w) => fs.realpathSync(w.path) === fs.realpathSync(wtPath));
+		const unlockedWt = await findWorktree(dataSource, repo, wtPath, (w) => w.locked === false, 'the unlocked detached worktree should appear in getWorktrees');
 		assert.equal(unlockedWt.locked, false);
 	});
 
