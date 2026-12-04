@@ -215,6 +215,11 @@
 					"default": true,
 					"description": "%config.git-graph-rs.commitDetailsView.autoCenter.description%"
 				},
+				"git-graph-rs.commitDetailsView.fileListPathFilter": {
+					"type": "boolean",
+					"default": false,
+					"description": "%config.git-graph-rs.commitDetailsView.fileListPathFilter.description%"
+				},
 				"git-graph-rs.commitDetailsView.fileView.fileTree.compactFolders": {
 					"type": "boolean",
 					"default": true,

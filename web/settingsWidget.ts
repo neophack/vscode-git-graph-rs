@@ -349,6 +349,7 @@ class SettingsWidget {
 				SettingsWidget.checkbox('settingsCombineBranchLabels', strings.settingsCombineBranchLabels, viewConfig.referenceLabels.combineLocalAndRemoteBranchLabels, null) +
 				SettingsWidget.checkbox('settingsStickyHeader', strings.settingsStickyHeader, viewConfig.stickyHeader, null) +
 				SettingsWidget.checkbox('settingsRenderMarkdown', strings.settingsRenderMarkdown, viewConfig.markdown, null) +
+				SettingsWidget.checkbox('settingsCdvFileListPathFilter', strings.settingsCdvFileListPathFilter, viewConfig.commitDetailsView.fileListPathFilter, null) +
 				SettingsWidget.checkbox('settingsMobileAdaptation', strings.settingsMobileAdaptation, viewConfig.mobileAdaptation, strings.settingsMobileAdaptationInfo) +
 				'</div>';
 
@@ -436,6 +437,7 @@ class SettingsWidget {
 			this.wireGlobalCheckbox('settingsCombineBranchLabels', 'referenceLabels.combineLocalAndRemoteBranchLabels');
 			this.wireGlobalCheckbox('settingsStickyHeader', 'stickyHeader');
 			this.wireGlobalCheckbox('settingsRenderMarkdown', 'markdown');
+			this.wireGlobalCheckbox('settingsCdvFileListPathFilter', 'commitDetailsView.fileListPathFilter');
 			this.wireGlobalCheckbox('settingsMobileAdaptation', 'mobileAdaptation');
 			this.wireGlobalCheckbox('settingsEnableLog', 'enableLog');
 

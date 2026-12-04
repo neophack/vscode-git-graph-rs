@@ -176,6 +176,7 @@ const WRITABLE_GLOBAL_SETTINGS: { readonly [setting: string]: (value: any) => bo
 	'stickyHeader': isBoolean,
 	'markdown': isBoolean,
 	'mobileAdaptation': isBoolean,
+	'commitDetailsView.fileListPathFilter': isBoolean,
 
 	/* Commit Loading */
 	'repository.commits.initialLoad': isIntegerInRange(1, 100000),

@@ -768,7 +768,7 @@ function renderCommitDetailsView(view: GitGraphView, refresh: boolean) {
 
 		}
 
-		const filesFilterHtml = expandedCommit.fileChanges!.length > 0 ? '<div id="cdvFilesFilterBar"><input id="cdvFilesFilter" type="text" placeholder="' + escapeHtml(strings.cdvFilterFilesPlaceholder) + '" autocomplete="off"><span id="cdvFilesFilterCount"></span></div>' : '';
+		const filesFilterHtml = view.config.commitDetailsView.fileListPathFilter && expandedCommit.fileChanges!.length > 0 ? '<div id="cdvFilesFilterBar"><input id="cdvFilesFilter" type="text" placeholder="' + escapeHtml(strings.cdvFilterFilesPlaceholder) + '" autocomplete="off"><span id="cdvFilesFilterCount"></span></div>' : '';
 		html += '</div>' + (isMobile ? renderMobileFilesHeader(expandedCommit.fileChanges!, expandedCommit.lineCounts.pending, fileViewBtnsHtml) : '') + '<div id="cdvFiles">' + filesFilterHtml + generateFileViewHtml(expandedCommit.fileTree!, expandedCommit.fileChanges!, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, getFileViewType(view), commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending) + '</div><div id="cdvDivider"></div>';
 
 	}
@@ -1516,7 +1516,7 @@ function changeFileViewType(view: GitGraphView, type: GG.FileViewType) {
 
 	const commitOrder = getCommitOrder(view, expandedCommit.commitHash, expandedCommit.compareWithHash === null ? expandedCommit.commitHash : expandedCommit.compareWithHash);
 
-	const filesFilterHtml = expandedCommit.fileChanges.length > 0 ? '<div id="cdvFilesFilterBar"><input id="cdvFilesFilter" type="text" placeholder="' + escapeHtml(strings.cdvFilterFilesPlaceholder) + '" autocomplete="off"><span id="cdvFilesFilterCount"></span></div>' : '';
+	const filesFilterHtml = view.config.commitDetailsView.fileListPathFilter && expandedCommit.fileChanges.length > 0 ? '<div id="cdvFilesFilterBar"><input id="cdvFilesFilter" type="text" placeholder="' + escapeHtml(strings.cdvFilterFilesPlaceholder) + '" autocomplete="off"><span id="cdvFilesFilterCount"></span></div>' : '';
 	filesElem.innerHTML = filesFilterHtml + generateFileViewHtml(expandedCommit.fileTree, expandedCommit.fileChanges, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, type, commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending);
 
 	makeCdvFileViewInteractive(view);

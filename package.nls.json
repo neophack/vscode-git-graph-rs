@@ -15,6 +15,7 @@
 	"command.git-graph-rs.openFile.title": "Open File",
 	"config.title": "Git Graph RS",
 	"config.git-graph-rs.commitDetailsView.autoCenter.description": "Automatically center the Commit Details View when it is opened.",
+	"config.git-graph-rs.commitDetailsView.fileListPathFilter.description": "Show the filter input above the file list in the Commit Details View, which narrows the listed files to those whose path matches the typed query.",
 	"config.git-graph-rs.commitDetailsView.fileView.fileTree.compactFolders.description": "Render the File Tree in the Commit Details View in a compacted form, such that folders with a single child folder are compressed into a single combined folder element.",
 	"config.git-graph-rs.commitDetailsView.fileView.type.description": "Sets the default type of File View used in the Commit Details View. This can be overridden per repository using the controls on the right side of the Commit Details View.",
 	"config.git-graph-rs.commitDetailsView.fileView.type.enumDescription0": "Display files in a tree structure.",

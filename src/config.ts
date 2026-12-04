@@ -68,6 +68,7 @@ class Config {
 	get commitDetailsView(): CommitDetailsViewConfig {
 		return {
 			autoCenter: !!this.config.get('commitDetailsView.autoCenter', true),
+			fileListPathFilter: !!this.config.get('commitDetailsView.fileListPathFilter', false),
 			fileTreeCompactFolders: !!this.config.get('commitDetailsView.fileView.fileTree.compactFolders', true),
 			fileViewType: this.config.get<string>('commitDetailsView.fileView.type', 'File Tree') === 'File List'
 				? FileViewType.List
