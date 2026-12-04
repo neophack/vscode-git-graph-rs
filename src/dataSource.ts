@@ -630,53 +630,91 @@ export class DataSource extends Disposable {
 		const metaByPath = await this.readGitmodulesMeta(repoDir);
 		const parentRepoPath = getPathFromUri(vscode.Uri.file(path.normalize(repoDir)));
 
-		const nodes: GitSubmoduleNode[] = [];
-		for (const line of statusLines) {
-			const parsed = parseSubmoduleStatusLine(line);
-			if (parsed === null) continue;
-			const relPath = parsed.path;
-			const meta = metaByPath.get(relPath);
-			const name = meta !== undefined ? meta.name : relPath;
-			const url = meta !== undefined ? meta.url : null;
-			const configuredBranch = meta !== undefined ? meta.branch : null;
-			const fullRelativePath = prefix !== '' ? prefix + '/' + relPath : relPath;
-			const absolutePath = getPathFromUri(vscode.Uri.file(path.normalize(path.join(repoDir, relPath))));
+		// Nodes (and the recursion into their own submodules) are read concurrently with their
+		// siblings: every read spawns a `git` process, and serialising them would make the load
+		// time the sum of the whole tree's spawns instead of the slowest branch of it.
+		const nodes = await Promise.all(statusLines.map((line) =>
+			this.buildSubmoduleNode(line, repoDir, prefix, parentRepoPath, metaByPath, visited, depth)
+		));
+		return nodes.filter((node): node is GitSubmoduleNode => node !== null);
+	}
 
-			let currentBranch: string | null = null;
-			let dirty = false;
-			let children: GitSubmoduleNode[] = [];
+	private async buildSubmoduleNode(
+		line: string,
+		repoDir: string,
+		prefix: string,
+		parentRepoPath: string,
+		metaByPath: Map<string, { name: string, url: string | null, branch: string | null }>,
+		visited: Set<string>,
+		depth: number
+	): Promise<GitSubmoduleNode | null> {
+		const parsed = parseSubmoduleStatusLine(line);
+		if (parsed === null) return null;
+		const relPath = parsed.path;
+		const meta = metaByPath.get(relPath);
+		const name = meta !== undefined ? meta.name : relPath;
+		const url = meta !== undefined ? meta.url : null;
+		const configuredBranch = meta !== undefined ? meta.branch : null;
+		const fullRelativePath = prefix !== '' ? prefix + '/' + relPath : relPath;
+		const absolutePath = getPathFromUri(vscode.Uri.file(path.normalize(path.join(repoDir, relPath))));
 
-			if (parsed.status !== GitSubmoduleStatus.Uninitialized && fs.existsSync(path.join(absolutePath, '.git'))) {
-				const canonical = safeRealpath(absolutePath);
-				const [branchResult, dirtyResult] = await Promise.all([
-					this.gitOutput(['symbolic-ref', '--short', 'HEAD'], absolutePath, (stdout) => stdout.trim() || null).catch(() => null),
-					this.gitOutput(['status', '--porcelain'], absolutePath, (stdout) => stdout.trim() !== '').catch(() => false)
-				]);
-				currentBranch = branchResult;
-				dirty = dirtyResult;
-				if (!visited.has(canonical)) {
-					visited.add(canonical);
-					children = await this.buildSubmoduleTree(absolutePath, fullRelativePath, visited, depth + 1);
+		let currentBranch: string | null = null;
+		let dirty = false;
+		let children: GitSubmoduleNode[] = [];
+
+		if (parsed.status !== GitSubmoduleStatus.Uninitialized && fs.existsSync(path.join(absolutePath, '.git'))) {
+			const canonical = safeRealpath(absolutePath);
+			// Claim the node before recursing, so cycles cannot run away; the submodule's own
+			// status read and the scan of its children then run at the same time.
+			const recurse = !visited.has(canonical);
+			if (recurse) visited.add(canonical);
+			const [state, childNodes] = await Promise.all([
+				this.readSubmoduleState(absolutePath).catch(() => null),
+				recurse ? this.buildSubmoduleTree(absolutePath, fullRelativePath, visited, depth + 1) : Promise.resolve<GitSubmoduleNode[]>([])
+			]);
+			currentBranch = state !== null ? state.branch : null;
+			dirty = state !== null ? state.dirty : false;
+			children = childNodes;
+		}
+
+		return {
+			name,
+			path: relPath,
+			fullRelativePath,
+			absolutePath,
+			parentRepoPath,
+			url,
+			configuredBranch,
+			currentBranch,
+			hash: parsed.hash,
+			describe: parsed.describe,
+			status: parsed.status,
+			dirty,
+			children
+		};
+	}
+
+	/**
+	 * Read a submodule's current branch and dirty flag from a single `git status --porcelain=v2
+	 * --branch` run — one spawned Git process instead of the two (`symbolic-ref` + `status`)
+	 * each submodule would otherwise need. Untracked files count as dirty, as with `--porcelain`.
+	 */
+	private async readSubmoduleState(repoDir: string): Promise<{ branch: string | null, dirty: boolean }> {
+		return this.gitOutput(['status', '--porcelain=v2', '--branch'], repoDir, (stdout) => {
+			let branch: string | null = null, dirty = false;
+			for (const line of stdout.split(EOL_REGEX)) {
+				if (line === '') continue;
+				if (line.startsWith('# branch.head ')) {
+					const head = line.substring('# branch.head '.length).trim();
+					// A detached HEAD is reported as `(detached)`; an unborn branch keeps its
+					// name but wrapped in parentheses, e.g. `(main)`.
+					branch = head === '(detached)' ? null : head.replace(/^\((.+)\)$/, '$1');
+				} else if (!line.startsWith('#')) {
+					dirty = true;
 				}
 			}
-
-			nodes.push({
-				name,
-				path: relPath,
-				fullRelativePath,
-				absolutePath,
-				parentRepoPath,
-				url,
-				configuredBranch,
-				currentBranch,
-				hash: parsed.hash,
-				describe: parsed.describe,
-				status: parsed.status,
-				dirty,
-				children
-			});
-		}
-		return nodes;
+			return { branch, dirty };
+		});
 	}
 
 	private async readGitmodulesMeta(repoDir: string): Promise<Map<string, { name: string, url: string | null, branch: string | null }>> {
