@@ -47,6 +47,24 @@ Module._load = function (request, parent, isMain) {
 	return originalLoad.apply(this, arguments);
 };
 
+// `node --test` runs every file as its own process, concurrently, while the gg-amend-* files the
+// rebase path writes land in the one shared system temp directory. The suites below assert on the
+// exact set of those files (they must all be cleaned up), so the transient files of the concurrent
+// gitOperationsAndRaces.test.mjs — which drives the same editCommitMessage rebase path — get
+// counted into a baseline here and vanish mid-test when their owning process unlinks them. Point
+// this process's temp directory at a private directory so a baseline can only ever contain files
+// this suite created itself (os.tmpdir() re-reads the environment on every call, so the compiled
+// DataSource picks the private directory up too).
+const privateTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'git-graph-rs-tmp-'));
+const originalTmpEnv = [process.env.TMPDIR, process.env.TMP, process.env.TEMP];
+process.env.TMPDIR = process.env.TMP = process.env.TEMP = privateTmp;
+after(() => {
+	if (originalTmpEnv[0] === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = originalTmpEnv[0];
+	if (originalTmpEnv[1] === undefined) delete process.env.TMP; else process.env.TMP = originalTmpEnv[1];
+	if (originalTmpEnv[2] === undefined) delete process.env.TEMP; else process.env.TEMP = originalTmpEnv[2];
+	fs.rmSync(privateTmp, { recursive: true, force: true });
+});
+
 const { DataSource } = await import('../out/dataSource.js');
 
 function makeDataSource() {
