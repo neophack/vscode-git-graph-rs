@@ -978,13 +978,7 @@ fn a_stash_off_the_filtered_history_stays_out_of_a_filtered_graph() {
 
     // The reference answer: git walks the branch selection alone, without the stash base. The
     // unfiltered view tips the walk from the stash bases, which the stash-row tests cover.
-    let expected = repo.log_hashes(&[
-        "--date-order",
-        "-n",
-        "101",
-        "--ignore-missing",
-        "main",
-    ]);
+    let expected = repo.log_hashes(&["--date-order", "-n", "101", "--ignore-missing", "main"]);
     let shown_hashes: Vec<&str> = data
         .commits
         .iter()
