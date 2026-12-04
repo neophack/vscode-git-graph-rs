@@ -68,27 +68,22 @@ function initRepo(dir) {
 /**
  * Poll `getWorktrees` until the worktree at `wtPath` satisfies `predicate`, and return it.
  *
- * `git worktree lock`/`unlock` resolve the worktree directly through the `.git` file inside it,
- * but `git worktree list` enumerates the freshly written administrative directory under
- * `.git/worktrees` — and on the CI runners (a fresh VM whose real-time scanner holds pending
- * state on just-created files) that enumeration has been observed to come up empty moments
- * after the worktree was created. `getWorktrees` maps a failed read to `[]` by design (gits
- * without worktree support report no worktrees), so such a read is indistinguishable from a
- * genuine miss and is simply retried here. An entry whose own path can no longer be resolved
- * (e.g. pruned while polling) is skipped rather than aborting the search.
- *
+ * A single read is not assumed conclusive: `getWorktrees` maps a failed read to `[]` by design
+ * (gits without worktree support report no worktrees), so a transient empty read is
+ * indistinguishable from a genuine miss and is simply retried. An entry whose own path can no
+ * longer be resolved (e.g. pruned while polling) is skipped rather than aborting the search.
  * On expiry, fail with the paths the last read actually returned, so a persistent mismatch is
  * diagnosable from the CI log alone.
  */
 async function findWorktree(dataSource, repo, wtPath, predicate, description) {
-	const wanted = fs.realpathSync(wtPath);
+	const wanted = path.resolve(wtPath);
 	let lastPaths = [];
 	for (let i = 0; i < 100; i++) {
 		const worktrees = await dataSource.getWorktrees(repo);
 		lastPaths = worktrees.map((w) => w.path);
 		const found = worktrees.find((w) => {
 			try {
-				return fs.realpathSync(w.path) === wanted && predicate(w);
+				return path.resolve(w.path) === wanted && predicate(w);
 			} catch (_) {
 				return false;
 			}
@@ -104,7 +99,11 @@ describe('Completed 20 modules - DataSource Git operations', () => {
 	let dataSource;
 
 	before(() => {
-		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-20mods-'));
+		// realpathSync immediately after creation: on Windows, os.tmpdir() can come back in the
+		// short (8.3) path form (e.g. C:\Users\RUNNER~1\... on the CI runners) while `git worktree
+		// list` always reports the long form for the same directory, so every path this suite
+		// compares against git output must carry the resolved long form (see worktree.test.mjs).
+		tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'gg-20mods-')));
 		dataSource = makeDataSource();
 	});
 
