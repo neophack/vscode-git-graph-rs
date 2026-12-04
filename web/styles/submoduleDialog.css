@@ -224,7 +224,11 @@
 	margin-top:2px;
 	flex-shrink:0;
 }
-.submoduleFolderIcon svg{
+/* The folder icons carry the .openFolderIcon/.closedFolderIcon classes, which main.css positions
+   absolutely for the commit-details file tree; here they must stay inside the row's flex flow. */
+#submoduleWidget .submoduleFolderIcon svg{
+	position:static;
+	top:auto;
 	width:15px !important;
 	height:15px !important;
 }
