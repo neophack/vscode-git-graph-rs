@@ -201,7 +201,14 @@ describe('a change the file watcher never reports is still caught by the backgro
 		// directly so the test does not have to wait out the real 5s poll interval. Its first call
 		// records the baseline signature only - a NULL baseline never triggers a refresh.
 		const view = h.GitGraphView.currentPanel;
-		await view.checkForBackgroundChanges();
+		// A tick that lands inside the mute window of one of the boot's own still-in-flight
+		// requests returns early without recording anything (by design - refs may be mid-read),
+		// so wait for a tick that actually records the baseline before hiding the tab.
+		for (let i = 0; i < 100 && view.lastRepoSignature === null; i++) {
+			await view.checkForBackgroundChanges();
+			if (view.lastRepoSignature === null) await sleep(100);
+		}
+		assert.ok(view.lastRepoSignature !== null, 'the poll recorded the baseline signature');
 
 		const commandsWhileHidden = [];
 		let hidden = false;
@@ -214,7 +221,11 @@ describe('a change the file watcher never reports is still caught by the backgro
 		// but the poll's own signature comparison can notice this change.
 		git('commit', '-q', '--allow-empty', '-m', 'committed while hidden, no watcher event');
 
-		await view.checkForBackgroundChanges();
+		// Same mute-window hazard for the detecting tick: retry until the refresh lands.
+		for (let i = 0; i < 100 && !commandsWhileHidden.includes('refresh'); i++) {
+			await view.checkForBackgroundChanges();
+			if (!commandsWhileHidden.includes('refresh')) await sleep(100);
+		}
 		assert.ok(commandsWhileHidden.includes('refresh'), 'the background poll delivered a refresh while the view was hidden, got: ' + JSON.stringify(commandsWhileHidden));
 
 		// Back on the tab: the soft refresh serves the poll's invalidated cache - the new commit

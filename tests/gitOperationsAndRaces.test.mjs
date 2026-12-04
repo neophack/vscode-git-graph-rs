@@ -271,7 +271,9 @@ describe('Git operation edge-case fixes', () => {
 			(commitsAffected) => events.push(commitsAffected)
 		);
 		watcher.start(repo);
-		assert.equal(watcher.getRepo(), repo);
+		// The watcher normalises the separator at the boundary (its refresh path prefix-matches
+		// against the stored path), so the stored form is the POSIX-style one.
+		assert.equal(watcher.getRepo(), repo.replace(/\\/g, '/'));
 
 		const gitWatcher = createdWatchers[createdWatchers.length - 1];
 		gitWatcher.fireChange(path.join(repo, '.git', 'MERGE_HEAD'));

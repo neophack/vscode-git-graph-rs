@@ -59,6 +59,10 @@ function initRepo(dir) {
 	git(dir, ['init', '-b', 'main']);
 	git(dir, ['config', 'user.name', 'Test User']);
 	git(dir, ['config', 'user.email', 'test@example.com']);
+	// Pin the line-ending behaviour: the machine's global/system `core.autocrlf` would otherwise
+	// leak in (e.g. an autostash pop re-checks-out a dirty file, converting LF to CRLF), making
+	// byte-exact working-tree assertions machine-dependent.
+	git(dir, ['config', 'core.autocrlf', 'false']);
 }
 
 describe('Completed 20 modules - DataSource Git operations', () => {

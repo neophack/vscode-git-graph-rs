@@ -72,8 +72,12 @@ export class RepoFileWatcher {
 			this.stop();
 		}
 
-		this.repo = repo;
-		this.externalGitDir = resolveExternalGitDir(repo);
+		// Normalise to the POSIX-style separator `getPathFromUri` produces for every event URI:
+		// `refresh` computes each event's repo-relative path by prefix-matching against this path,
+		// so a native-separator path (e.g. `path.join` output) would make every comparison miss on
+		// Windows and misclassify ref changes as working-tree-only events.
+		this.repo = getPathFromStr(repo);
+		this.externalGitDir = resolveExternalGitDir(this.repo);
 		this.commonGitDir = this.externalGitDir !== null ? resolveCommonGitDir(this.externalGitDir) : null;
 		// Create a File System Watcher for all events within the specified repository
 		this.fsWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(repo, '**'));
