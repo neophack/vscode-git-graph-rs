@@ -21,7 +21,7 @@ use crate::types::{GitRef, GitRefData, GitTagRef, RefReadOptions, RefSnapshot};
 /// and tag name lists the dropdowns are populated from, so that `loadRepoInfo` and `loadCommits`
 /// share a single scan.
 pub fn read_refs(repo: &Repo, options: &RefReadOptions) -> Result<RefSnapshot> {
-    let git = repo.borrow();
+    let git = repo.borrow_uncached();
     let mut ref_data = GitRefData::default();
     let mut branches: Vec<String> = Vec::new();
     let mut tag_names: Vec<String> = Vec::new();

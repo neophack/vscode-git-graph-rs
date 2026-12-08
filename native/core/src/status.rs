@@ -48,7 +48,7 @@ fn scan(
     include_untracked: bool,
     renames: Renames,
 ) -> Result<BTreeMap<String, PathState>> {
-    let git = repo.borrow();
+    let git = repo.borrow_uncached();
     let mut states: BTreeMap<String, PathState> = BTreeMap::new();
 
     // A bare repository has no working tree, so nothing can be uncommitted in it.
@@ -86,6 +86,9 @@ fn scan(
     let platform = git
         .status(gix::progress::Discard)
         .git_ctx("Could not read the working tree status")?
+        .index_worktree_options_mut(|opts| {
+            opts.thread_limit = Some(2);
+        })
         .tree_index_track_renames(track_renames)
         .untracked_files(if include_untracked {
             gix::status::UntrackedFiles::Files
@@ -361,7 +364,7 @@ pub fn scm_changes(repo: &Repo) -> Result<Vec<ScmChange>> {
 /// first finding. Untracked files do NOT count as dirty here (gix's `is_dirty` ignores them): a
 /// caller that must see untracked-only repositories as dirty needs [`count_changes`] instead.
 pub fn is_dirty(repo: &Repo) -> Result<bool> {
-    let git = repo.borrow();
+    let git = repo.borrow_uncached();
     git.is_dirty()
         .git_ctx("Could not read the working tree status")
 }

@@ -49,6 +49,8 @@ class Branch {
 	private end: number = 0;
 	private lines: Line[] = [];
 	private numUncommitted: number = 0;
+	private minRow: number = Infinity;
+	private maxRow: number = -1;
 
 	constructor(colour: number) {
 		this.colour = colour;
@@ -56,6 +58,8 @@ class Branch {
 
 	public addLine(p1: Point, p2: Point, isCommitted: boolean, lockedFirst: boolean) {
 		this.lines.push({ p1: p1, p2: p2, lockedFirst: lockedFirst });
+		if (p1.y < this.minRow) this.minRow = p1.y;
+		if (p2.y > this.maxRow) this.maxRow = p2.y;
 		if (isCommitted) {
 			if (p2.x === 0 && p2.y < this.numUncommitted) this.numUncommitted = p2.y;
 		} else {
@@ -81,7 +85,11 @@ class Branch {
 
 	/* Rendering */
 
-	public draw(svg: SVGElement, config: GG.GraphConfig, expansions: RowExpansion[]) {
+	public draw(svg: SVGElement, config: GG.GraphConfig, expansions: RowExpansion[], visibleRange: { start: number, end: number } | null = null) {
+		const rangeStart = visibleRange !== null ? visibleRange.start - 1 : -1;
+		const rangeEnd = visibleRange !== null ? visibleRange.end : -1;
+		if (visibleRange !== null && (this.maxRow < rangeStart || this.minRow > rangeEnd)) return;
+
 		let colour = config.colours[this.colour % config.colours.length], i, x1, y1, x2, y2, lines: PlacedLine[] = [], curPath = '', d = config.grid.y * (config.style === GG.GraphStyle.Angular ? 0.38 : 0.8), line;
 
 		// Convert branch lines into pixel coordinates, respecting row expansions
@@ -89,12 +97,14 @@ class Branch {
 		let segments: { x1: number, y1: number, row1: number, x2: number, y2: number, row2: number, isCommitted: boolean, lockedFirst: boolean }[] = [];
 		for (i = 0; i < this.lines.length; i++) {
 			line = this.lines[i];
+			if (visibleRange !== null && (line.p2.y < rangeStart || line.p1.y > rangeEnd)) continue;
 			segments.push({
 				x1: line.p1.x * config.grid.x + config.grid.offsetX, y1: line.p1.y * config.grid.y + config.grid.offsetY, row1: line.p1.y,
 				x2: line.p2.x * config.grid.x + config.grid.offsetX, y2: line.p2.y * config.grid.y + config.grid.offsetY, row2: line.p2.y,
 				isCommitted: i >= this.numUncommitted, lockedFirst: line.lockedFirst
 			});
 		}
+		if (segments.length === 0) return;
 		for (const expansion of expansions) {
 			const next: typeof segments = [];
 			for (const s of segments) {
@@ -117,20 +127,13 @@ class Branch {
 			}
 			segments = next;
 		}
+		// Simplify consecutive straight vertical lines in a single O(n) pass
 		for (const s of segments) {
-			lines.push({ p1: { x: s.x1, y: s.y1 }, p2: { x: s.x2, y: s.y2 }, isCommitted: s.isCommitted, lockedFirst: s.lockedFirst });
-		}
-
-		// Simplify consecutive lines that are straight by removing the 'middle' point
-		let j = 0, nextLine: PlacedLine;
-		while (j < lines.length - 1) {
-			line = lines[j];
-			nextLine = lines[j + 1];
-			if (line.p1.x === line.p2.x && line.p2.x === nextLine.p1.x && nextLine.p1.x === nextLine.p2.x && line.p2.y === nextLine.p1.y && line.isCommitted === nextLine.isCommitted) {
-				line.p2.y = nextLine.p2.y;
-				lines.splice(j + 1, 1);
+			const prev = lines.length > 0 ? lines[lines.length - 1] : null;
+			if (prev !== null && prev.p1.x === prev.p2.x && prev.p2.x === s.x1 && s.x1 === s.x2 && prev.p2.y === s.y1 && prev.isCommitted === s.isCommitted) {
+				prev.p2.y = s.y2;
 			} else {
-				j++;
+				lines.push({ p1: { x: s.x1, y: s.y1 }, p2: { x: s.x2, y: s.y2 }, isCommitted: s.isCommitted, lockedFirst: s.lockedFirst });
 			}
 		}
 
@@ -488,10 +491,12 @@ class Graph {
 			.concat(metaExpansions)
 			.sort((a, b) => a.index - b.index);
 		let group = document.createElementNS(SVG_NAMESPACE, 'g'), i, contentWidth = this.getContentWidth();
-		group.setAttribute('mask', 'url(#GraphMask)');
+		if (this.maxWidth > -1 && contentWidth > this.maxWidth) {
+			group.setAttribute('mask', 'url(#GraphMask)');
+		}
 
 		for (i = 0; i < this.branches.length; i++) {
-			this.branches[i].draw(group, this.config, this.expansions);
+			this.branches[i].draw(group, this.config, this.expansions, visibleRange);
 		}
 
 		// this.expansions is sorted by index, so the offset for each vertex (in increasing index
@@ -785,10 +790,18 @@ class Graph {
 
 	private applyMaxWidth(contentWidth: number) {
 		this.setSvgWidth(contentWidth);
-		let offset1 = this.maxWidth > -1 ? (this.maxWidth - 12) / contentWidth : 1;
-		let offset2 = this.maxWidth > -1 ? this.maxWidth / contentWidth : 1;
+		const clipped = this.maxWidth > -1 && contentWidth > this.maxWidth;
+		let offset1 = clipped ? Math.max(0, (this.maxWidth - 12) / contentWidth) : 1;
+		let offset2 = clipped ? this.maxWidth / contentWidth : 1;
 		this.gradientStop1.setAttribute('offset', offset1.toString());
 		this.gradientStop2.setAttribute('offset', offset2.toString());
+		// Only attach the SVG mask when the graph is actually clipped horizontally: an unconditional
+		// full-height SVG <mask> forces Chromium/Skia to allocate offscreen alpha-mask surfaces
+		// across the entire graph height even when the mask is a solid-white no-op.
+		if (this.group !== null) {
+			if (clipped) this.group.setAttribute('mask', 'url(#GraphMask)');
+			else this.group.removeAttribute('mask');
+		}
 	}
 
 	private setSvgWidth(contentWidth: number) {

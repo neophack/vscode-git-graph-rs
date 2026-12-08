@@ -358,6 +358,10 @@ export class GitGraphView extends Disposable {
 	 * an existing branch changes no name, so a name-only signature would never notice it.
 	 */
 	private static readonly BACKGROUND_POLL_INTERVAL_MS = 5000;
+	/** Slower poll interval while the panel is hidden, reducing idle work across multiple VS Code windows. */
+	private static readonly BACKGROUND_POLL_HIDDEN_INTERVAL_MS = 30000;
+	/** How long a hidden panel stays warm before its commit cache and native repo handle are reclaimed. */
+	private static readonly HIDDEN_IDLE_RECLAIM_MS = 30000;
 	/** How long a Git Graph tab may be shown without a live view before it is treated as left behind by an Extension Host restart. */
 	private static readonly ORPHANED_TAB_GRACE_MS = 1500;
 	/**
@@ -367,6 +371,8 @@ export class GitGraphView extends Disposable {
 	 */
 	private static readonly ORPHANED_TAB_STARTUP_GRACE_MS = 5000;
 	private backgroundRefreshTimer: NodeJS.Timeout | null = null;
+	/** Reclaims commit cache and native repo handle after the panel has been hidden for HIDDEN_IDLE_RECLAIM_MS. */
+	private hiddenIdleTimer: NodeJS.Timeout | null = null;
 	/** Prevents overlapping background poll ticks on slow repositories. */
 	private backgroundCheckInFlight: boolean = false;
 	/** The last repository signature the background poll observed (NULL => record a baseline first). */
@@ -394,7 +400,10 @@ export class GitGraphView extends Disposable {
 	 * RepoFileWatcher observes a change in the repository, bypassed by forced refreshes.
 	 */
 	private readonly commitCache: Map<string, Promise<GitCommitData>> = new Map();
-	private static readonly COMMIT_CACHE_LIMIT = 32;
+	private readonly commitCacheSizes: Map<string, number> = new Map();
+	private static readonly COMMIT_CACHE_LIMIT = 3;
+	/** Total commit objects kept across all cached pages in this window before evicting older entries. */
+	private static readonly COMMIT_CACHE_MAX_COMMITS = 3000;
 
 	/**
 	 * The cached Gerrit change data of each repository (UNFILTERED, so switching the status filter
@@ -617,6 +626,15 @@ export class GitGraphView extends Disposable {
 					clearInterval(this.backgroundRefreshTimer);
 					this.backgroundRefreshTimer = null;
 				}
+				if (this.hiddenIdleTimer !== null) {
+					clearTimeout(this.hiddenIdleTimer);
+					this.hiddenIdleTimer = null;
+				}
+				this.clearCommitCache();
+				this.gerritCache.clear();
+				this.gerritFetches.clear();
+				this.gerritStaleRepos.clear();
+				this.pendingReposEvent = null;
 			}),
 
 			// Dispose this Git Graph View when the Webview Panel is disposed
@@ -658,6 +676,8 @@ export class GitGraphView extends Disposable {
 					// stay armed so those changes still invalidate the commit cache, and the soft
 					// refresh above serves the invalidated cache fresh on the next show.
 					this.isPanelVisible = this.panel.visible;
+					this.rescheduleBackgroundPoll();
+					this.updateHiddenIdleReclaim();
 				}
 			}),
 
@@ -694,7 +714,7 @@ export class GitGraphView extends Disposable {
 					// Cached commit data also depends on settings that aren't part of the cache key
 					// (e.g. showCommitsOnlyReferencedByTags, showRemoteHeads): the webview re-requests
 					// with an identical key, so drop the cache to avoid serving stale commits
-					this.commitCache.clear();
+					this.clearCommitCache();
 					// The Gerrit fetch settings (remote, fetch limit) may have changed: drop the
 					// cached change data so it is re-derived under the new settings
 					this.clearGerritCaches();
@@ -730,7 +750,7 @@ export class GitGraphView extends Disposable {
 				// The invalidation must not depend on visibility: a commit made while the view is a
 				// hidden or inactive tab still clears the cache, so the soft refresh of the next
 				// show serves fresh data instead of the pre-commit snapshot.
-				this.commitCache.clear();
+				this.clearCommitCache();
 				// The change is being handled here, so the background poll must re-record its
 				// baseline instead of detecting the same change again on its next tick
 				this.lastRepoSignature = null;
@@ -751,7 +771,7 @@ export class GitGraphView extends Disposable {
 		});
 
 		// Poll the repository for changes the file watcher may have missed
-		this.backgroundRefreshTimer = setInterval(() => void this.checkForBackgroundChanges(), GitGraphView.BACKGROUND_POLL_INTERVAL_MS);
+		this.rescheduleBackgroundPoll();
 
 		// Render the content of the Webview
 		this.update();
@@ -862,7 +882,7 @@ export class GitGraphView extends Disposable {
 					// bypassed the watcher-based cache invalidation. Drop the cached commit data even
 					// when the action failed: a partially completed action (e.g. a conflicted merge)
 					// may still have moved refs, and the cost of re-running Git once is negligible.
-					this.commitCache.clear();
+					this.clearCommitCache();
 				}
 			}
 		};
@@ -1848,7 +1868,7 @@ export class GitGraphView extends Disposable {
 			if (signature === null) return; // momentarily unreadable (e.g. mid-rebase file churn): try again next tick
 			if (this.lastRepoSignature !== null && signature !== this.lastRepoSignature) {
 				this.logger.log('Background poll detected a repository change in ' + repo);
-				this.commitCache.clear();
+				this.clearCommitCache();
 				this.sendMessage({ command: 'refresh' });
 			}
 			this.lastRepoSignature = signature;
@@ -2375,7 +2395,7 @@ export class GitGraphView extends Disposable {
 	private async gerritSetFetchRefs(msg: RequestGerritSetFetchRefs): Promise<ResponseMessage> {
 		if (msg.enabled) {
 			this.gerritStaleRepos.add(msg.repo);
-			this.commitCache.clear();
+			this.clearCommitCache();
 			return { command: 'gerritSetFetchRefs', error: null, enabled: true, cleared: 0 };
 		}
 		const { error, cleared } = await this.dataSource.gerrit.clearLocalChanges(msg.repo, getConfig().gerrit.remote);
@@ -2383,7 +2403,7 @@ export class GitGraphView extends Disposable {
 			// The change refs are gone: drop everything derived from them
 			this.gerritCache.delete(msg.repo);
 			this.gerritStaleRepos.delete(msg.repo);
-			this.commitCache.clear();
+			this.clearCommitCache();
 			this.logger.log('Deleted ' + cleared + ' Gerrit change refs from ' + msg.repo);
 		} else {
 			this.logger.log('Deleting the Gerrit change refs of ' + msg.repo + ' failed: ' + error);
@@ -2770,6 +2790,57 @@ export class GitGraphView extends Disposable {
 	 *                        nothing complete to serve.
 	 * @returns The commits in the repository.
 	 */
+	private rescheduleBackgroundPoll() {
+		if (this.backgroundRefreshTimer !== null) {
+			clearInterval(this.backgroundRefreshTimer);
+			this.backgroundRefreshTimer = null;
+		}
+		if (this.isDisposed()) return;
+		const intervalMs = this.panel.visible
+			? GitGraphView.BACKGROUND_POLL_INTERVAL_MS
+			: GitGraphView.BACKGROUND_POLL_HIDDEN_INTERVAL_MS;
+		this.backgroundRefreshTimer = setInterval(() => void this.checkForBackgroundChanges(), intervalMs);
+		if (typeof this.backgroundRefreshTimer.unref === 'function') this.backgroundRefreshTimer.unref();
+	}
+
+	private updateHiddenIdleReclaim() {
+		if (this.hiddenIdleTimer !== null) {
+			clearTimeout(this.hiddenIdleTimer);
+			this.hiddenIdleTimer = null;
+		}
+		if (this.isDisposed() || this.panel.visible) return;
+		this.hiddenIdleTimer = setTimeout(() => {
+			this.hiddenIdleTimer = null;
+			if (this.isDisposed() || this.panel.visible) return;
+			// Reclaim cached commit pages and the warm native repo handle (packfile mmaps) after
+			// the panel has been hidden for 30s; switching back re-opens the handle in ~1-3ms.
+			this.clearCommitCache();
+			if (this.currentRepo !== null) {
+				this.dataSource.closeRepository(this.currentRepo);
+			}
+		}, GitGraphView.HIDDEN_IDLE_RECLAIM_MS);
+		if (typeof this.hiddenIdleTimer.unref === 'function') this.hiddenIdleTimer.unref();
+	}
+
+	private clearCommitCache() {
+		this.commitCache.clear();
+		this.commitCacheSizes.clear();
+	}
+
+	private trimCommitCache() {
+		let totalCommits = 0;
+		for (const count of this.commitCacheSizes.values()) totalCommits += count;
+		while (
+			(this.commitCache.size > GitGraphView.COMMIT_CACHE_LIMIT || (this.commitCache.size > 1 && totalCommits > GitGraphView.COMMIT_CACHE_MAX_COMMITS))
+		) {
+			const oldestKey = this.commitCache.keys().next().value;
+			if (oldestKey === undefined) break;
+			this.commitCache.delete(oldestKey);
+			totalCommits -= this.commitCacheSizes.get(oldestKey) ?? 0;
+			this.commitCacheSizes.delete(oldestKey);
+		}
+	}
+
 	private async getCommitsCached(msg: RequestLoadCommits, gerritRefs: ReadonlyArray<string> | null, deferUncommittedChanges: boolean, forceFresh: boolean, deferRemoteRefs: boolean = false): Promise<GitCommitData> {
 		if (!forceFresh && deferRemoteRefs) {
 			const complete = this.commitCache.get(this.commitsCacheKey(msg, gerritRefs, deferUncommittedChanges, false));
@@ -2781,16 +2852,21 @@ export class GitGraphView extends Disposable {
 			if (cached !== undefined) return cached;
 		}
 		const promise: Promise<GitCommitData> = this.dataSource.getCommits(msg.repo, msg.branches, msg.authors, msg.maxCommits, msg.showTags, msg.showRemoteBranches, msg.includeCommitsMentionedByReflogs, msg.onlyFollowFirstParent, msg.commitOrdering, msg.remotes, msg.hideRemotes, msg.stashes, gerritRefs, false, msg.filterPath === undefined ? null : msg.filterPath, deferUncommittedChanges, deferRemoteRefs, msg.showStashes).then((commitData) => {
-			if (commitData.error !== null && this.commitCache.get(key) === promise) {
-				// Don't cache error results (they may be transient): allow the next call to retry
-				this.commitCache.delete(key);
+			if (this.commitCache.get(key) === promise) {
+				if (commitData.error !== null) {
+					// Don't cache error results (they may be transient): allow the next call to retry
+					this.commitCache.delete(key);
+					this.commitCacheSizes.delete(key);
+				} else {
+					this.commitCacheSizes.set(key, commitData.commits.length);
+					this.trimCommitCache();
+				}
 			}
 			return commitData;
 		});
-		if (this.commitCache.size >= GitGraphView.COMMIT_CACHE_LIMIT) {
-			this.commitCache.delete(this.commitCache.keys().next().value!); // evict the oldest entry
-		}
 		this.commitCache.set(key, promise);
+		this.commitCacheSizes.delete(key);
+		this.trimCommitCache();
 		return promise;
 	}
 

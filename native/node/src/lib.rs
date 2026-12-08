@@ -15,6 +15,25 @@
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
+/// Configure a compact Tokio runtime for this extension host process before any async N-API call
+/// runs. By default Tokio spawns one worker thread per CPU core plus up to 512 blocking threads;
+/// across many VS Code windows on Windows that multiplies thread stacks and allocator arenas.
+/// One async driver thread + up to 4 ephemeral blocking threads (reaped after 15 s idle) serves
+/// concurrent view loads (`loadRepoInfo`, `loadCommits`, `loadConfig`, `countUncommittedChanges`)
+/// at full speed with a fraction of the memory footprint.
+#[napi_derive::module_init]
+fn init_runtime() {
+    if let Ok(rt) = napi::tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(4)
+        .thread_keep_alive(std::time::Duration::from_secs(15))
+        .enable_all()
+        .build()
+    {
+        napi::bindgen_prelude::create_custom_tokio_runtime(rt);
+    }
+}
+
 use git_graph_core::dispatch::RefOptionsPayload;
 use git_graph_core::types::LogOptions;
 use git_graph_core::{

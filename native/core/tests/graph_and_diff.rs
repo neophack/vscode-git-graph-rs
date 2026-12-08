@@ -912,6 +912,39 @@ fn keeps_repository_handles_open_across_requests() {
 }
 
 #[test]
+fn repo_manager_normalizes_keys_and_bounds_open_handles() {
+    require_git!();
+    let mut repo = TestRepo::new();
+    repo.commit_file("a.txt", "1", "first");
+
+    let manager = git_graph_core::RepoManager::new();
+    let raw = repo.path().to_string_lossy().into_owned();
+    let with_slash = format!("{}/", raw.replace('\\', "/"));
+    let first = manager.get(&raw).unwrap();
+    let second = manager.get(&with_slash).unwrap();
+    assert_eq!(manager.open_count(), 1);
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    // Closing with an equivalent normalized spelling drops the single entry.
+    manager.close(&with_slash);
+    assert_eq!(manager.open_count(), 0);
+
+    // Opening more repositories than the LRU cap evicts the oldest handles.
+    let mut repos = Vec::new();
+    for i in 0..10 {
+        let mut r = TestRepo::new();
+        r.commit_file("f.txt", &i.to_string(), "init");
+        manager.get(r.path()).unwrap();
+        repos.push(r);
+    }
+    assert!(
+        manager.open_count() <= 2,
+        "RepoManager should bound open handles (got {})",
+        manager.open_count()
+    );
+}
+
+#[test]
 fn flags_the_unmerged_paths_of_a_stopped_merge() {
     require_git!();
     let mut repo = TestRepo::new();

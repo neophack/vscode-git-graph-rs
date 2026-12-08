@@ -17,7 +17,7 @@ use crate::types::GitStash;
 /// A repository with no stash has no `refs/stash` at all, which is not an error: it returns an
 /// empty list, and the view simply shows no stash rows.
 pub fn read_stashes(repo: &Repo) -> Result<Vec<GitStash>> {
-    let git = repo.borrow();
+    let git = repo.borrow_uncached();
     let Ok(Some(reference)) = git.try_find_reference("refs/stash") else {
         return Ok(Vec::new());
     };

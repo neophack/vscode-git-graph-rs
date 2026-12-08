@@ -70,6 +70,10 @@ class GitGraphView {
 	private commitBodiesRequests: { [id: number]: string[] } = {};
 	private nextCommitBodiesRequestId = 1;
 	private static readonly COMMIT_BODIES_BATCH_LIMIT = 200;
+	/** Cap on cached inline commit bodies so long scroll sessions do not grow unboundedly. */
+	private static readonly COMMIT_BODIES_CACHE_LIMIT = 2000;
+	/** Cap on in-memory base64 avatar data URIs per webview window. */
+	private static readonly AVATAR_CACHE_LIMIT = 150;
 
 	/**
 	 * Windowed ("virtualized") rendering: when the loaded commit list is large, only the rows in
@@ -79,6 +83,13 @@ class GitGraphView {
 	 * find query).
 	 */
 	private renderedRange: { start: number, end: number } | null = null;
+	/**
+	 * The last positive `viewElem.clientHeight` observed while the view was visible. When a
+	 * retained webview (`retainContextWhenHidden`) is hidden, `clientHeight` drops to 0; reusing
+	 * the last measured height keeps background refreshes tightly windowed instead of falling back
+	 * to a full render of every commit row and SVG vertex in the hidden tab.
+	 */
+	private lastMeasuredClientHeight = 0;
 	/**
 	 * The viewport anchor captured just BEFORE a table-collapsing update (a hard refresh, an error
 	 * clearing the view) clears the rendered rows. Collapsing the table collapses the scroll height
@@ -1076,7 +1087,13 @@ class GitGraphView {
 	}
 
 	public loadAvatar(email: string, image: string) {
+		delete this.avatars[email];
 		this.avatars[email] = image;
+		const avatarKeys = Object.keys(this.avatars);
+		if (avatarKeys.length > GitGraphView.AVATAR_CACHE_LIMIT) {
+			const excess = avatarKeys.length - GitGraphView.AVATAR_CACHE_LIMIT;
+			for (let i = 0; i < excess; i++) delete this.avatars[avatarKeys[i]];
+		}
 		this.saveState();
 		// Scope the update to the rows of this author (attribute selector) instead of scanning
 		// every avatar element of the (potentially very large) table
@@ -1874,12 +1891,20 @@ class GitGraphView {
 	 * variable-height rows (open Commit Details View) or that needs
 	 * every row in the DOM (an active find query) falls back to a full render.
 	 */
+	private getEffectiveClientHeight() {
+		if (this.viewElem.clientHeight > 0) {
+			this.lastMeasuredClientHeight = this.viewElem.clientHeight;
+			return this.viewElem.clientHeight;
+		}
+		return this.lastMeasuredClientHeight;
+	}
+
 	private canVirtualize() {
 		if (this.commits.length <= 100) return false; // small lists: not worth the window churn
 		if (!(this.getRowHeight() > 0)) return false; // no uniform row height available
 		if (this.expandedCommit !== null) return false;
 		if (this.findWidget.isSearching()) return false;
-		if (this.viewElem.clientHeight <= 0) return false; // unmeasured (e.g. hidden view): keep a full render
+		if (this.getEffectiveClientHeight() <= 0) return false; // never measured yet: keep a full render
 		return true;
 	}
 
@@ -1892,8 +1917,9 @@ class GitGraphView {
 	 */
 	private computeVisibleRange() {
 		const rowHeight = this.getRowHeight();
+		const clientHeight = this.getEffectiveClientHeight();
 		let start = Math.max(0, Math.floor((this.viewElem.scrollTop - this.getRowTop(0)) / rowHeight) - GitGraphView.VIRTUAL_ROW_BUFFER);
-		const count = Math.ceil(this.viewElem.clientHeight / rowHeight) + 1 + 2 * GitGraphView.VIRTUAL_ROW_BUFFER;
+		const count = Math.ceil(clientHeight / rowHeight) + 1 + 2 * GitGraphView.VIRTUAL_ROW_BUFFER;
 		let end = Math.min(this.commits.length, start + count);
 		const lead = this.getScrollLeadRows();
 		if (lead > 0) {
@@ -2257,7 +2283,7 @@ class GitGraphView {
 		// nudge the view up on every re-render while the user is scrolled to the very bottom.
 		const virtualize = !forceFullRender && this.canVirtualize();
 		if (virtualize && this.computeVisibleRange().start >= this.commits.length) {
-			const maxScroll = Math.max(0, this.getHeaderHeight() + this.commits.length * this.getRowHeight() - this.viewElem.clientHeight);
+			const maxScroll = Math.max(0, this.getHeaderHeight() + this.commits.length * this.getRowHeight() - this.getEffectiveClientHeight());
 			if (this.viewElem.scrollTop > maxScroll) this.viewElem.scrollTop = maxScroll;
 		}
 		this.renderedRange = virtualize ? this.computeVisibleRange() : null;
@@ -2409,6 +2435,14 @@ class GitGraphView {
 		for (const hash in msg.bodies) {
 			this.commitBodies[hash] = msg.bodies[hash];
 			received = true;
+		}
+		const bodyKeys = Object.keys(this.commitBodies);
+		if (bodyKeys.length > GitGraphView.COMMIT_BODIES_CACHE_LIMIT) {
+			const excess = bodyKeys.length - GitGraphView.COMMIT_BODIES_CACHE_LIMIT;
+			for (let i = 0; i < excess; i++) {
+				delete this.commitBodies[bodyKeys[i]];
+				this.commitBodiesRequested.delete(bodyKeys[i]);
+			}
 		}
 		// The response answers exactly one request: only the waiters of the hashes that request
 		// asked for are settled, so a failed batch (the native backend fails the whole call when

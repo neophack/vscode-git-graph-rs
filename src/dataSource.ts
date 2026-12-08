@@ -25,7 +25,7 @@ import {
 import { getPathFromUri, pathWithTrailingSlash, realpath } from './utils/paths';
 import { AbortLike, detectTerminalShellKind, openGitTerminal, quoteForShell, resolveSpawnOutput } from './utils/childProcess';
 import { showErrorMessage } from './utils/actions';
-import { Disposable } from './utils/disposable';
+import { Disposable, toDisposable } from './utils/disposable';
 import { GgEvent } from './utils/event';
 
 const EOL_REGEX = /\r\n|\r|\n/g;
@@ -116,7 +116,11 @@ export class DataSource extends Disposable {
 				this.setGitExecutable(gitExecutable);
 				this.rebuildBackend(gitExecutable);
 			}),
-			this.askpassManager
+			this.askpassManager,
+			toDisposable(() => {
+				this.backend.closeAllRepositories();
+				this.configCache.clear();
+			})
 		);
 	}
 

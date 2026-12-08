@@ -17,7 +17,7 @@ use crate::types::{ConfigSnapshot, RemoteConfig};
 
 /// Read the configuration values the view shows.
 pub fn read_config(repo: &Repo) -> Result<ConfigSnapshot> {
-    let git = repo.borrow();
+    let git = repo.borrow_uncached();
     let config = git.config_snapshot();
 
     // A remote's fields can each be declared in a different config file (a URL locally, a push
@@ -67,7 +67,7 @@ pub fn remote_url(repo: &Repo, remote: &str) -> Result<Option<String>> {
             "Invalid remote name was provided: (empty)",
         ));
     }
-    let git = repo.borrow();
+    let git = repo.borrow_uncached();
     Ok(git
         .config_snapshot()
         .string(format!("remote.{remote}.url").as_str())
@@ -77,7 +77,7 @@ pub fn remote_url(repo: &Repo, remote: &str) -> Result<Option<String>> {
 /// The upstream of the checked-out branch, short-spelled as `git rev-parse --abbrev-ref
 /// --symbolic-full-name @{upstream}` prints it (`origin/main`), or `None` when there is none.
 pub fn current_branch_upstream(repo: &Repo) -> Result<Option<String>> {
-    let git = repo.borrow();
+    let git = repo.borrow_uncached();
     let branch = git.head_name().ok().flatten().and_then(|name| {
         name.as_bstr()
             .strip_prefix(b"refs/heads/".as_slice())
@@ -175,7 +175,7 @@ pub fn remote_names(repo: &Repo) -> Result<Vec<String>> {
 /// The checked-out branch's short name, or `None` when HEAD is detached — the answer
 /// `git symbolic-ref --short HEAD` gives (an unborn branch still has its name).
 pub fn current_branch_name(repo: &Repo) -> Result<Option<String>> {
-    let git = repo.borrow();
+    let git = repo.borrow_uncached();
     Ok(git.head_name().ok().flatten().and_then(|name| {
         name.as_bstr()
             .strip_prefix(b"refs/heads/".as_slice())

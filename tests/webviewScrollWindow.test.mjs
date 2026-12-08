@@ -171,4 +171,19 @@ describe('a table-collapsing update restores the reading position once the same 
 
 		assert.equal(h.viewElem.scrollTop, 0, 'the new repository starts at the top, not at the old repository\'s reading position');
 	});
+
+	it('a background refresh while the tab is hidden (clientHeight = 0) stays virtualized instead of rendering all rows', async () => {
+		const h = await bootView(300);
+		const visibleCount = h.rows().length;
+		assert.ok(visibleCount < 100, 'visible view is virtualized (rendered ' + visibleCount + ' of 300 rows)');
+
+		// Emulate VS Code hiding a retained webview tab: clientHeight drops to 0.
+		Object.defineProperty(h.viewElem, 'clientHeight', { get: () => 0, configurable: true });
+		h.state.history[0].message = 'updated while hidden';
+		h.dispatch({ command: 'refresh' });
+		await h.pump();
+
+		const hiddenCount = h.rows().length;
+		assert.ok(hiddenCount < 100, 'hidden refresh keeps windowed rendering instead of materializing all 300 rows (got ' + hiddenCount + ')');
+	});
 });

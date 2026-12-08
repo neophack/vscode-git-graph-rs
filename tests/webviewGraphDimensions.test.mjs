@@ -99,4 +99,19 @@ describe('the graph svg keeps valid dimensions across measurable and unmeasurabl
 		assertRealHeight(h, 'rendered while hidden');
 		assert.ok(retained > measured, 'the retained grid still grows with the new commit (got ' + retained + ' after ' + measured + ')');
 	});
+
+	it('only attaches the SVG fade mask when the graph is horizontally clipped', async () => {
+		const h = await bootView(150);
+		const group = h.document.querySelector('#commitGraph svg g');
+		assert.ok(group !== null, 'graph group element exists');
+		assert.equal(group.getAttribute('mask'), null, 'unclipped graph must not attach an offscreen SVG mask');
+
+		// A fixed graph column narrower than the graph's content width clips horizontally and activates the mask.
+		const clipped = await bootView(150, {
+			repos: { '/repo': { columnWidths: [1, -1, -1, -1], showRemoteBranches: true, showRemoteBranchesV2: 0, showStashes: 0, showTags: 0, commitOrdering: 0, fileViewType: 0, hideRemotes: [], includeCommitsMentionedByReflogs: 0, onlyFollowFirstParent: 0, onRepoLoadShowCheckedOutBranch: 0, onRepoLoadShowSpecificBranches: null, cdvDivider: 0.5, cdvHeight: 250, issueLinkingConfig: null, lastImportAt: 0, name: null, pullRequestConfig: null, workspaceFolderIndex: null, pinnedBranches: [], pinnedCommits: [], gerritFetchRefs: false, gerritFetchLimit: null, gerritStatusFilter: { new: true, merged: false, abandoned: false, wip: false } } }
+		});
+		const clippedGroup = clipped.document.querySelector('#commitGraph svg g');
+		assert.ok(clippedGroup !== null, 'clipped graph group element exists');
+		assert.equal(clippedGroup.getAttribute('mask'), 'url(#GraphMask)', 'clipped graph attaches the fade mask');
+	});
 });

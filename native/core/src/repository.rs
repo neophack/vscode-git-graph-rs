@@ -11,10 +11,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Error, Result, ResultExt};
 
-/// How much decompressed object data to keep per repository. Commit objects are small and the
-/// graph walk reads each of them at least twice (once to order, once to render), so a modest
-/// cache removes the second decompression entirely.
-const OBJECT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// How much decompressed object data to keep per borrowed handle. Commit objects are small
+/// (~400 bytes) and a graph walk reads each of them at least twice (once to order, once to
+/// render), so a 1 MiB cache holds ~2,500 commits while keeping concurrent per-request heap
+/// compact across multiple VS Code windows.
+const OBJECT_CACHE_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of repository handles kept open simultaneously in one extension host process.
+/// Each open `ThreadSafeRepository` holds memory-mapped packfiles and index data; keeping 2 hot
+/// handles preserves instant switching while bounding packfile residency across multiple windows.
+const MAX_OPEN_REPOS: usize = 2;
 
 /// An open repository, shareable across threads.
 ///
@@ -71,11 +77,18 @@ impl Repo {
         })
     }
 
-    /// A thread-local view of the repository, for use within a single request.
+    /// A thread-local view of the repository with a bounded object cache, for graph walks, diffs
+    /// and blob reads that revisit objects within a single request.
     pub fn borrow(&self) -> gix::Repository {
         let mut repo = self.inner.to_thread_local();
         repo.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
         repo
+    }
+
+    /// A lightweight thread-local view without an object cache, for ref scans, config reads,
+    /// status checks and other operations that do not repeatedly decompress objects.
+    pub fn borrow_uncached(&self) -> gix::Repository {
+        self.inner.to_thread_local()
     }
 
     /// Does the repository carry replacement objects (`git replace`, `refs/replace/*`)?
@@ -86,7 +99,7 @@ impl Repo {
     /// does — the opposite of git either way. Reads whose answer depends on them are declined
     /// whenever any exist, and the CLI answers them.
     pub fn uses_replace_refs(&self) -> bool {
-        let git = self.borrow();
+        let git = self.borrow_uncached();
         git.references()
             .ok()
             .and_then(|platform| {
@@ -132,7 +145,7 @@ impl Repo {
 
     /// The names of the repository's remotes, in the order `git remote` lists them (alphabetical).
     pub fn remote_names(&self) -> Vec<String> {
-        let repo = self.borrow();
+        let repo = self.borrow_uncached();
         let mut names: Vec<String> = repo
             .remote_names()
             .into_iter()
@@ -248,13 +261,57 @@ impl Shallow {
     }
 }
 
+/// Normalise a repository path for [`RepoManager`] keying so that equivalent spellings
+/// (`D:\repo`, `d:/repo`, `d:/repo/`) share one handle and `close()` always matches `get()`.
+fn normalize_repo_key(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        if cfg!(windows) && s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    if cfg!(windows) {
+        s.make_ascii_lowercase();
+    }
+    s
+}
+
+#[derive(Default)]
+struct RepoCache {
+    entries: HashMap<String, (Arc<Repo>, u64)>,
+    tick: u64,
+}
+
+impl RepoCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn evict_if_full(&mut self, max_open: usize) {
+        while self.entries.len() >= max_open {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+    }
+}
+
 /// The set of repositories the extension has open.
 ///
-/// Repositories are keyed by the path the caller passed, so two views of the same repository share
-/// one handle and one warm object cache.
+/// Repositories are keyed by a normalised path so two views (or different slash/case spellings on
+/// Windows) share one handle, and bounded by LRU eviction so opening many repositories does not
+/// pin unbounded memory-mapped packfiles.
 #[derive(Default)]
 pub struct RepoManager {
-    repos: Mutex<HashMap<PathBuf, Arc<Repo>>>,
+    repos: Mutex<RepoCache>,
 }
 
 impl RepoManager {
@@ -271,39 +328,57 @@ impl RepoManager {
 
     /// Get the open handle for `path`, opening it if this is the first request for it.
     pub fn get(&self, path: impl AsRef<Path>) -> Result<Arc<Repo>> {
-        let key = path.as_ref().to_path_buf();
-        if let Some(repo) = self
-            .repos
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
+        let raw = path.as_ref();
+        let key = normalize_repo_key(raw);
         {
-            return Ok(Arc::clone(repo));
+            let mut cache = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(repo) = cache.entries.get(&key).map(|(repo, _)| Arc::clone(repo)) {
+                let tick = cache.next_tick();
+                if let Some(entry) = cache.entries.get_mut(&key) {
+                    entry.1 = tick;
+                }
+                return Ok(repo);
+            }
         }
         // Opening happens outside the lock: it touches the disk, and a slow open of one repository
         // must not block requests for the others.
-        let repo = Arc::new(Repo::discover(&key)?);
-        let mut repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
-        // Another thread may have opened it while we were; keep whichever handle landed first so
-        // that callers never hold two handles to the same repository.
-        Ok(Arc::clone(repos.entry(key).or_insert(repo)))
+        let repo = Arc::new(Repo::discover(raw)?);
+        let mut cache = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+        let tick = cache.next_tick();
+        if let Some((existing, last_used)) = cache.entries.get_mut(&key) {
+            *last_used = tick;
+            return Ok(Arc::clone(existing));
+        }
+        cache.evict_if_full(MAX_OPEN_REPOS);
+        cache.entries.insert(key, (Arc::clone(&repo), tick));
+        Ok(repo)
     }
 
     /// Drop the handle for `path` (e.g. because the folder was removed from the workspace).
     pub fn close(&self, path: impl AsRef<Path>) {
+        let key = normalize_repo_key(path.as_ref());
         self.repos
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(path.as_ref());
+            .entries
+            .remove(&key);
     }
 
     /// Drop every handle.
     pub fn close_all(&self) {
-        self.repos.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.repos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .clear();
     }
 
     pub fn open_count(&self) -> usize {
-        self.repos.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.repos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 }
 
