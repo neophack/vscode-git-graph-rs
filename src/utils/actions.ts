@@ -6,7 +6,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { getConfig } from '../config';
 import { DataSource } from '../dataSource';
-import { DiffSide, encodeDiffDocUri } from '../diffDocProvider';
+import { DiffSide, encodeDiffDocUri, encodeNativeGitUri, isRepoOpenInNativeGit } from '../diffDocProvider';
 import { t } from '../i18n';
 import { ErrorInfo, GitFileStatus, PullRequestConfig, PullRequestProvider } from '../types';
 import { UNCOMMITTED, abbrevCommit } from './git';
@@ -244,6 +244,35 @@ export function resolveDiffFromHash(fromHash: string, toHash: string): string {
 }
 
 /**
+ * Determine whether file revisions in the specified repository should be opened using Visual Studio
+ * Code's native `git:` URI scheme (`git-graph-rs.useNativeGitUriForDiff`), so that Git Blame
+ * features (native or third-party) work in the editors. Falls back to the `git-graph-rs:` scheme
+ * when the built-in Git extension is unavailable, or doesn't have the repository open.
+ * @param repo The repository the file is contained in.
+ * @returns TRUE => use `git:` URI's, FALSE => use `git-graph-rs:` URI's.
+ */
+async function shouldUseNativeGitUri(repo: string): Promise<boolean> {
+	return getConfig().useNativeGitUriForDiff && await isRepoOpenInNativeGit(repo);
+}
+
+/**
+ * Produce the URI of a file revision to be displayed in the Visual Studio Code Diff View.
+ * @param useNativeGitUri Whether the native `git:` URI scheme should be used for existing committed revisions.
+ * @param repo The repository the file is within.
+ * @param filePath The path of the file.
+ * @param commit The revision of the file.
+ * @param type The Git file status of the change.
+ * @param diffSide The side of the Diff View that this URI will be displayed on.
+ * @returns The URI.
+ */
+function getDiffUri(useNativeGitUri: boolean, repo: string, filePath: string, commit: string, type: GitFileStatus, diffSide: DiffSide): vscode.Uri {
+	const fileDoesNotExist = (diffSide === DiffSide.Old && type === GitFileStatus.Added) || (diffSide === DiffSide.New && type === GitFileStatus.Deleted);
+	return useNativeGitUri && commit !== UNCOMMITTED && !fileDoesNotExist
+		? encodeNativeGitUri(repo, filePath, commit)
+		: encodeDiffDocUri(repo, filePath, commit, type, diffSide);
+}
+
+/**
  * Open the Visual Studio Code Diff View for a specific Git file change.
  * @param repo The repository the file is contained in.
  * @param fromHash The revision of the left-side of the Diff View.
@@ -253,7 +282,7 @@ export function resolveDiffFromHash(fromHash: string, toHash: string): string {
  * @param type The Git file status of the change.
  * @returns A promise resolving to the ErrorInfo of the executed command.
  */
-export function viewDiff(repo: string, fromHash: string, toHash: string, oldFilePath: string, newFilePath: string, type: GitFileStatus) {
+export async function viewDiff(repo: string, fromHash: string, toHash: string, oldFilePath: string, newFilePath: string, type: GitFileStatus): Promise<ErrorInfo> {
 	if (type !== GitFileStatus.Untracked) {
 		let abbrevFromHash = abbrevCommit(fromHash), abbrevToHash = toHash !== UNCOMMITTED ? abbrevCommit(toHash) : t('diffTitlePresent'), pathComponents = newFilePath.split('/');
 		let desc = fromHash === toHash
@@ -262,8 +291,9 @@ export function viewDiff(repo: string, fromHash: string, toHash: string, oldFile
 				: (type === GitFileStatus.Added ? t('diffTitleAddedIn', abbrevToHash) : type === GitFileStatus.Deleted ? t('diffTitleDeletedIn', abbrevToHash) : t('diffTitleChangedWithParent', abbrevFromHash, abbrevToHash))
 			: (type === GitFileStatus.Added ? t('diffTitleAddedBetween', abbrevFromHash, abbrevToHash) : type === GitFileStatus.Deleted ? t('diffTitleDeletedBetween', abbrevFromHash, abbrevToHash) : t('diffTitleChanged', abbrevFromHash, abbrevToHash));
 		let title = pathComponents[pathComponents.length - 1] + ' (' + desc + ')';
+		const useNativeGitUri = await shouldUseNativeGitUri(repo);
 
-		return vscode.commands.executeCommand('vscode.diff', encodeDiffDocUri(repo, oldFilePath, resolveDiffFromHash(fromHash, toHash), type, DiffSide.Old), encodeDiffDocUri(repo, newFilePath, toHash, type, DiffSide.New), title, {
+		return vscode.commands.executeCommand('vscode.diff', getDiffUri(useNativeGitUri, repo, oldFilePath, resolveDiffFromHash(fromHash, toHash), type, DiffSide.Old), getDiffUri(useNativeGitUri, repo, newFilePath, toHash, type, DiffSide.New), title, {
 			preview: true,
 			viewColumn: getConfig().openNewTabEditorGroup
 		}).then(
@@ -310,11 +340,14 @@ export async function viewDiffWithWorkingFile(repo: string, hash: string, filePa
  * @param filePath The relative path of the file within the repository.
  * @returns A promise resolving to the ErrorInfo of the executed command.
  */
-export function viewFileAtRevision(repo: string, hash: string, filePath: string) {
+export async function viewFileAtRevision(repo: string, hash: string, filePath: string): Promise<ErrorInfo> {
 	const pathComponents = filePath.split('/');
 	const title = abbrevCommit(hash) + ': ' + pathComponents[pathComponents.length - 1];
+	const uri = await shouldUseNativeGitUri(repo)
+		? encodeNativeGitUri(repo, filePath, hash)
+		: encodeDiffDocUri(repo, filePath, hash, GitFileStatus.Modified, DiffSide.New).with({ path: title });
 
-	return vscode.commands.executeCommand('vscode.open', encodeDiffDocUri(repo, filePath, hash, GitFileStatus.Modified, DiffSide.New).with({ path: title }), {
+	return vscode.commands.executeCommand('vscode.open', uri, {
 		preview: true,
 		viewColumn: getConfig().openNewTabEditorGroup
 	}).then(

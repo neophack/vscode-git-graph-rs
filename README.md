@@ -66,6 +66,11 @@ Beyond the Rust engine, these are new relative to the original
 - **Binary file comparison**: a streaming hex view that byte-compares the matched equal suffix,
   and a picture mode that dyes differing pixels and reports PSNR.
 - **Amend Last Commit** and **Reset Current Branch to Remote (soft)** in the Source Control view.
+- **Git Blame in historical diffs** (on by default; disable with `git-graph-rs.useNativeGitUriForDiff`):
+  file revisions open in the Diff View (and "View File at this Revision") through VS Code's native
+  `git:` URI scheme, so the built-in blame decorations (`git.blame.editorDecoration.enabled`) and
+  extensions such as GitLens work on them. Needs the built-in Git extension to have the repository
+  open; otherwise the extension's own `git-graph-rs:` scheme is used.
 - **Runs without Git installed** — the whole read path is served in-process by the engine; write
   operations report that they need Git. Conversely, on a platform with no prebuilt engine binary
   the extension runs entirely over the `git` CLI.

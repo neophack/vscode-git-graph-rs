@@ -1165,6 +1165,11 @@
 					"default": false,
 					"description": "%config.git-graph-rs.openToTheRepoOfTheActiveTextEditorDocument.description%"
 				},
+				"git-graph-rs.useNativeGitUriForDiff": {
+					"type": "boolean",
+					"default": true,
+					"description": "%config.git-graph-rs.useNativeGitUriForDiff.description%"
+				},
 				"git-graph-rs.referenceLabels.alignment": {
 					"type": "string",
 					"enum": [

@@ -157,3 +157,49 @@ export function decodeDiffDocUri(uri: vscode.Uri): DiffDocUriData {
 		throw new Error(t('malformedDiffDocUri'));
 	}
 }
+
+
+
+/* Native `git:` URI's (Visual Studio Code's built-in Git extension) */
+
+/**
+ * The URI scheme used by Visual Studio Code's built-in Git extension for file revisions.
+ */
+export const NATIVE_GIT_SCHEME = 'git';
+
+/**
+ * Produce a URI of a file revision in the format understood by Visual Studio Code's built-in Git
+ * extension (mirroring its `toGitUri`). Editors (and Diff Views) of these URI's are recognised by
+ * the native Git Blame decorations and by third-party extensions such as GitLens.
+ * @param repo The repository the file is within.
+ * @param filePath The path of the file, relative to the repository.
+ * @param ref The revision of the file (any revision Git accepts, e.g. a commit hash, `HEAD`, `abc^`).
+ * @returns A URI of the form `git:/abs/path/file.ext?{"path":"/abs/path/file.ext","ref":"<ref>"}`.
+ */
+export function encodeNativeGitUri(repo: string, filePath: string, ref: string): vscode.Uri {
+	const fileUri = vscode.Uri.file(path.join(repo, getPathFromStr(filePath)));
+	return fileUri.with({
+		scheme: NATIVE_GIT_SCHEME,
+		path: fileUri.path,
+		query: JSON.stringify({ path: fileUri.fsPath, ref: ref })
+	});
+}
+
+/**
+ * Determine whether Visual Studio Code's built-in Git extension is enabled, and has the specified
+ * repository open - a prerequisite for it to be able to provide the content of `git:` URI's.
+ * @param repo The path of the repository.
+ * @returns TRUE => the built-in Git extension can resolve `git:` URI's in the repository, FALSE => it can't.
+ */
+export async function isRepoOpenInNativeGit(repo: string): Promise<boolean> {
+	try {
+		const extension = vscode.extensions.getExtension<any>('vscode.git');
+		if (!extension) return false;
+		const gitExtension = extension.isActive ? extension.exports : await extension.activate();
+		if (!gitExtension || gitExtension.enabled === false || typeof gitExtension.getAPI !== 'function') return false;
+		const api = gitExtension.getAPI(1);
+		return !!api && typeof api.getRepository === 'function' && api.getRepository(vscode.Uri.file(repo)) !== null;
+	} catch (_) {
+		return false;
+	}
+}

@@ -196,6 +196,7 @@
 	"config.git-graph-rs.openNewTabEditorGroup.enumDescription9": "Open the new tab in the Eighth Editor Group.",
 	"config.git-graph-rs.openNewTabEditorGroup.enumDescription10": "Open the new tab in the Ninth Editor Group.",
 	"config.git-graph-rs.openToTheRepoOfTheActiveTextEditorDocument.description": "Open the Git Graph View to the repository containing the active Text Editor document.",
+	"config.git-graph-rs.useNativeGitUriForDiff.description": "Open file revisions in the Diff View (and when viewing a file at a revision) using Visual Studio Code's native `git:` URI scheme instead of Git Graph RS's own `git-graph-rs:` scheme. This lets Git Blame features (`git.blame.editorDecoration.enabled`, GitLens, etc.) work in historical diffs. Requires the built-in Git extension to be enabled and to have the repository open; otherwise Git Graph RS falls back to its own scheme.",
 	"config.git-graph-rs.referenceLabels.alignment.description": "Specifies how branch and tag reference labels are aligned for each commit.",
 	"config.git-graph-rs.referenceLabels.alignment.enumDescription0": "Show branch & tag labels on the left of the commit message in the 'Description' column.",
 	"config.git-graph-rs.referenceLabels.alignment.enumDescription1": "Show branch labels on the left of the commit message in the 'Description' column, and tag labels on the right.",

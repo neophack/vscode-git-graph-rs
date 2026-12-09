@@ -384,6 +384,103 @@ describe('Visual Studio Code command wrappers', () => {
 		assert.equal(await utils.viewFileAtRevision(repo, '4444444444444444444444444444444444444444', 'dir/file.txt'), t('viewFileAtRevisionFailed', 'dir/file.txt', '44444444'));
 	});
 
+	it('useNativeGitUriForDiff opens committed revisions with native git: URIs when the built-in Git extension has the repo open', async () => {
+		const from = '1111111111111111111111111111111111111111', to = '2222222222222222222222222222222222222222';
+		const originalGetExtension = vscode.extensions.getExtension;
+		let repoOpen = true;
+		const gitApi = { getRepository: (uri) => repoOpen && uri.fsPath === repo ? {} : null };
+		const gitExtension = { isActive: true, exports: { enabled: true, getAPI: (version) => { assert.equal(version, 1); return gitApi; } } };
+		vscode.extensions.getExtension = (id) => id === 'vscode.git' ? gitExtension : undefined;
+		const lastCall = () => vscode.callsTo('executeCommand')[0];
+		const gitQuery = (uri) => { assert.equal(uri.scheme, 'git'); return JSON.parse(uri.query); };
+		try {
+			// Enabled by default: native git: URIs are used without any explicit setting
+			vscode.resetCalls();
+			assert.equal(await utils.viewDiff(repo, from, to, 'dir/old.txt', 'dir/file.txt', GitFileStatus.Modified), null);
+			assert.equal(lastCall().args[1].scheme, 'git');
+
+			// Explicitly disabled: the extension's own scheme is used even if native Git is available
+			vscode.settings.useNativeGitUriForDiff = false;
+			vscode.resetCalls();
+			assert.equal(await utils.viewDiff(repo, from, to, 'dir/old.txt', 'dir/file.txt', GitFileStatus.Modified), null);
+			assert.equal(lastCall().args[1].scheme, 'git-graph-rs');
+
+			vscode.settings.useNativeGitUriForDiff = true;
+
+			vscode.resetCalls();
+			assert.equal(await utils.viewDiff(repo, from, to, 'dir/old.txt', 'dir/file.txt', GitFileStatus.Modified), null);
+			let call = lastCall();
+			assert.deepEqual(gitQuery(call.args[1]), { path: path.join(repo, 'dir/old.txt'), ref: from });
+			assert.deepEqual(gitQuery(call.args[2]), { path: path.join(repo, 'dir/file.txt'), ref: to });
+
+			// Commit vs its parent
+			vscode.resetCalls();
+			await utils.viewDiff(repo, to, to, 'dir/file.txt', 'dir/file.txt', GitFileStatus.Modified);
+			assert.equal(gitQuery(lastCall().args[1]).ref, to + '^');
+
+			// Non-existent sides keep the extension's empty "(non-existent)" documents
+			vscode.resetCalls();
+			await utils.viewDiff(repo, to, to, 'dir/file.txt', 'dir/file.txt', GitFileStatus.Added);
+			call = lastCall();
+			assert.equal(call.args[1].scheme, 'git-graph-rs');
+			assert.equal(decodeDiffDocUri(call.args[1]).exists, false);
+			assert.equal(gitQuery(call.args[2]).ref, to);
+			vscode.resetCalls();
+			await utils.viewDiff(repo, to, to, 'dir/file.txt', 'dir/file.txt', GitFileStatus.Deleted);
+			call = lastCall();
+			assert.equal(gitQuery(call.args[1]).ref, to + '^');
+			assert.equal(call.args[2].scheme, 'git-graph-rs');
+
+			// Uncommitted changes: HEAD on the left, the working file itself on the right
+			vscode.resetCalls();
+			await utils.viewDiff(repo, '*', '*', 'dir/file.txt', 'dir/file.txt', GitFileStatus.Modified);
+			call = lastCall();
+			assert.equal(gitQuery(call.args[1]).ref, 'HEAD');
+			assert.equal(call.args[2].scheme, 'file');
+
+			// View File at Revision
+			vscode.resetCalls();
+			assert.equal(await utils.viewFileAtRevision(repo, to, 'dir/file.txt'), null);
+			assert.deepEqual(gitQuery(lastCall().args[1]), { path: path.join(repo, 'dir/file.txt'), ref: to });
+
+			// Falls back when the built-in Git extension doesn't have the repository open...
+			repoOpen = false;
+			vscode.resetCalls();
+			await utils.viewDiff(repo, from, to, 'dir/old.txt', 'dir/file.txt', GitFileStatus.Modified);
+			assert.equal(lastCall().args[1].scheme, 'git-graph-rs');
+			vscode.resetCalls();
+			await utils.viewFileAtRevision(repo, to, 'dir/file.txt');
+			assert.equal(lastCall().args[1].scheme, 'git-graph-rs');
+			assert.equal(lastCall().args[1].path, '22222222: file.txt');
+
+			// ...is disabled (`git.enabled: false`)...
+			repoOpen = true;
+			gitExtension.exports.enabled = false;
+			vscode.resetCalls();
+			await utils.viewDiff(repo, from, to, 'dir/old.txt', 'dir/file.txt', GitFileStatus.Modified);
+			assert.equal(lastCall().args[1].scheme, 'git-graph-rs');
+
+			// ...fails to activate, or isn't installed
+			gitExtension.exports.enabled = true;
+			gitExtension.isActive = false;
+			gitExtension.activate = async () => { throw new Error('activation failed'); };
+			vscode.resetCalls();
+			await utils.viewDiff(repo, from, to, 'dir/old.txt', 'dir/file.txt', GitFileStatus.Modified);
+			assert.equal(lastCall().args[1].scheme, 'git-graph-rs');
+			gitExtension.activate = async () => gitExtension.exports;
+			vscode.resetCalls();
+			await utils.viewDiff(repo, from, to, 'dir/old.txt', 'dir/file.txt', GitFileStatus.Modified);
+			assert.equal(lastCall().args[1].scheme, 'git');
+			vscode.extensions.getExtension = () => undefined;
+			vscode.resetCalls();
+			await utils.viewDiff(repo, from, to, 'dir/old.txt', 'dir/file.txt', GitFileStatus.Modified);
+			assert.equal(lastCall().args[1].scheme, 'git-graph-rs');
+		} finally {
+			delete vscode.settings.useNativeGitUriForDiff;
+			vscode.extensions.getExtension = originalGetExtension;
+		}
+	});
+
 	it('openGitTerminal adds the Git directory to PATH, runs the command and honours the configured shell', () => {
 		const sep = process.platform === 'win32' ? ';' : ':';
 		vscode.terminals.length = 0;

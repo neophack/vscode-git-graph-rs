@@ -200,6 +200,7 @@
 	"config.git-graph-rs.openNewTabEditorGroup.enumDescription9": "在第八个编辑器组中打开新标签页。",
 	"config.git-graph-rs.openNewTabEditorGroup.enumDescription10": "在第九个编辑器组中打开新标签页。",
 	"config.git-graph-rs.openToTheRepoOfTheActiveTextEditorDocument.description": "将 Git Graph 视图打开到当前活动文本编辑器文档所在的仓库。",
+	"config.git-graph-rs.useNativeGitUriForDiff.description": "在差异视图（以及查看某个版本的文件）中使用 Visual Studio Code 原生的 `git:` URI 协议打开文件历史版本，而不是 Git Graph RS 自带的 `git-graph-rs:` 协议。这样 Git Blame 功能（`git.blame.editorDecoration.enabled`、GitLens 等）即可在历史差异中生效。需要启用内置 Git 扩展且该扩展已打开此仓库，否则会自动回退到 Git Graph RS 自带的协议。",
 	"config.git-graph-rs.referenceLabels.alignment.description": "指定每个提交的分支和标签引用标签的对齐方式。",
 	"config.git-graph-rs.referenceLabels.alignment.enumDescription0": "分支和标签引用显示在\"描述\"列中提交信息的左侧。",
 	"config.git-graph-rs.referenceLabels.alignment.enumDescription1": "分支标签显示在\"描述\"列中提交信息的左侧，标签标签显示在右侧。",

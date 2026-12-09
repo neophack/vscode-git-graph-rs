@@ -436,6 +436,13 @@ class Config {
 	}
 
 	/**
+	 * Get the value of the `git-graph-rs.useNativeGitUriForDiff` Extension Setting.
+	 */
+	get useNativeGitUriForDiff() {
+		return !!this.config.get('useNativeGitUriForDiff', true);
+	}
+
+	/**
 	 * Get the reference label configuration from the Extension Settings.
 	 */
 	get referenceLabels(): ReferenceLabelsConfig {
