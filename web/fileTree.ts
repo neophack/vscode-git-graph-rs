@@ -32,24 +32,24 @@ function getCurrentFolderInfo(folder: FileTreeFolder, name: string, pathSeg: str
 }
 
 function generateFileListHtml(folder: FileTreeFolder, gitFiles: ReadonlyArray<GG.GitFileChange>, lastViewedFile: string | null, fileContextMenuOpen: number, isUncommitted: boolean, pendingCounts: ReadonlySet<string> | null) {
+	// One accumulator: `concat` per folder copied the whole array, quadratic on large commits.
+	const items: { relPath: string, leaf: FileTreeLeaf }[] = [];
 	const sortLeaves = (folder: FileTreeFolder, folderPath: string) => {
 		let keys = sortFolderKeys(folder);
-		let items: { relPath: string, leaf: FileTreeLeaf }[] = [];
 		for (let i = 0; i < keys.length; i++) {
 			let cur = folder.contents[keys[i]];
 			let relPath = (folderPath !== '' ? folderPath + '/' : '') + cur.name;
 			if (cur.type === 'folder') {
-				items = items.concat(sortLeaves(cur, relPath));
+				sortLeaves(cur, relPath);
 			} else {
 				items.push({ relPath: relPath, leaf: cur });
 			}
 		}
-		return items;
 	};
-	let sortedLeaves = sortLeaves(folder, '');
+	sortLeaves(folder, '');
 	let html = '';
-	for (let i = 0; i < sortedLeaves.length; i++) {
-		html += generateFileTreeLeafHtml(sortedLeaves[i].relPath, sortedLeaves[i].leaf, gitFiles, lastViewedFile, fileContextMenuOpen, isUncommitted, pendingCounts);
+	for (let i = 0; i < items.length; i++) {
+		html += generateFileTreeLeafHtml(items[i].relPath, items[i].leaf, gitFiles, lastViewedFile, fileContextMenuOpen, isUncommitted, pendingCounts);
 	}
 	return '<ul class="fileTreeFolderContents">' + html + '</ul>';
 }

@@ -1536,17 +1536,33 @@ function changeFileViewType(view: GitGraphView, type: GG.FileViewType) {
 }
 
 
+/* Folder icons, parsed once and cloned: re-parsing the SVG per folder was the slow half of Expand All. */
+const folderIconTemplates: { open: Element | null, closed: Element | null } = { open: null, closed: null };
+
+function getFolderIconNode(open: boolean): Node | null {
+	let template = open ? folderIconTemplates.open : folderIconTemplates.closed;
+	if (template === null) {
+		const holder = document.createElement('span');
+		holder.innerHTML = open ? SVG_ICONS.openFolder : SVG_ICONS.closedFolder;
+		template = holder.firstElementChild;
+		if (template === null) return null;
+		if (open) folderIconTemplates.open = template; else folderIconTemplates.closed = template;
+	}
+	return template.cloneNode(true);
+}
+
 function openFolders(view: GitGraphView, open: boolean) {
 
 	let expandedCommit = view.expandedCommit;
 
 	if (expandedCommit === null || expandedCommit.fileTree === null) return;
 
-	let folders = document.getElementsByClassName('fileTreeFolder');
+	// Snapshot first: this collection is live, so DOM writes in the loop made every index read re-scan the tree.
+	let folders = Array.from(<HTMLCollectionOf<HTMLElement>>document.getElementsByClassName('fileTreeFolder'));
 
 	for (let i = 0; i < folders.length; i++) {
 
-		let sourceElem = <HTMLElement>(folders[i]);
+		let sourceElem = folders[i];
 
 		let parent = sourceElem.parentElement!;
 
@@ -1554,9 +1570,9 @@ function openFolders(view: GitGraphView, open: boolean) {
 
 			parent.classList.remove('closed');
 
-			// children[0] is the icon span: writing into it replaces the folder icon. Indexing one
-			// level deeper would write INTO the <svg> and nest a second icon inside it
-			sourceElem.children[0].innerHTML = SVG_ICONS.openFolder;
+			// children[0] is the icon span: one level deeper would write INTO the <svg>
+			let icon = getFolderIconNode(true);
+			if (icon !== null) sourceElem.children[0].replaceChildren(icon);
 
 			parent.children[1].classList.remove('hidden');
 
@@ -1568,7 +1584,8 @@ function openFolders(view: GitGraphView, open: boolean) {
 
 			parent.classList.add('closed');
 
-			sourceElem.children[0].innerHTML = SVG_ICONS.closedFolder;
+			let icon = getFolderIconNode(false);
+			if (icon !== null) sourceElem.children[0].replaceChildren(icon);
 
 			parent.children[1].classList.add('hidden');
 
