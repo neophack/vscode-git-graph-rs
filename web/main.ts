@@ -79,8 +79,8 @@ class GitGraphView {
 	 * Windowed ("virtualized") rendering: when the loaded commit list is large, only the rows in
 	 * and near the viewport are rendered, with spacer rows above and below preserving the scroll
 	 * height and the graph alignment. NULL => all rows are rendered (small lists, or any state
-	 * with variable row heights: an open Commit Details View, an active
-	 * find query).
+	 * with variable row heights: an INLINE Commit Details View, whose row sits inside the
+	 * table, or an active find query).
 	 */
 	private renderedRange: { start: number, end: number } | null = null;
 	/**
@@ -1508,6 +1508,8 @@ class GitGraphView {
 				chunkInFlight: false,
 				scrollTimer: 0
 			},
+			fileListRows: null,
+			fileListWindow: null,
 			scrollTop: {
 				summary: 0,
 				fileView: 0
@@ -1902,7 +1904,12 @@ class GitGraphView {
 	private canVirtualize() {
 		if (this.commits.length <= 100) return false; // small lists: not worth the window churn
 		if (!(this.getRowHeight() > 0)) return false; // no uniform row height available
-		if (this.expandedCommit !== null) return false;
+		// An open Commit Details View normally breaks the uniform-row arithmetic: inline it is a
+		// variable-height <tr> inside the table, shifting every row below it. Docked (or mobile),
+		// it is a fixed-position overlay OUTSIDE the table — the rows stay uniform, and keeping
+		// the window active is what stops every refresh with the view open from full-rendering
+		// the whole (potentially thousands of rows) loaded history.
+		if (this.expandedCommit !== null && !isCdvDocked(this)) return false;
 		if (this.findWidget.isSearching()) return false;
 		if (this.getEffectiveClientHeight() <= 0) return false; // never measured yet: keep a full render
 		return true;

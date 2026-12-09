@@ -33,6 +33,7 @@ const port = await new Promise((resolve) => server.listen(0, '127.0.0.1', () => 
 
 const BROWSERS = [
 	process.env.CHROME_PATH,
+	'C:/Users/nn/AppData/Local/ms-playwright/chromium-1228/chrome-win64/chrome.exe',
 	'C:/Program Files/Google/Chrome/Application/chrome.exe',
 	'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
 	'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',

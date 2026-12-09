@@ -9,13 +9,16 @@
  */
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { after, before, describe, it } from 'node:test';
 
 const { CliBackend, NativeBackend } = await import('../out/backend/index.js');
+
+const execFileAsync = promisify(execFile);
 
 /* ---------- A seeded PRNG (mulberry32), so every repository is reproducible ---------- */
 
@@ -49,15 +52,21 @@ async function removeRepo(repoPath) {
 
 /* ---------- The random repository generator ---------- */
 
-function buildRandomRepo(seed) {
+/* Async spawns: the six seeds build CONCURRENTLY (their operations are independent), which the
+ * synchronous `execFileSync` variant could never do — it blocked the event loop per process,
+ * serialising ~700 sequential git spawns into the file's ~50s. The hash after a commit is read
+ * from disk instead of a `rev-parse` spawn: a commit this generator just made always wrote a
+ * loose ref (or a detached HEAD), so `.git` answers without a process. */
+async function buildRandomRepo(seed) {
 	const rand = makeRng(seed);
 	const repoPath = fs.mkdtempSync(path.join(os.tmpdir(), `git-graph-rs-fuzz-${seed}-`));
 	let clock = 1_700_000_000;
 
-	const git = (args) =>
-		execFileSync('git', args, {
+	const git = async (args) => {
+		const { stdout } = await execFileAsync('git', args, {
 			cwd: repoPath,
 			encoding: 'utf8',
+			maxBuffer: 1024 * 1024,
 			env: {
 				...process.env,
 				GIT_CONFIG_NOSYSTEM: '1',
@@ -66,11 +75,22 @@ function buildRandomRepo(seed) {
 				GIT_COMMITTER_DATE: `${clock} +0000`
 			}
 		});
+		return stdout;
+	};
 
-	git(['init', '--quiet', '--initial-branch=main']);
-	git(['config', 'user.name', 'Fuzz User']);
-	git(['config', 'user.email', 'fuzz@example.com']);
-	git(['config', 'commit.gpgsign', 'false']);
+	// The hash HEAD points at, read from `.git` without spawning git: either a detached commit
+	// or a freshly written loose ref (this generator never packs refs).
+	const headHash = () => {
+		const head = fs.readFileSync(path.join(repoPath, '.git', 'HEAD'), 'utf8').trim();
+		if (!head.startsWith('ref: ')) return head;
+		const refPath = path.join(repoPath, '.git', ...head.slice(5).split('/'));
+		return fs.readFileSync(refPath, 'utf8').trim();
+	};
+
+	await git(['init', '--quiet', '--initial-branch=main']);
+	await git(['config', 'user.name', 'Fuzz User']);
+	await git(['config', 'user.email', 'fuzz@example.com']);
+	await git(['config', 'commit.gpgsign', 'false']);
 
 	// File names that stress the parsers: spaces, unicode, dots, near-duplicates
 	const fileNames = ['a.txt', 'b.txt', 'with space.txt', 'ünïcode.txt', 'notes.txt', 'notes.txt.bak', 'src/code.js'];
@@ -84,16 +104,16 @@ function buildRandomRepo(seed) {
 		fs.writeFileSync(full, contents);
 	};
 
-	const commit = (message) => {
+	const commit = async (message) => {
 		clock += Math.floor(rand() * 600);
-		git(['add', '-A']);
+		await git(['add', '-A']);
 		if (rand() < 0.2) {
 			// A different author than committer: the two identity pairs must survive both parsers
-			git(['-c', 'user.name=Second Author', '-c', 'user.email=second@example.com', 'commit', '--quiet', '--allow-empty', '-m', message]);
+			await git(['-c', 'user.name=Second Author', '-c', 'user.email=second@example.com', 'commit', '--quiet', '--allow-empty', '-m', message]);
 		} else {
-			git(['commit', '--quiet', '--allow-empty', '-m', message]);
+			await git(['commit', '--quiet', '--allow-empty', '-m', message]);
 		}
-		return git(['rev-parse', 'HEAD']).trim();
+		return headHash();
 	};
 
 	const hashes = [];
@@ -103,64 +123,64 @@ function buildRandomRepo(seed) {
 			if (action === 'write') {
 				const name = fileCounter++ % 2 === 0 ? pick(rand, fileNames) : `generated/file${fileCounter}.txt`;
 				write(name, text(1 + Math.floor(rand() * 40)));
-				hashes.push(commit(`write ${name} (step ${step})`));
+				hashes.push(await commit(`write ${name} (step ${step})`));
 			} else if (action === 'modify') {
 				const name = pick(rand, fileNames);
 				write(name, text(1 + Math.floor(rand() * 40)));
-				hashes.push(commit(`modify ${name} (step ${step})`));
+				hashes.push(await commit(`modify ${name} (step ${step})`));
 			} else if (action === 'delete') {
 				const name = pick(rand, fileNames);
 				if (fs.existsSync(path.join(repoPath, name))) {
 					fs.rmSync(path.join(repoPath, name));
-					hashes.push(commit(`delete ${name} (step ${step})`));
+					hashes.push(await commit(`delete ${name} (step ${step})`));
 				}
 			} else if (action === 'rename') {
 				const from = pick(rand, fileNames);
 				if (fs.existsSync(path.join(repoPath, from))) {
 					const to = `renamed/${from}`;
 					fs.mkdirSync(path.join(repoPath, 'renamed'), { recursive: true });
-					git(['mv', from, to]);
+					await git(['mv', from, to]);
 					if (rand() < 0.4) write(to, text(20)); // sometimes rewrites most of it: an add+delete, not a rename
-					hashes.push(commit(`rename ${from} (step ${step})`));
+					hashes.push(await commit(`rename ${from} (step ${step})`));
 				}
 			} else if (action === 'branch') {
 				const name = rand() < 0.4 ? `feature/dev${branches.length}` : `dev${branches.length}`;
-				git(['checkout', '--quiet', '-b', name]);
+				await git(['checkout', '--quiet', '-b', name]);
 				branches.push(name);
 			} else if (action === 'checkout') {
-				git(['checkout', '--quiet', pick(rand, branches)]);
+				await git(['checkout', '--quiet', pick(rand, branches)]);
 			} else if (action === 'merge' && branches.length > 1) {
 				const other = pick(rand, branches);
-				const merged = git(['rev-parse', '--abbrev-ref', 'HEAD']).trim() !== other;
+				const merged = (await git(['rev-parse', '--abbrev-ref', 'HEAD'])).trim() !== other;
 				clock += 60;
 				try {
-					git(['merge', '--quiet', '--no-edit', other]);
+					await git(['merge', '--quiet', '--no-edit', other]);
 				} catch {
 					// A conflicting merge, resolved by taking whichever side exists: a merge commit
 					// with a hand-resolved tree is a shape the fixed fixture never builds
-					git(['checkout', '--theirs', '.']);
-					git(['add', '-A']);
-					git(['commit', '--quiet', '--no-edit']);
+					await git(['checkout', '--theirs', '.']);
+					await git(['add', '-A']);
+					await git(['commit', '--quiet', '--no-edit']);
 				}
-				if (merged) hashes.push(git(['rev-parse', 'HEAD']).trim());
+				if (merged) hashes.push(headHash());
 			} else if (action === 'detach' && hashes.length > 0) {
-				git(['checkout', '--quiet', '--detach', pick(rand, hashes)]);
+				await git(['checkout', '--quiet', '--detach', pick(rand, hashes)]);
 			} else if (action === 'tag') {
 				const style = pick(rand, ['lightweight', 'annotated', 'nested']);
 				const name = `v${step}`;
-				if (style === 'lightweight') git(['tag', name]);
-				else if (style === 'annotated') git(['tag', '-a', name, '-m', `tag ${step}`]);
+				if (style === 'lightweight') await git(['tag', name]);
+				else if (style === 'annotated') await git(['tag', '-a', name, '-m', `tag ${step}`]);
 				else {
 					// A tag pointing at a previously created tag: both backends must peel it to a commit
-					const previous = git(['tag', '--list']).trim().split('\n').filter((t) => t !== '');
-					if (previous.length > 0) git(['tag', '-a', name, '-m', `nested ${step}`, pick(rand, previous)]);
+					const previous = (await git(['tag', '--list'])).trim().split('\n').filter((t) => t !== '');
+					if (previous.length > 0) await git(['tag', '-a', name, '-m', `nested ${step}`, pick(rand, previous)]);
 				}
 			} else if (action === 'binary') {
 				const name = pick(rand, ['blob.bin', 'image.png']);
 				write(name, Buffer.from([0, 1, 2, 0, 255, 254, 0, 3]).toString('latin1'));
-				hashes.push(commit(`binary ${name} (step ${step})`));
+				hashes.push(await commit(`binary ${name} (step ${step})`));
 			} else {
-				hashes.push(commit(`empty (step ${step})`));
+				hashes.push(await commit(`empty (step ${step})`));
 			}
 		} catch {
 			// An operation the random program happens to make impossible (e.g. merging an
@@ -175,7 +195,7 @@ function buildRandomRepo(seed) {
 		const stashArgs = ['stash', 'push', '--quiet'];
 		if (rand() < 0.5) stashArgs.push('--include-untracked');
 		stashArgs.push('-m', 'a fuzz stash');
-		execFileSync('git', stashArgs, {
+		await execFileAsync('git', stashArgs, {
 			cwd: repoPath,
 			encoding: 'utf8',
 			env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', HOME: repoPath }
@@ -211,7 +231,11 @@ const sortedChanges = (changes) =>
 		.map((change) => ({ oldFilePath: change.oldFilePath, newFilePath: change.newFilePath, type: change.type, additions: change.additions, deletions: change.deletions }))
 		.sort((a, b) => `${a.newFilePath}|${a.oldFilePath}`.localeCompare(`${b.newFilePath}|${b.oldFilePath}`));
 
-describe('the backends agree on randomly generated repositories', () => {
+/* The seeds are independent repositories: they build and compare CONCURRENTLY ({ concurrency: true
+ * makes the six seed suites overlap; each stays sequential inside, as its git program requires).
+ * The spawns are async for the same reason — a synchronous spawn blocks the event loop and would
+ * serialise everything again. */
+describe('the backends agree on randomly generated repositories', { concurrency: true }, () => {
 	const seeds = [1, 2, 3, 4, 5, 6];
 	for (const seed of seeds) {
 		describe(`seed ${seed}`, () => {
@@ -222,7 +246,7 @@ describe('the backends agree on randomly generated repositories', () => {
 			let repoPath;
 
 			before(async () => {
-				fixture = buildRandomRepo(seed);
+				fixture = await buildRandomRepo(seed);
 				repoPath = fixture.repoPath;
 				rust = new NativeBackend();
 				cli = new CliBackend();
@@ -379,7 +403,7 @@ describe('the backends agree on randomly generated repositories', () => {
 		const rust = new NativeBackend();
 		const cli = new CliBackend();
 		try {
-			execFileSync('git', ['init', '--quiet', '--initial-branch=main'], {
+			await execFileAsync('git', ['init', '--quiet', '--initial-branch=main'], {
 				cwd: repoPath,
 				env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', HOME: repoPath }
 			});

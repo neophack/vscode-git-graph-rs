@@ -646,6 +646,11 @@ table { border-collapse: collapse; }
 	text-overflow:ellipsis;
 	overflow-x:hidden;
 }
+/* The windowed list mode's spacers stand in for rows outside the rendered window: a flat block
+ * of exactly `rows * pitch` pixels, so the row margin is dropped and the height carries it all. */
+#cdvFiles li.fileListSpacer{
+	margin:0;
+}
 
 #cdvLoading{
 	left:0;

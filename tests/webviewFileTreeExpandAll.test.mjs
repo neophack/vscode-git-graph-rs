@@ -1,15 +1,23 @@
 /**
- * Expanding or collapsing every folder of the Commit Details View is a bulk DOM walk
- * (`openFolders`, web/commitDetailsView.ts). It used to iterate a LIVE HTMLCollection while
- * replacing folder icons inside the loop, so every index read re-scanned the whole tree - the
- * walk was quadratic and froze the view for seconds to minutes on a commit with many folders.
+ * Expanding or collapsing every folder of the Commit Details View is a bulk walk
+ * (`openFolders`, web/commitDetailsView.ts). The original implementation iterated a LIVE
+ * HTMLCollection while replacing folder icons inside the loop, so every index read re-scanned
+ * the whole tree - quadratic, freezing the view for seconds to minutes on a commit with many
+ * folders. The walk is now model-driven: the flags are set on the tree data and the view is
+ * regenerated from it (the same lazy-rendering model that keeps a many-file commit cheap to
+ * open - see webviewLargeFileTree.test.mjs).
  *
  * These tests pin down the behaviour that must survive any rewrite of that walk:
  *   - Expand All / Collapse All flip every folder's state, and nothing else;
  *   - each folder ends up with exactly one icon (a second icon nested inside the <svg> is the
  *     classic symptom of writing one level too deep);
- *   - repeating the action is idempotent (no duplicated or dropped nodes);
- *   - the file list view renders every changed file exactly once.
+ *   - repeating the action is idempotent;
+ *   - collapsing releases the rows below the top level again, and the list view renders a
+ *     bounded window in which no file appears twice.
+ *
+ * Adapted from the original bulk-walk regression tests (PR #20), whose collapse and list-view
+ * invariants described the old eager rendering: under the current model a collapsed tree only
+ * renders its top level, and the list renders the viewport window, both by design.
  */
 
 import assert from 'node:assert/strict';
@@ -19,7 +27,8 @@ import { bootView, REPO } from './webviewHarness.mjs';
 /**
  * Folder-heavy commit details: 12 packages x 3 modules x 7 units, plus two root files. The extra
  * level keeps every folder from having a single child, so `fileTreeCompactFolders` cannot collapse
- * the tree into a handful of rows.
+ * the tree into a handful of rows. 182 files sit below the eager threshold, so the tree still
+ * opens fully expanded (see FILE_TREE_EAGER_MAX in web/commitDetailsView.ts).
  */
 function folderHeavyFileChanges() {
 	const files = [];
@@ -89,10 +98,12 @@ describe('the Commit Details View file tree, when every folder is expanded at on
 		assert.equal(folderSpans(h).length, folders, 'expanding adds no folder rows');
 		assert.equal(fileRecords(h).length, records, 'expanding adds no file rows');
 
+		// Collapse All regenerates from the model: everything below the top level (12 merged
+		// package/module rows) is released - that is the lazy-rendering memory win, not a bug.
 		clickControl(h, 'cdvCollapse');
 		assertFolderState(h, false, 'collapsed');
-		assert.equal(folderSpans(h).length, folders, 'collapsing adds no folder rows');
-		assert.equal(fileRecords(h).length, records, 'collapsing adds no file rows');
+		assert.equal(folderSpans(h).length, 12, 'collapsing leaves exactly the top level');
+		assert.equal(fileRecords(h).length, 2, 'collapsing releases every file below the top level (the two root files stay - the root is always open)');
 	});
 
 	it('is idempotent - repeating Expand All or Collapse All changes nothing', async () => {
@@ -110,8 +121,8 @@ describe('the Commit Details View file tree, when every folder is expanded at on
 		clickControl(h, 'cdvCollapse');
 		clickControl(h, 'cdvCollapse');
 		assertFolderState(h, false, 'collapsed twice');
-		assert.equal(folderSpans(h).length, folders, 'a second Collapse All adds no folder rows');
-		assert.equal(fileRecords(h).length, records, 'a second Collapse All adds no file rows');
+		assert.equal(folderSpans(h).length, 12, 'a second Collapse All leaves the same top level');
+		assert.equal(fileRecords(h).length, 2, 'a second Collapse All keeps the state (root files stay, the rest released)');
 	});
 
 	it('leaves the folder state tracker in sync with the DOM', async () => {
@@ -122,16 +133,17 @@ describe('the Commit Details View file tree, when every folder is expanded at on
 		clickControl(h, 'cdvCollapse');
 
 		// A single folder toggle must still work after the bulk walk: the tracker was updated by
-		// the collapse, so clicking the folder again has to open it.
+		// the collapse, so clicking the folder again has to open it - building its rows lazily.
 		const span = folderSpans(h)[0];
 		span.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
 		assert.equal(span.parentElement.classList.contains('closed'), false, 'the folder opens on click');
 		assert.equal(span.children[0].children.length, 1, 'the toggled folder still has exactly one icon');
+		assert.ok(fileRecords(h).length > 0, 'the opened folder builds its rows');
 	});
 });
 
 describe('the Commit Details View file list', () => {
-	it('renders every changed file exactly once', async () => {
+	it('renders a window of files without duplicates', async () => {
 		const h = await bootView(5);
 		const files = folderHeavyFileChanges();
 		await openCommitWithFiles(h, files);
@@ -139,8 +151,10 @@ describe('the Commit Details View file list', () => {
 		clickControl(h, 'cdvFileViewTypeList');
 		assert.equal(folderSpans(h).length, 0, 'the list view renders no folder rows');
 
+		// The list is windowed: only the rows near the viewport exist, and no file appears twice.
 		const names = Array.from(h.document.querySelectorAll('#cdvFiles .gitFileName')).map((elem) => elem.textContent);
-		assert.equal(names.length, files.length, 'every changed file appears exactly once');
+		assert.ok(names.length > 0 && names.length < files.length, `a window of rows renders, not every file (got ${names.length} of ${files.length})`);
 		assert.equal(new Set(names).size, names.length, 'no file is rendered twice');
+		assert.ok(h.document.querySelectorAll('#cdvFiles .fileListSpacer').length >= 1, 'spacers stand in for the rows outside the window');
 	});
 });

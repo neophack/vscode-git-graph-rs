@@ -55,12 +55,24 @@ describe('the real extension pipeline keeps the viewport still in a long reposit
 
 		/* The extension refreshes the webview exactly like its background poll / file watcher:
 		 * a 'refresh' message, answered by the full multi-stage loadCommits pipeline. */
+		// Count the extension's responses so each change only waits as long as the pipeline
+		// actually runs: sleeping a fixed 8s per change used to be this test's dominant cost.
+		let extensionResponses = 0;
+		setOnExtensionMessage(() => { extensionResponses++; });
+		const waitForPipelineQuiet = async () => {
+			let seen = extensionResponses;
+			for (let i = 0; i < 80; i++) {
+				await sleep(100);
+				const now = extensionResponses;
+				if (now === seen && i >= 3) return; // no response for >= 400ms: the pipeline settled
+				seen = now;
+			}
+		};
 		const repositoryChange = async (label, mutate) => {
 			reference = measureRowCoordinates(h);
 			mutate();
 			h.window.dispatchEvent(new h.window.MessageEvent('message', { data: { command: 'refresh' } }));
-			// wait for the pipeline (loadRepoInfo -> loadCommits -> follow-ups) to fall quiet
-			for (let i = 0; i < 80; i++) await sleep(100);
+			await waitForPipelineQuiet();
 			reference = measureRowCoordinates(h); // the settled state becomes the new reference
 		};
 
@@ -78,6 +90,7 @@ describe('the real extension pipeline keeps the viewport still in a long reposit
 
 		const coords = measureRowCoordinates(h);
 		assert.equal(coords.get(anchorKey), anchorYStart, anchorKey + ' ends exactly where the user scrolled it');
+		setOnExtensionMessage(null); // the response counter must not fire into later tests
 	}, 180000);
 
 	after(async () => {

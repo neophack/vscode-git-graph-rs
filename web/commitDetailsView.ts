@@ -91,6 +91,8 @@ function showCommitDetails(view: GitGraphView, commitDetails: GG.GitCommitDetail
 
 		expandedCommit.fileTree = fileTree;
 
+		expandedCommit.fileListRows = null; // the cached list rows embed the old tree's leaves
+
 		closeCdvContextMenuIfOpen(expandedCommit);
 
 		initialiseLineCounts(view);
@@ -120,13 +122,26 @@ function showCommitDetails(view: GitGraphView, commitDetails: GG.GitCommitDetail
 }
 
 
+/**
+ * Above this many files, a commit's tree opens COLLAPSED: only the top level renders, and each
+ * folder's children are generated on demand when it is expanded (see generateFolderChildrenHtml).
+ * A fully-expanded tree of thousands of rows was the dominant cost of opening a large commit —
+ * every row was built and laid out up front. Small commits keep the old all-expanded behavior.
+ */
+const FILE_TREE_EAGER_MAX = 200;
+
 function createFileTree(view: GitGraphView, gitFiles: ReadonlyArray<GG.GitFileChange>, codeReview: GG.CodeReview | null) {
 
 	let contents: FileTreeFolderContents = {}, i, j, path, absPath, cur: FileTreeFolder;
 
 	let files: FileTreeFolder = { type: 'folder', name: '', folderPath: '', contents: contents, open: true, reviewed: true };
 
+	const expandedFolders = gitFiles.length <= FILE_TREE_EAGER_MAX;
 
+	// Set lookup: remainingFiles is an array, and a per-file .includes over it made the build
+	// O(files × remaining) — the dominant cost of opening a many-file commit under an active
+	// code review (hundreds of ms at a few thousand files).
+	const remainingFiles = codeReview !== null ? new Set(codeReview.remainingFiles) : null;
 
 	for (i = 0; i < gitFiles.length; i++) {
 
@@ -156,7 +171,7 @@ function createFileTree(view: GitGraphView, gitFiles: ReadonlyArray<GG.GitFileCh
 
 					contents = {};
 
-					cur.contents[path[j]] = { type: 'folder', name: path[j], folderPath: absPath.substring(view.currentRepo.length + 1), contents: contents, open: true, reviewed: true };
+					cur.contents[path[j]] = { type: 'folder', name: path[j], folderPath: absPath.substring(view.currentRepo.length + 1), contents: contents, open: expandedFolders, reviewed: true };
 
 				}
 
@@ -164,7 +179,7 @@ function createFileTree(view: GitGraphView, gitFiles: ReadonlyArray<GG.GitFileCh
 
 			} else if (path[j] !== '') {
 
-				cur.contents[path[j]] = { type: 'file', name: path[j], index: i, reviewed: codeReview === null || !codeReview.remainingFiles.includes(gitFiles[i].newFilePath) };
+				cur.contents[path[j]] = { type: 'file', name: path[j], index: i, reviewed: remainingFiles === null || !remainingFiles.has(gitFiles[i].newFilePath) };
 
 			}
 
@@ -270,6 +285,8 @@ function showCommitComparison(view: GitGraphView, commitHash: string, compareWit
 		expandedCommit.fileChanges = fileChanges;
 
 		expandedCommit.fileTree = fileTree;
+
+		expandedCommit.fileListRows = null; // the cached list rows embed the old tree's leaves
 
 		closeCdvContextMenuIfOpen(expandedCommit);
 
@@ -537,6 +554,20 @@ function applyLineCounts(view: GitGraphView, msg: GG.ResponseCommitFileCounts) {
 
 	const filesElem = document.getElementById('cdvFiles');
 
+	// One index→record snapshot per batch instead of one DOM scan per path: patching a batch over
+	// a fully rendered tree (expand-all) walked every row once per path, stalling the main thread
+	// for hundreds of milliseconds on the largest batches. Nothing mutates the rows during this
+	// synchronous loop, so a snapshot stays valid throughout.
+	const recordsByIndex = new Map<number, HTMLElement>();
+
+	if (filesElem !== null) {
+
+		const records = filesElem.querySelectorAll<HTMLElement>('.fileTreeFileRecord[data-index]');
+
+		for (let i = 0; i < records.length; i++) recordsByIndex.set(parseInt(records[i].dataset.index!), records[i]);
+
+	}
+
 	for (const path in msg.counts) {
 
 		if (!expandedCommit.lineCounts.pending.has(path)) continue;
@@ -553,13 +584,9 @@ function applyLineCounts(view: GitGraphView, msg: GG.ResponseCommitFileCounts) {
 
 		file.deletions = msg.counts[path].deletions;
 
-		if (filesElem !== null) {
+		const record = recordsByIndex.get(index);
 
-			const record = filesElem.querySelector('.fileTreeFileRecord[data-index="' + index + '"]');
-
-			if (record !== null) patchFileRowCounts(<HTMLElement>record, expandedCommit.fileChanges[index]);
-
-		}
+		if (record !== undefined) patchFileRowCounts(record, expandedCommit.fileChanges[index]);
 
 	}
 
@@ -569,11 +596,11 @@ function applyLineCounts(view: GitGraphView, msg: GG.ResponseCommitFileCounts) {
 
 		const index = expandedCommit.lineCounts.byPath !== null ? expandedCommit.lineCounts.byPath.get(path) : undefined;
 
-		if (index === undefined || index >= expandedCommit.fileChanges!.length || filesElem === null) return;
+		if (index === undefined || index >= expandedCommit.fileChanges!.length) return;
 
-		const record = filesElem.querySelector('.fileTreeFileRecord[data-index="' + index + '"]');
+		const record = recordsByIndex.get(index);
 
-		if (record !== null) patchFileRowCounts(<HTMLElement>record, expandedCommit.fileChanges![index]);
+		if (record !== undefined) patchFileRowCounts(record, expandedCommit.fileChanges![index]);
 
 	};
 
@@ -769,7 +796,7 @@ function renderCommitDetailsView(view: GitGraphView, refresh: boolean) {
 		}
 
 		const filesFilterHtml = view.config.commitDetailsView.fileListPathFilter && expandedCommit.fileChanges!.length > 0 ? '<div id="cdvFilesFilterBar"><input id="cdvFilesFilter" type="text" placeholder="' + escapeHtml(strings.cdvFilterFilesPlaceholder) + '" autocomplete="off"><span id="cdvFilesFilterCount"></span></div>' : '';
-		html += '</div>' + (isMobile ? renderMobileFilesHeader(expandedCommit.fileChanges!, expandedCommit.lineCounts.pending, fileViewBtnsHtml) : '') + '<div id="cdvFiles">' + filesFilterHtml + generateFileViewHtml(expandedCommit.fileTree!, expandedCommit.fileChanges!, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, getFileViewType(view), commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending) + '</div><div id="cdvDivider"></div>';
+		html += '</div>' + (isMobile ? renderMobileFilesHeader(expandedCommit.fileChanges!, expandedCommit.lineCounts.pending, fileViewBtnsHtml) : '') + '<div id="cdvFiles">' + filesFilterHtml + generateFileViewHtml(view, expandedCommit, expandedCommit.fileTree!, expandedCommit.fileChanges!, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, getFileViewType(view), commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending) + '</div><div id="cdvDivider"></div>';
 
 	}
 
@@ -1503,6 +1530,24 @@ function toggleCommitMessageMarkdown(view: GitGraphView) {
 
 function changeFileViewType(view: GitGraphView, type: GG.FileViewType) {
 
+	const expandedCommit = view.expandedCommit;
+
+	if (expandedCommit === null || expandedCommit.fileTree === null || expandedCommit.fileChanges === null) return;
+
+	setFileViewType(view, type);
+
+	regenerateFileView(view, type);
+
+}
+
+
+/**
+ * Re-generate the file view's HTML in place (a view-type switch, expand/collapse all). This is
+ * the one path that must rebuild every OPEN folder from the model, so it also restores the
+ * previous scroll position and re-applies an active filter query afterwards.
+ */
+function regenerateFileView(view: GitGraphView, type: GG.FileViewType) {
+
 	const expandedCommit = view.expandedCommit, filesElem = document.getElementById('cdvFiles');
 
 	if (expandedCommit === null || expandedCommit.fileTree === null || expandedCommit.fileChanges === null || filesElem === null) return;
@@ -1510,14 +1555,17 @@ function changeFileViewType(view: GitGraphView, type: GG.FileViewType) {
 	const prevFilterInput = <HTMLInputElement | null>document.getElementById('cdvFilesFilter');
 	const prevQuery = prevFilterInput !== null ? prevFilterInput.value : '';
 
-	closeCdvContextMenuIfOpen(expandedCommit);
+	const scrollElemId = getCdvFilesScrollElemId(view), scrollElem = document.getElementById(scrollElemId);
+	const scrollTop = scrollElem !== null ? scrollElem.scrollTop : 0;
 
-	setFileViewType(view, type);
+	closeCdvContextMenuIfOpen(expandedCommit);
 
 	const commitOrder = getCommitOrder(view, expandedCommit.commitHash, expandedCommit.compareWithHash === null ? expandedCommit.commitHash : expandedCommit.compareWithHash);
 
 	const filesFilterHtml = view.config.commitDetailsView.fileListPathFilter && expandedCommit.fileChanges.length > 0 ? '<div id="cdvFilesFilterBar"><input id="cdvFilesFilter" type="text" placeholder="' + escapeHtml(strings.cdvFilterFilesPlaceholder) + '" autocomplete="off"><span id="cdvFilesFilterCount"></span></div>' : '';
-	filesElem.innerHTML = filesFilterHtml + generateFileViewHtml(expandedCommit.fileTree, expandedCommit.fileChanges, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, type, commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending);
+	filesElem.innerHTML = filesFilterHtml + generateFileViewHtml(view, expandedCommit, expandedCommit.fileTree, expandedCommit.fileChanges, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, type, commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending);
+
+	if (scrollElem !== null) scrollElem.scrollTop = scrollTop;
 
 	makeCdvFileViewInteractive(view);
 
@@ -1536,68 +1584,107 @@ function changeFileViewType(view: GitGraphView, type: GG.FileViewType) {
 }
 
 
-/* Folder icons, parsed once and cloned: re-parsing the SVG per folder was the slow half of Expand All. */
-const folderIconTemplates: { open: Element | null, closed: Element | null } = { open: null, closed: null };
-
-function getFolderIconNode(open: boolean): Node | null {
-	let template = open ? folderIconTemplates.open : folderIconTemplates.closed;
-	if (template === null) {
-		const holder = document.createElement('span');
-		holder.innerHTML = open ? SVG_ICONS.openFolder : SVG_ICONS.closedFolder;
-		template = holder.firstElementChild;
-		if (template === null) return null;
-		if (open) folderIconTemplates.open = template; else folderIconTemplates.closed = template;
-	}
-	return template.cloneNode(true);
-}
-
 function openFolders(view: GitGraphView, open: boolean) {
 
-	let expandedCommit = view.expandedCommit;
+	const expandedCommit = view.expandedCommit;
 
 	if (expandedCommit === null || expandedCommit.fileTree === null) return;
 
-	// Snapshot first: this collection is live, so DOM writes in the loop made every index read re-scan the tree.
-	let folders = Array.from(<HTMLCollectionOf<HTMLElement>>document.getElementsByClassName('fileTreeFolder'));
+	// Model-driven rather than a walk of the rendered rows: a large commit's collapsed folders
+	// have no rendered rows to walk, and expanding all of them is exactly the case where every
+	// row must be built (explicitly asked for), while collapsing all drops the view back to its
+	// top level. The invisible root folder always stays open — only its entries are toggled.
+	const setOpen = (folder: FileTreeFolder) => {
 
-	for (let i = 0; i < folders.length; i++) {
+		folder.open = open;
 
-		let sourceElem = folders[i];
+		const keys = Object.keys(folder.contents);
 
-		let parent = sourceElem.parentElement!;
+		for (let i = 0; i < keys.length; i++) {
 
-		if (open) {
+			const cur = folder.contents[keys[i]];
 
-			parent.classList.remove('closed');
-
-			// children[0] is the icon span: one level deeper would write INTO the <svg>
-			let icon = getFolderIconNode(true);
-			if (icon !== null) sourceElem.children[0].replaceChildren(icon);
-
-			parent.children[1].classList.remove('hidden');
-
-			alterFileTreeFolderOpen(expandedCommit.fileTree, decodeURIComponent(sourceElem.dataset.folderpath!), true);
-
-
-
-		} else {
-
-			parent.classList.add('closed');
-
-			let icon = getFolderIconNode(false);
-			if (icon !== null) sourceElem.children[0].replaceChildren(icon);
-
-			parent.children[1].classList.add('hidden');
-
-			alterFileTreeFolderOpen(expandedCommit.fileTree, decodeURIComponent(sourceElem.dataset.folderpath!), false);
+			if (cur.type === 'folder') setOpen(cur);
 
 		}
 
+	};
+
+	const keys = Object.keys(expandedCommit.fileTree.contents);
+
+	for (let i = 0; i < keys.length; i++) {
+
+		const cur = expandedCommit.fileTree.contents[keys[i]];
+
+		if (cur.type === 'folder') setOpen(cur);
+
 	}
+
+	regenerateFileView(view, getFileViewType(view));
 
 	view.saveState();
 
-	scheduleVisibleLineCounts(view);
+}
+
+
+/**
+ * Apply the path filter to the rendered file view, decided from the MODEL: a file row is shown
+ * iff its path matches, and a folder is shown iff any file under it matches — including files
+ * whose rows are not rendered (a large commit's collapsed folders are built only when expanded),
+ * so filtering behaves the same whether a subtree was built eagerly or is still lazy. Also
+ * refreshes the match counter with the model-wide totals.
+ */
+function applyCdvFileListFilter(view: GitGraphView) {
+
+	const expandedCommit = view.expandedCommit, filesElem = document.getElementById('cdvFiles');
+
+	if (expandedCommit === null || expandedCommit.fileChanges === null || expandedCommit.fileTree === null || filesElem === null) return;
+
+	const query = cdvFileListFilterQuery();
+
+	const records = filesElem.querySelectorAll<HTMLElement>('.fileTreeFileRecord');
+
+	for (let i = 0; i < records.length; i++) {
+
+		const file = expandedCommit.fileChanges[parseInt(records[i].dataset.index!)];
+
+		const match = file !== undefined && fileMatchesQuery(file, query);
+
+		const li = records[i].parentElement;
+
+		if (li !== null) li.style.display = match ? '' : 'none';
+
+	}
+
+	const folders = filesElem.querySelectorAll<HTMLElement>('.fileTreeFolder');
+
+	for (let i = 0; i < folders.length; i++) {
+
+		const li = folders[i].parentElement;
+
+		if (li === null) continue;
+
+		const folder = getChildByPathSegment(expandedCommit.fileTree, decodeURIComponent(folders[i].dataset.folderpath!));
+
+		li.style.display = folder !== undefined && folder.type === 'folder' && folderContainsMatch(folder, query, expandedCommit.fileChanges) ? '' : 'none';
+
+	}
+
+	const countElem = document.getElementById('cdvFilesFilterCount');
+
+	if (countElem !== null) {
+
+		let matchCount = 0;
+
+		for (let i = 0; i < expandedCommit.fileChanges.length; i++) {
+
+			if (fileMatchesQuery(expandedCommit.fileChanges[i], query)) matchCount++;
+
+		}
+
+		countElem.textContent = query === '' ? '' : matchCount + '/' + expandedCommit.fileChanges.length;
+
+	}
 
 }
 
@@ -1607,42 +1694,26 @@ function makeCdvFileViewInteractive(view: GitGraphView) {
 	const filterInput = <HTMLInputElement | null>document.getElementById('cdvFilesFilter');
 	if (filterInput !== null) {
 		filterInput.addEventListener('input', () => {
-			const expandedCommit = view.expandedCommit, filesElem = document.getElementById('cdvFiles');
-			if (expandedCommit === null || expandedCommit.fileChanges === null || filesElem === null) return;
-			const query = filterInput.value.trim().toLowerCase();
-			const records = filesElem.querySelectorAll<HTMLElement>('.fileTreeFileRecord');
-			let visibleCount = 0;
-			for (let i = 0; i < records.length; i++) {
-				const idx = parseInt(records[i].dataset.index!);
-				const file = expandedCommit.fileChanges[idx];
-				const match = query === '' || (file !== undefined && (file.newFilePath.toLowerCase().includes(query) || file.oldFilePath.toLowerCase().includes(query)));
-				const li = records[i].parentElement;
-				if (li !== null) li.style.display = match ? '' : 'none';
-				if (match) visibleCount++;
-			}
-			// Hide folder items whose descendant files are all hidden
-			const folders = Array.from(filesElem.querySelectorAll<HTMLElement>('.fileTreeFolder')).reverse();
-			for (let i = 0; i < folders.length; i++) {
-				const li = folders[i].parentElement;
-				if (li === null) continue;
-				if (query === '') {
-					li.style.display = '';
-				} else {
-					const childFiles = li.querySelectorAll<HTMLElement>('.fileTreeFileRecord');
-					let anyVisible = false;
-					for (let j = 0; j < childFiles.length; j++) {
-						if (childFiles[j].parentElement && childFiles[j].parentElement!.style.display !== 'none') {
-							anyVisible = true;
-							break;
-						}
-					}
-					li.style.display = anyVisible ? '' : 'none';
-				}
-			}
-			const countElem = document.getElementById('cdvFilesFilterCount');
-			if (countElem !== null) {
-				countElem.textContent = query === '' ? '' : visibleCount + '/' + records.length;
-			}
+			applyCdvFileListFilter(view);
+			// In list mode the visible row set itself changes with the query, so the window is
+			// rebuilt from it (tree mode's rows just toggle their display above).
+			if (getFileViewType(view) === GG.FileViewType.List) updateFileListWindow(view);
+		});
+	}
+
+	// List mode's windowed rendering follows the file list's own scroll position. The scroll
+	// element survives a regeneration (only its contents are replaced), so the guard keeps the
+	// wiring to one listener per element across repeated re-wirings of the interactions.
+	const fileListScrollElem = document.getElementById(getCdvFilesScrollElemId(view));
+	if (fileListScrollElem !== null && fileListScrollElem.dataset.fileListWindowWired === undefined) {
+		fileListScrollElem.dataset.fileListWindowWired = '1';
+		let fileListWindowRaf = 0;
+		fileListScrollElem.addEventListener('scroll', () => {
+			if (fileListWindowRaf !== 0) return;
+			fileListWindowRaf = window.requestAnimationFrame(() => {
+				fileListWindowRaf = 0;
+				updateFileListWindow(view);
+			});
 		});
 	}
 
@@ -1860,7 +1931,7 @@ function makeCdvFileViewInteractive(view: GitGraphView) {
 
 		let expandedCommit = view.expandedCommit;
 
-		if (expandedCommit === null || expandedCommit.fileTree === null || e.target === null) return;
+		if (expandedCommit === null || expandedCommit.fileTree === null || expandedCommit.fileChanges === null || e.target === null) return;
 
 
 
@@ -1877,6 +1948,29 @@ function makeCdvFileViewInteractive(view: GitGraphView) {
 		parent.children[1].classList.toggle('hidden');
 
 		alterFileTreeFolderOpen(expandedCommit.fileTree, decodeURIComponent(sourceElem.dataset.folderpath!), isOpen);
+
+		if (isOpen && parent.children[1].children.length === 0) {
+
+			// The folder was collapsed when the view was generated (a large commit opens collapsed
+			// and builds each folder's rows on demand): its rows exist only in the model, so this
+			// expansion generates them. The folder is resolved through the full path recorded on
+			// the folder header span; a rebuilt row must also respect an active filter query.
+			const folder = getChildByPathSegment(expandedCommit.fileTree, decodeURIComponent(sourceElem.dataset.folderpath!));
+
+			if (folder !== undefined && folder.type === 'folder') {
+
+				const commitOrder = getCommitOrder(view, expandedCommit.commitHash, expandedCommit.compareWithHash === null ? expandedCommit.commitHash : expandedCommit.compareWithHash);
+
+				parent.children[1].innerHTML = generateFolderChildrenHtml(folder, expandedCommit.fileChanges, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending);
+
+				// Freshly built rows are visible by default and every row around them already
+				// carries its display state from the last input event, so only an active query
+				// gives this walk anything to do.
+				if (cdvFileListFilterQuery() !== '') applyCdvFileListFilter(view);
+
+			}
+
+		}
 
 		view.saveState();
 

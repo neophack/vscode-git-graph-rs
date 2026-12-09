@@ -64,6 +64,15 @@ declare global {
 		 * near the viewport are settled first and the rest are filled in by background batches.
 		 */
 		lineCounts: LineCountsState;
+		/**
+		 * List mode's display-ordered flat rows, cached for the windowed renderer (only the rows
+		 * near the viewport exist in the DOM; spacers preserve the scroll geometry). Derived only
+		 * from the tree model: reused across re-renders of the same open commit, dropped when the
+		 * tree is replaced (a files-changed refresh) or a tree render releases it.
+		 */
+		fileListRows: FileListRow[] | null;
+		/** The row range of list mode currently in the DOM, so a scroll only rebuilds on change. */
+		fileListWindow: { start: number, end: number } | null;
 		scrollTop: {
 			summary: number,
 			fileView: number
@@ -141,6 +150,12 @@ declare global {
 	type FileTreeLeaf = FileTreeFile | FileTreeRepo;
 	type FileTreeNode = FileTreeFolder | FileTreeLeaf;
 	type FileTreeFolderContents = { [name: string]: FileTreeNode };
+
+	/** One list-mode row: the file's leaf plus the path it displays (folders resolved into it). */
+	interface FileListRow {
+		relPath: string;
+		leaf: FileTreeLeaf;
+	}
 
 
 	/* Dialog & ContextMenu shared base Target interfaces */

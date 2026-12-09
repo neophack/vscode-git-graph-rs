@@ -251,9 +251,9 @@ fn collect_changes(
 /// commit — or a revision, for the Commit Comparison view and a stash's base. Binary files map to
 /// an entry whose counts are `None`, exactly as `git diff --numstat` prints a dash for them.
 ///
-/// The tree is walked again here (walking is cheap; it is the blob reads that cost), and only the
-/// requested paths are counted, so the caller can settle a viewport's worth of rows in a few
-/// milliseconds no matter how large the commit is.
+/// The tree is walked again here (walking is cheap once its objects are warm; it is the blob
+/// reads that cost), and only the requested paths are counted, so the caller can settle a
+/// viewport's worth of rows in tens of milliseconds no matter how large the commit is.
 pub fn line_counts(
     repo: &Repo,
     from: Option<&str>,
@@ -304,18 +304,38 @@ pub fn line_counts(
         },
     };
 
+    // The counting settings the platform pipeline honored, read once per call instead of being
+    // re-derived per file: the algorithm git diffs with, and the size above which a blob counts
+    // as binary without being read (`core.bigFileThreshold`, 512 MiB by default).
+    let config = git.config_snapshot();
+    let algorithm = match config
+        .string_by("diff", None, "algorithm")
+        .as_deref()
+        .and_then(|v| v.to_str().ok())
+    {
+        Some("minimal") => gix::diff::blob::Algorithm::MyersMinimal,
+        // `patience` is unimplemented in gix, whose lenient configuration maps it to histogram.
+        Some("histogram") | Some("patience") => gix::diff::blob::Algorithm::Histogram,
+        _ => gix::diff::blob::Algorithm::Myers,
+    };
+    let large_file_threshold = match config.integer_by("core", None, "bigfilethreshold") {
+        Ok(Some(0)) => 0u64, // explicitly disabled: size alone never makes a blob binary
+        Ok(Some(n)) if n > 0 => n as u64,
+        _ => 512 * 1024 * 1024,
+    };
+
     let mut changes = from_tree.changes().git_ctx("Could not diff the trees")?;
     changes.options(|options| {
         options.track_rewrites(Some(rewrites()));
     });
 
-    // The resource cache holds the blob data the line counting reads, and is reused across every
-    // file of the diff rather than being rebuilt per file.
-    let mut cache = git
-        .diff_resource_cache_for_tree_diff()
-        .git_ctx("Could not prepare the diff")?;
-
-    let mut counted: BTreeMap<String, GitLineCounts> = BTreeMap::new();
+    // Collect the wanted pairs first, count them afterwards. Counting inline in the walk would
+    // read the blobs one by one, and a commit that was just created has all of its objects LOOSE
+    // on disk, where each first read costs milliseconds of file-system overhead — a 200-path
+    // batch took ~2s end to end. Read them from a few threads instead: the reads are independent
+    // and mostly waiting, which parallelism flattens, and a packed repository's reads are already
+    // fast and simply overlap.
+    let mut pairs: Vec<PendingCount> = Vec::new();
     let outcome = changes.for_each_to_obtain_tree(&to_tree, |change| {
         // `classify` holds the definition of a path the view lists as a file — in particular it
         // drops the directory-level tree rewrites, which must never settle a folder path here
@@ -326,18 +346,98 @@ pub fn line_counts(
         if !wanted.contains(change.location().to_str_lossy().as_ref()) {
             return Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()));
         }
-        let counts =
-            gitlink_line_counts(&change).unwrap_or_else(|| blob_line_counts(&change, &mut cache));
-        counted.insert(change.location().to_string(), counts);
-        // The two blob buffers the counting just read stay in the cache otherwise, and a commit
-        // touching hundreds of files would hold every one of them inflated until the diff ends —
-        // which is exactly what gix's own diff statistics drop after each file.
-        cache.clear_resource_cache_keep_allocation();
+        // A submodule's numstat is the one `Subproject commit <hash>` line, computed from the
+        // modes alone — no blob to read, so its counts are settled right here.
+        let counts = gitlink_line_counts(&change);
+        let (old_id, new_id) = match (&counts, &change) {
+            (Some(_), _) => (None, None),
+            (_, gix::object::tree::diff::Change::Addition { .. }) => {
+                (None, Some(change.id().detach()))
+            }
+            (_, gix::object::tree::diff::Change::Deletion { .. }) => {
+                (Some(change.id().detach()), None)
+            }
+            (
+                _,
+                gix::object::tree::diff::Change::Modification {
+                    previous_id, id, ..
+                },
+            ) => (Some(previous_id.detach()), Some(id.detach())),
+            (_, gix::object::tree::diff::Change::Rewrite { source_id, id, .. }) => {
+                (Some(source_id.detach()), Some(id.detach()))
+            }
+        };
+        pairs.push(PendingCount {
+            path: change.location().to_string(),
+            old_id,
+            new_id,
+            settled: counts,
+        });
         Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()))
     });
     outcome.map_err(|e| Error::git(format!("Could not diff the trees: {e}")))?;
 
-    Ok(counted)
+    Ok(count_pairs(repo, pairs, algorithm, large_file_threshold))
+}
+
+/// One requested path whose counts are not settled yet: a submodule's are (they need no blob
+/// reads), a blob's are computed from its two object ids.
+struct PendingCount {
+    path: String,
+    old_id: Option<gix::ObjectId>,
+    new_id: Option<gix::ObjectId>,
+    settled: Option<GitLineCounts>,
+}
+
+/// The number of threads the counting reads may spread over, bounded so a huge batch does not
+/// queue hundreds of file opens against the file system.
+const COUNT_READ_THREADS: usize = 16;
+
+/// Read and count every pending pair, spreading the blob reads over [`COUNT_READ_THREADS`] threads.
+///
+/// A blob that cannot be read reports `None` counts, exactly as the platform path did.
+fn count_pairs(
+    repo: &Repo,
+    pairs: Vec<PendingCount>,
+    algorithm: gix::diff::blob::Algorithm,
+    large_file_threshold: u64,
+) -> BTreeMap<String, GitLineCounts> {
+    let mut counted: BTreeMap<String, GitLineCounts> = BTreeMap::new();
+    let threads = COUNT_READ_THREADS.min(pairs.len().max(1));
+    let chunk_size = pairs.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let mut results: Vec<std::thread::ScopedJoinHandle<Vec<(String, GitLineCounts)>>> =
+            Vec::new();
+        for chunk in pairs.chunks(chunk_size.max(1)) {
+            results.push(scope.spawn(|| {
+                // Each thread gets its own thread-local view of the shared handle: the
+                // thread-local repositories carry non-Sync caches, the thread-safe handle they
+                // are built from is what makes the sharing sound.
+                let git = repo.borrow_uncached();
+                chunk
+                    .iter()
+                    .map(|pending| {
+                        let counts = pending.settled.unwrap_or_else(|| {
+                            blob_counts_by_id(
+                                &git,
+                                pending.old_id,
+                                pending.new_id,
+                                algorithm,
+                                large_file_threshold,
+                            )
+                        });
+                        (pending.path.clone(), counts)
+                    })
+                    .collect()
+            }));
+        }
+        for handle in results {
+            for (path, counts) in handle.join().expect("counting thread") {
+                counted.insert(path, counts);
+            }
+        }
+    });
+    counted
 }
 
 /// The rename tracking every tree diff uses: git's `--find-renames` at its default similarity.
@@ -379,39 +479,59 @@ fn gitlink_line_counts(
     })
 }
 
-/// The `+N/-M` of a blob change, or `None` counts for a binary one (as numstat's `-`).
+/// The bytes git still looks at when deciding whether content is binary (`buffer_is_binary`).
+const BINARY_FIRSTLOOK_BYTES: usize = 8000;
+
+/// The `+N/-M` of one blob pair, or `None` counts for a binary one (as numstat's `-`).
 ///
-/// The lines are compared *with* their terminators, as git compares them: a last line that gains
-/// or loses its newline is a changed line (`-b` / `+b` with "\ No newline at end of file"). gix's
-/// own `line_counts` interns the lines with the terminators stripped, which counts that 0/0.
-fn blob_line_counts(
-    change: &gix::object::tree::diff::Change<'_, '_, '_>,
-    cache: &mut gix::diff::blob::Platform,
+/// The two blobs are read directly and their lines compared *with* their terminators, as git
+/// compares them: a last line that gains or loses its newline is a changed line (`-b` / `+b`
+/// with "\ No newline at end of file"). gix's own `line_counts` interns the lines with the
+/// terminators stripped, which counts that 0/0.
+///
+/// This bypasses the diff resource-cache platform on purpose: its per-file pipeline put a
+/// viewport's worth of counts about a second away and every 200-path background batch near two
+/// seconds, while reading the two blobs and running the algorithm over them takes microseconds
+/// per file (measured in `tests/line_counts_perf.rs`). The binary decision mirrors what the
+/// pipeline did for tree-side blobs: a blob at or above `core.bigFileThreshold`, or holding a
+/// NUL within the first 8000 bytes of either side, reports `None` counts. Not honored here: a
+/// `diff` driver's per-path `is_binary` attribute and `diff.<driver>.algorithm`, which both need
+/// the per-file attribute stack this path exists to avoid — the global `diff.algorithm` is.
+fn blob_counts_by_id(
+    git: &gix::Repository,
+    old_id: Option<gix::ObjectId>,
+    new_id: Option<gix::ObjectId>,
+    algorithm: gix::diff::blob::Algorithm,
+    large_file_threshold: u64,
 ) -> GitLineCounts {
-    use gix::diff::blob::platform::prepare_diff::Operation;
+    fn read(git: &gix::Repository, id: Option<gix::ObjectId>) -> Option<Vec<u8>> {
+        id.and_then(|id| git.find_object(id).ok())
+            .map(|object| object.data.to_vec())
+    }
+    let old = read(git, old_id);
+    let new = read(git, new_id);
+
+    let binary = |data: Option<&[u8]>| match data {
+        Some(data) => {
+            (large_file_threshold > 0 && data.len() as u64 > large_file_threshold)
+                || data[..data.len().min(BINARY_FIRSTLOOK_BYTES)].contains(&0)
+        }
+        None => false,
+    };
     let mut counts = GitLineCounts {
         additions: None,
         deletions: None,
     };
-    let Ok(platform) = change.diff(cache) else {
+    if binary(old.as_deref()) || binary(new.as_deref()) {
         return counts;
-    };
-    platform
-        .resource_cache
-        .options
-        .skip_internal_diff_if_external_is_configured = false;
-    let Ok(prepared) = platform.resource_cache.prepare_diff() else {
-        return counts;
-    };
-    if let Operation::InternalDiff { algorithm } = prepared.operation {
-        let input = gix::diff::blob::InternedInput::new(
-            prepared.old.intern_source(),
-            prepared.new.intern_source(),
-        );
-        let diff = gix::diff::blob::Diff::compute(algorithm, &input);
-        counts.additions = Some(diff.count_additions());
-        counts.deletions = Some(diff.count_removals());
     }
+    let input = gix::diff::blob::InternedInput::new(
+        old.as_deref().unwrap_or(&[]),
+        new.as_deref().unwrap_or(&[]),
+    );
+    let diff = gix::diff::blob::Diff::compute(algorithm, &input);
+    counts.additions = Some(diff.count_additions());
+    counts.deletions = Some(diff.count_removals());
     counts
 }
 
