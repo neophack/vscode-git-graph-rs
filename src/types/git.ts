@@ -168,10 +168,11 @@ export interface GitSubmoduleNode {
 	readonly configuredBranch: string | null;
 	/** Currently checked-out branch inside the initialized submodule, or NULL if detached/uninitialized. */
 	readonly currentBranch: string | null;
-	/** Commit hash reported by `git submodule status` (or recorded hash if uninitialized). */
+	/**
+	 * The submodule's checked-out commit — or, when it is not initialized, the commit its parent
+	 * records for it. All zeroes for a conflicted submodule, as git reports it.
+	 */
 	readonly hash: string;
-	/** Optional describe/ref text from `git submodule status` (e.g. `heads/main`). */
-	readonly describe: string | null;
 	/** Status relative to the parent repository's index. */
 	readonly status: GitSubmoduleStatus;
 	/** TRUE if the initialized submodule has uncommitted working-tree changes. */

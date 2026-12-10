@@ -52,6 +52,7 @@ These `DataSource` methods turn each request into a single JSON call to the engi
 | Remote URL (PR provider links) | `getRemoteUrl` | `config.rs: remote_url` |
 | Rename tracking (code review file tracking) | `getNewPathOfRenamedFile` | `diff.rs: new_path_of_renamed_file` |
 | Submodule list | `getSubmodules` | `config.rs: submodules` |
+| Submodule Management dialog's tree (nested submodules, each one's state) | `getSubmoduleTree` | `submodule.rs: tree` |
 | Upstream of the current branch (push/pull defaults) | `getCurrentBranchUpstream` | `config.rs: current_branch_upstream` |
 | Number of commits newer than the pinned commit | `countCommitsBefore` | `log.rs: count_commits_before` |
 | Repository handle warm-up (when the view opens) | `openRepository` | `repository.rs: RepoManager` |
@@ -73,10 +74,12 @@ credential environment), matching the original extension's implementation:
 | "Are changes staged?" (checked before committing a squash) | `areStagedChanges` (private) |
 | Which remotes contain a commit (checked before pushing a tag) | `getRemotesContainingCommit` (private) |
 
-The engine also *declines* four argument shapes, which `FallbackBackend` then routes here
+The engine also *declines* five argument shapes, which `FallbackBackend` then routes here
 automatically: `countCommitsBefore` with reflog tips or `--glob=` patterns or an empty branch
-list, `getConfigList` for a file carrying `include`/`includeIf` directives, and `getCommits`
-when `useMailmap` is on and the work tree carries a `.mailmap` (served with `log.mailmap=true`).
+list, `getConfigList` for a file carrying `include`/`includeIf` directives, `getCommits`
+when `useMailmap` is on and the work tree carries a `.mailmap` (served with `log.mailmap=true`),
+and `getSubmoduleTree` for a repository that configures `submodule.active` (a pathspec the engine
+does not evaluate).
 
 **All write operations (41)**: branches (`checkoutBranch`, `createBranch`, `deleteBranch`,
 `renameBranch`, `deleteRemoteBranch`), tags (`addTag`, `deleteTag`), remotes

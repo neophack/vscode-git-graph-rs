@@ -44,11 +44,12 @@ the checked-out branch. Three reads still spawn `git` directly at action time (n
 - `areStagedChanges` (before committing a squash) and `getRemotesContainingCommit` (before
   pushing a tag).
 
-Three argument shapes are *declined* by the engine with `Unsupported`, which the fallback
+Four argument shapes are *declined* by the engine with `Unsupported`, which the fallback
 wrapper routes to the CLI automatically: `countCommitsBefore` with reflog tips, `--glob=`
 patterns or an empty branch list, `getConfigList` for a file carrying `include` directives,
-and `getCommits` when `useMailmap` is on and a `.mailmap` exists (the CLI applies it via
-`log.mailmap=true`).
+`getCommits` when `useMailmap` is on and a `.mailmap` exists (the CLI applies it via
+`log.mailmap=true`), and `getSubmoduleTree` for a repository configuring `submodule.active`
+(a pathspec the engine does not evaluate).
 
 ## 2. The write path — CLI only (and the extension now runs without Git installed)
 

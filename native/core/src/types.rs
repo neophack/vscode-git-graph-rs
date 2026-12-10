@@ -408,6 +408,54 @@ pub struct GitStatusFiles {
     pub untracked: Vec<String>,
 }
 
+/* ---------- Submodules ---------- */
+
+/// A submodule's checked-out commit against the one its parent repository's index records —
+/// the state characters of `git submodule status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GitSubmoduleStatus {
+    /// The checked-out commit is the recorded one (` `).
+    Clean,
+    /// Not initialised: never cloned, or not activated by `git submodule init` (`-`).
+    Uninitialized,
+    /// The checked-out commit differs from the recorded one (`+`).
+    Modified,
+    /// The parent's index holds conflict stages for the submodule (`U`).
+    Conflict,
+}
+
+/// One node of a repository's submodule tree: a submodule of the repository, or of one of its
+/// submodules, at any depth.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSubmoduleNode {
+    /// The submodule's name in `.gitmodules`, or its path when the file does not name it.
+    pub name: String,
+    /// The submodule's path relative to the repository that contains it.
+    pub path: String,
+    /// The same path relative to the root repository of the tree.
+    pub full_relative_path: String,
+    /// The submodule's working tree on disk.
+    pub absolute_path: String,
+    /// The working tree of the repository containing the submodule.
+    pub parent_repo_path: String,
+    /// The URL `.gitmodules` declares, when it declares one.
+    pub url: Option<String>,
+    /// The branch `.gitmodules` declares for `git submodule update --remote`, when it declares one.
+    pub configured_branch: Option<String>,
+    /// The branch checked out in the submodule, or `None` when its HEAD is detached.
+    pub current_branch: Option<String>,
+    /// The submodule's checked-out commit — or, when it is not initialised, the commit its parent
+    /// records for it. All zeroes for a conflicted submodule, as git reports it.
+    pub hash: String,
+    pub status: GitSubmoduleStatus,
+    /// Does the submodule's working tree have uncommitted changes, untracked files included?
+    pub dirty: bool,
+    /// The submodules of the submodule.
+    pub children: Vec<GitSubmoduleNode>,
+}
+
 /* ---------- Log options ---------- */
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

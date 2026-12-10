@@ -81,6 +81,11 @@ fn the_engine_facade_covers_the_host_workflow() {
     let new = status.iter().find(|c| c.path == "new.txt").unwrap();
     assert!(new.untracked);
 
+    // The Submodule Management dialog's reads: a repository without submodules lists none, and
+    // the dirty flag it gives each one is the same question answered for any working tree.
+    assert!(engine.submodule_tree().unwrap().is_empty());
+    assert!(git_graph_core::status::has_changes(engine.repo()).unwrap());
+
     // Diffs between revisions, and history search.
     let changes = engine.diff(&first, &second).unwrap();
     assert_eq!(changes[0].new_file_path, "a.txt");

@@ -5,12 +5,13 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { AskpassManager } from './askpass/askpassManager';
 import { GitBackend, GitBackendError, GitSignature as BackendGitSignature, NativeBackend, createBackend } from './backend';
+import { GitSubmoduleMeta, parseGitmodulesMeta } from './backend/cliBackend';
 import { isAddonAvailable } from './backend/addon';
 import { getConfig } from './config';
 import { GerritDataSource } from './gerrit';
 import { t } from './i18n';
 import { Logger } from './logger';
-import { ActionedUser, CommitOrdering, ErrorInfo, ErrorInfoExtensionPrefix, GerritChangeState, GitActivityCell, GitAuthorStat, GitCommit, GitCommitDetails, GitCommitStash, GitConfigLocation, GitConflictPrediction, GitFileChange, GitLineCounts, GitOperationState, GitOperationType, GitPushBranchMode, GitReflogEntry, GitSubmoduleNode, GitSubmoduleStatus, GitWorktree, GitRepoConfig, GitRepoConfigBranches, GitResetMode, GitSignature, GitSignatureStatus, GitStash, GitTagDetails, LossWarning, MergeActionOn, RebaseActionOn, SquashMessageFormat, TagType } from './types';
+import { ActionedUser, CommitOrdering, ErrorInfo, ErrorInfoExtensionPrefix, GerritChangeState, GitActivityCell, GitAuthorStat, GitCommit, GitCommitDetails, GitCommitStash, GitConfigLocation, GitConflictPrediction, GitFileChange, GitLineCounts, GitOperationState, GitOperationType, GitPushBranchMode, GitReflogEntry, GitSubmoduleNode, GitWorktree, GitRepoConfig, GitRepoConfigBranches, GitResetMode, GitSignature, GitSignatureStatus, GitStash, GitTagDetails, LossWarning, MergeActionOn, RebaseActionOn, SquashMessageFormat, TagType } from './types';
 import { GitExecutable, unableToFindGitMsg } from './utils/findGit';
 import {
 	GitVersionRequirement,
@@ -600,7 +601,7 @@ export class DataSource extends Disposable {
 	 * Initialise and update all submodules recursively.
 	 */
 	public updateSubmodules(repo: string) {
-		return this.runGitCommand(['submodule', 'update', '--init', '--recursive'], repo);
+		return this.runSubmoduleCommand(['submodule', 'update', '--init', '--recursive'], repo);
 	}
 
 	/**
@@ -609,157 +610,37 @@ export class DataSource extends Disposable {
 	 */
 	public async getSubmoduleTree(repo: string): Promise<{ submodules: GitSubmoduleNode[], error: ErrorInfo }> {
 		try {
-			const visited = new Set<string>();
-			visited.add(safeRealpath(repo));
-			const submodules = await this.buildSubmoduleTree(repo, '', visited, 0);
-			return { submodules, error: null };
+			return { submodules: await this.backend.getSubmoduleTree(repo) as unknown as GitSubmoduleNode[], error: null };
 		} catch (error) {
 			return { submodules: [], error: error instanceof Error ? error.message : String(error) };
 		}
 	}
 
-	private async buildSubmoduleTree(repoDir: string, prefix: string, visited: Set<string>, depth: number): Promise<GitSubmoduleNode[]> {
-		if (depth > 16) return [];
+	/** The submodules the repository's `.gitmodules` declares, keyed by the path each declares. */
+	private async readGitmodulesMeta(repoDir: string): Promise<Map<string, GitSubmoduleMeta>> {
+		const result = new Map<string, GitSubmoduleMeta>();
+		if (!fs.existsSync(path.join(repoDir, '.gitmodules'))) return result;
 
-		let statusLines: string[];
 		try {
-			statusLines = await this.gitOutput(['submodule', 'status'], repoDir, (stdout) =>
-				stdout.split(EOL_REGEX).filter((line) => line.length > 0)
-			);
-		} catch (_) {
-			return [];
-		}
-		if (statusLines.length === 0) return [];
-
-		const metaByPath = await this.readGitmodulesMeta(repoDir);
-		const parentRepoPath = getPathFromUri(vscode.Uri.file(path.normalize(repoDir)));
-
-		// Nodes (and the recursion into their own submodules) are read concurrently with their
-		// siblings: every read spawns a `git` process, and serialising them would make the load
-		// time the sum of the whole tree's spawns instead of the slowest branch of it.
-		const nodes = await Promise.all(statusLines.map((line) =>
-			this.buildSubmoduleNode(line, repoDir, prefix, parentRepoPath, metaByPath, visited, depth)
-		));
-		return nodes.filter((node): node is GitSubmoduleNode => node !== null);
-	}
-
-	private async buildSubmoduleNode(
-		line: string,
-		repoDir: string,
-		prefix: string,
-		parentRepoPath: string,
-		metaByPath: Map<string, { name: string, url: string | null, branch: string | null }>,
-		visited: Set<string>,
-		depth: number
-	): Promise<GitSubmoduleNode | null> {
-		const parsed = parseSubmoduleStatusLine(line);
-		if (parsed === null) return null;
-		const relPath = parsed.path;
-		const meta = metaByPath.get(relPath);
-		const name = meta !== undefined ? meta.name : relPath;
-		const url = meta !== undefined ? meta.url : null;
-		const configuredBranch = meta !== undefined ? meta.branch : null;
-		const fullRelativePath = prefix !== '' ? prefix + '/' + relPath : relPath;
-		const absolutePath = getPathFromUri(vscode.Uri.file(path.normalize(path.join(repoDir, relPath))));
-
-		let currentBranch: string | null = null;
-		let dirty = false;
-		let children: GitSubmoduleNode[] = [];
-
-		if (parsed.status !== GitSubmoduleStatus.Uninitialized && fs.existsSync(path.join(absolutePath, '.git'))) {
-			const canonical = safeRealpath(absolutePath);
-			// Claim the node before recursing, so cycles cannot run away; the submodule's own
-			// status read and the scan of its children then run at the same time.
-			const recurse = !visited.has(canonical);
-			if (recurse) visited.add(canonical);
-			const [state, childNodes] = await Promise.all([
-				this.readSubmoduleState(absolutePath).catch(() => null),
-				recurse ? this.buildSubmoduleTree(absolutePath, fullRelativePath, visited, depth + 1) : Promise.resolve<GitSubmoduleNode[]>([])
-			]);
-			currentBranch = state !== null ? state.branch : null;
-			dirty = state !== null ? state.dirty : false;
-			children = childNodes;
-		}
-
-		return {
-			name,
-			path: relPath,
-			fullRelativePath,
-			absolutePath,
-			parentRepoPath,
-			url,
-			configuredBranch,
-			currentBranch,
-			hash: parsed.hash,
-			describe: parsed.describe,
-			status: parsed.status,
-			dirty,
-			children
-		};
-	}
-
-	/**
-	 * Read a submodule's current branch and dirty flag from a single `git status --porcelain=v2
-	 * --branch` run — one spawned Git process instead of the two (`symbolic-ref` + `status`)
-	 * each submodule would otherwise need. Untracked files count as dirty, as with `--porcelain`.
-	 */
-	private async readSubmoduleState(repoDir: string): Promise<{ branch: string | null, dirty: boolean }> {
-		return this.gitOutput(['status', '--porcelain=v2', '--branch'], repoDir, (stdout) => {
-			let branch: string | null = null, dirty = false;
-			for (const line of stdout.split(EOL_REGEX)) {
-				if (line === '') continue;
-				if (line.startsWith('# branch.head ')) {
-					const head = line.substring('# branch.head '.length).trim();
-					// A detached HEAD is reported as `(detached)`; an unborn branch keeps its
-					// name but wrapped in parentheses, e.g. `(main)`.
-					branch = head === '(detached)' ? null : head.replace(/^\((.+)\)$/, '$1');
-				} else if (!line.startsWith('#')) {
-					dirty = true;
-				}
-			}
-			return { branch, dirty };
-		});
-	}
-
-	private async readGitmodulesMeta(repoDir: string): Promise<Map<string, { name: string, url: string | null, branch: string | null }>> {
-		const result = new Map<string, { name: string, url: string | null, branch: string | null }>();
-		const gitmodulesPath = path.join(repoDir, '.gitmodules');
-		if (!fs.existsSync(gitmodulesPath)) return result;
-
-		let lines: string[];
-		try {
-			lines = await this.gitOutput(['config', '--file', '.gitmodules', '--list'], repoDir, (stdout) =>
-				stdout.split(EOL_REGEX).filter((line) => line !== '')
-			);
+			return parseGitmodulesMeta(await this.gitOutput(['config', '--file', '.gitmodules', '--list'], repoDir, (stdout) => stdout));
 		} catch (_) {
 			return result;
 		}
+	}
 
-		const byName = new Map<string, { path?: string, url: string | null, branch: string | null }>();
-		for (const line of lines) {
-			const eqIdx = line.indexOf('=');
-			if (eqIdx === -1) continue;
-			const key = line.substring(0, eqIdx);
-			const value = line.substring(eqIdx + 1);
-			const match = key.match(/^submodule\.(.+)\.(path|url|branch)$/);
-			if (match === null) continue;
-			const name = match[1], prop = match[2];
-			let entry = byName.get(name);
-			if (entry === undefined) {
-				entry = { url: null, branch: null };
-				byName.set(name, entry);
-			}
-			if (prop === 'path') entry.path = value.replace(/\\/g, '/').replace(/\/+$/, '');
-			else if (prop === 'url') entry.url = value;
-			else if (prop === 'branch') entry.branch = value;
-		}
-
-		for (const [name, entry] of byName) {
-			if (entry.path !== undefined) {
-				result.set(entry.path, { name, url: entry.url, branch: entry.branch });
-			}
-		}
-		return result;
+	/**
+	 * Run a submodule command that registers or unregisters submodules in the repository's Git
+	 * config, and drop the engine's warm handle of `repo` once it has succeeded.
+	 *
+	 * Whether a submodule counts as initialised is read from that config (`submodule.<name>.url`,
+	 * which `git submodule init` writes), and the engine's warm handle reads a repository's
+	 * config once at open time — without this drop the dialog's refresh after the command would
+	 * keep showing the state from before it.
+	 */
+	private async runSubmoduleCommand(args: string[], repo: string): Promise<ErrorInfo> {
+		const error = await this.runGitCommand(args, repo);
+		if (error === null) this.closeRepository(repo);
+		return error;
 	}
 
 	/**
@@ -774,7 +655,7 @@ export class DataSource extends Disposable {
 		if (recursive) args.push('--recursive');
 		if (remote) args.push('--remote');
 		if (submodulePath !== null && submodulePath.trim() !== '') args.push('--', submodulePath.trim());
-		return this.runGitCommand(args, targetRepo);
+		return this.runSubmoduleCommand(args, targetRepo);
 	}
 
 	/**
@@ -787,7 +668,7 @@ export class DataSource extends Disposable {
 		const args = ['submodule', 'sync'];
 		if (recursive) args.push('--recursive');
 		if (submodulePath !== null && submodulePath.trim() !== '') args.push('--', submodulePath.trim());
-		return this.runGitCommand(args, targetRepo);
+		return this.runSubmoduleCommand(args, targetRepo);
 	}
 
 	/**
@@ -801,7 +682,7 @@ export class DataSource extends Disposable {
 		const args = ['submodule', 'add'];
 		if (trimmedBranch !== null) args.push('-b', trimmedBranch);
 		args.push('--', trimmedUrl, trimmedPath);
-		return this.runGitCommand(args, targetRepo);
+		return this.runSubmoduleCommand(args, targetRepo);
 	}
 
 	/**
@@ -814,7 +695,7 @@ export class DataSource extends Disposable {
 		const args = ['submodule', 'deinit'];
 		if (force) args.push('-f');
 		args.push('--', submodulePath);
-		return this.runGitCommand(args, targetRepo);
+		return this.runSubmoduleCommand(args, targetRepo);
 	}
 
 	/**
@@ -3034,38 +2915,6 @@ export class DataSource extends Disposable {
  */
 function getConfigValue(configs: GitConfigSet, key: string) {
 	return typeof configs[key] !== 'undefined' ? configs[key] : null;
-}
-
-function safeRealpath(dir: string): string {
-	try {
-		return fs.realpathSync(dir);
-	} catch (_) {
-		return path.resolve(dir);
-	}
-}
-
-function parseSubmoduleStatusLine(line: string): { status: GitSubmoduleStatus, hash: string, path: string, describe: string | null } | null {
-	const match = line.match(/^([ +\-U])([0-9a-f]{40,64}) (.+)$/);
-	if (match === null) return null;
-	const prefix = match[1];
-	const status = prefix === '-' ? GitSubmoduleStatus.Uninitialized
-		: prefix === '+' ? GitSubmoduleStatus.Modified
-			: prefix === 'U' ? GitSubmoduleStatus.Conflict
-				: GitSubmoduleStatus.Clean;
-	let path = match[3], describe: string | null = null;
-	if (status !== GitSubmoduleStatus.Uninitialized) {
-		const describeMatch = path.match(/^(.*) \(([^)]+)\)$/);
-		if (describeMatch !== null) {
-			path = describeMatch[1];
-			describe = describeMatch[2];
-		}
-	}
-	return {
-		status,
-		hash: match[2],
-		path: path.replace(/\\/g, '/').replace(/\/+$/, ''),
-		describe
-	};
 }
 
 /**

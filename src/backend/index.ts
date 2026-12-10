@@ -28,6 +28,7 @@ import {
 	GitRepoInfo,
 	GitSignature,
 	GitStash,
+	GitSubmoduleNode,
 	GitTagDetails,
 	LogOptions,
 	RefReadOptions
@@ -212,6 +213,10 @@ class FallbackBackend implements GitBackend {
 
 	public getSubmodules(repo: string): Promise<ReadonlyArray<string>> {
 		return this.attempt('getSubmodules', (backend) => backend.getSubmodules(repo));
+	}
+
+	public getSubmoduleTree(repo: string): Promise<ReadonlyArray<GitSubmoduleNode>> {
+		return this.attempt('getSubmoduleTree', (backend) => backend.getSubmoduleTree(repo));
 	}
 
 	public getCurrentBranchUpstream(repo: string): Promise<string | null> {

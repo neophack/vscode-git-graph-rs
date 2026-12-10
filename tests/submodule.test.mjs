@@ -39,6 +39,8 @@ Module._load = function (request, parent, isMain) {
 };
 
 const { DataSource } = await import('../out/dataSource.js');
+const { CliBackend, NativeBackend } = await import('../out/backend/index.js');
+const { isAddonAvailable } = await import('../out/backend/addon.js');
 
 function makeDataSource() {
 	return new DataSource(
@@ -47,6 +49,27 @@ function makeDataSource() {
 		() => ({ dispose() {} }),
 		{ log() {}, logCmd() {} }
 	);
+}
+
+/**
+ * Assert that the Rust engine and the git CLI backend answer the same tree for a repository.
+ * The two may spell a path differently (separators, case, a short name for a long one); both are
+ * resolved before comparing, which is what the extension has to do with them anyway.
+ */
+async function assertBackendsAgree(repo) {
+	if (!isAddonAvailable()) return;
+	const real = (value) => (fs.existsSync(value) ? fs.realpathSync.native(value) : value).replace(/\\/g, '/').toLowerCase();
+	const normalise = (nodes) => nodes.map((node) => ({
+		...node,
+		absolutePath: real(node.absolutePath),
+		parentRepoPath: real(node.parentRepoPath),
+		children: normalise(node.children)
+	}));
+	const [engine, cli] = await Promise.all([
+		new NativeBackend().getSubmoduleTree(repo),
+		new CliBackend().getSubmoduleTree(repo)
+	]);
+	assert.deepEqual(normalise(engine), normalise(cli));
 }
 
 function click(h, elem) {
@@ -144,6 +167,8 @@ describe('Nested Submodule tree operations (DataSource)', () => {
 
 		assert.equal(beta.status, 'clean');
 		assert.equal(beta.children.length, 0);
+
+		await assertBackendsAgree(mainRepo);
 	});
 
 	it('detects dirty working tree inside a nested submodule', async () => {
@@ -156,6 +181,7 @@ describe('Nested Submodule tree operations (DataSource)', () => {
 			const dirtyTree = await dataSource.getSubmoduleTree(mainRepo);
 			const updatedNestedOne = dirtyTree.submodules.find((s) => s.path === 'libs/alpha').children.find((c) => c.path === 'nested/one');
 			assert.equal(updatedNestedOne.dirty, true);
+			await assertBackendsAgree(mainRepo);
 		} finally {
 			fs.rmSync(tempFile, { force: true });
 		}
@@ -169,6 +195,7 @@ describe('Nested Submodule tree operations (DataSource)', () => {
 		const alphaDeinit = afterDeinit.submodules.find((s) => s.path === 'libs/alpha');
 		assert.equal(alphaDeinit.status, 'uninitialized');
 		assert.equal(alphaDeinit.children.length, 0);
+		await assertBackendsAgree(mainRepo);
 
 		// Allow file:// protocol for nested recursive clone in this test environment
 		const origAllow = process.env.GIT_CONFIG_PARAMETERS;
@@ -185,6 +212,7 @@ describe('Nested Submodule tree operations (DataSource)', () => {
 		const alphaRestored = afterUpdate.submodules.find((s) => s.path === 'libs/alpha');
 		assert.equal(alphaRestored.status, 'clean');
 		assert.equal(alphaRestored.children.length, 2);
+		await assertBackendsAgree(mainRepo);
 	});
 
 	it('adds and removes a nested submodule under an existing submodule', async () => {
@@ -205,6 +233,7 @@ describe('Nested Submodule tree operations (DataSource)', () => {
 		const betaWithChild = afterAdd.submodules.find((s) => s.path === 'libs/beta');
 		assert.equal(betaWithChild.children.length, 1);
 		assert.equal(betaWithChild.children[0].fullRelativePath, 'libs/beta/nested/three');
+		await assertBackendsAgree(mainRepo);
 
 		const removeErr = await dataSource.removeSubmodule(beta.absolutePath, 'nested/three', true);
 		assert.equal(removeErr, null);
@@ -212,6 +241,7 @@ describe('Nested Submodule tree operations (DataSource)', () => {
 		const afterRemove = await dataSource.getSubmoduleTree(mainRepo);
 		const betaCleaned = afterRemove.submodules.find((s) => s.path === 'libs/beta');
 		assert.equal(betaCleaned.children.length, 0);
+		await assertBackendsAgree(mainRepo);
 	});
 
 	it('preserves parentheses in an uninitialized submodule path', async () => {
@@ -225,7 +255,48 @@ describe('Nested Submodule tree operations (DataSource)', () => {
 		assert.equal(result.submodules.length, 1);
 		assert.equal(result.submodules[0].path, 'libs/beta (mirror)');
 		assert.equal(result.submodules[0].status, 'uninitialized');
-		assert.equal(result.submodules[0].describe, null);
+		await assertBackendsAgree(repo);
+	});
+
+	it('reports every state a submodule can be in, as `git submodule status` does', async () => {
+		const repo = createOriginRepo('every-state');
+		const origin = createOriginRepo('every-state-origin');
+		git(['commit', '--allow-empty', '-m', 'the second commit'], origin);
+		const recorded = git(['rev-parse', 'HEAD'], origin).trim();
+		const other = git(['rev-parse', 'HEAD~1'], origin).trim();
+		// A path git would C-quote unless told not to: non-ASCII, a space, parentheses.
+		const cjk = '库/中文 (copy)';
+		for (const submodulePath of ['libs/moved', cjk, 'libs/gone', 'libs/conflicted']) {
+			git(['submodule', 'add', origin, submodulePath], repo);
+		}
+		git(['commit', '-m', 'add submodules'], repo);
+		git(['submodule', 'deinit', '-f', '--', 'libs/gone'], repo);
+		git(['checkout', '--quiet', other], path.join(repo, 'libs/moved'));
+		git(['checkout', '-b', 'wip'], path.join(repo, cjk));
+		fs.writeFileSync(path.join(repo, cjk, 'untracked.txt'), 'not added\n');
+		// Conflict stages for a gitlink, in place of the entry it resolves.
+		const stages = [`0 ${'0'.repeat(40)}\tlibs/conflicted`, `160000 ${recorded} 1\tlibs/conflicted`, `160000 ${recorded} 2\tlibs/conflicted`, `160000 ${other} 3\tlibs/conflicted`];
+		execFileSync('git', ['update-index', '--index-info'], { cwd: repo, input: stages.join('\n') + '\n' });
+
+		const result = await dataSource.getSubmoduleTree(repo);
+		assert.equal(result.error, null);
+		const byPath = Object.fromEntries(result.submodules.map((node) => [node.path, node]));
+		assert.deepEqual(Object.keys(byPath), ['libs/conflicted', 'libs/gone', 'libs/moved', cjk]);
+
+		assert.equal(byPath['libs/conflicted'].status, 'conflict');
+		assert.equal(byPath['libs/conflicted'].hash, '0'.repeat(40));
+		assert.equal(byPath['libs/gone'].status, 'uninitialized');
+		assert.equal(byPath['libs/gone'].hash, recorded);
+		assert.equal(byPath[cjk].status, 'clean');
+		assert.equal(byPath[cjk].hash, recorded);
+		assert.equal(byPath[cjk].currentBranch, 'wip');
+		assert.equal(byPath[cjk].dirty, true);
+		assert.equal(byPath[cjk].fullRelativePath, cjk);
+		assert.equal(byPath['libs/moved'].status, 'modified');
+		assert.equal(byPath['libs/moved'].hash, other);
+		assert.equal(byPath['libs/moved'].currentBranch, null);
+		assert.equal(byPath['libs/moved'].dirty, false);
+		await assertBackendsAgree(repo);
 	});
 
 	it('rejects option-like paths and URLs to prevent git argument injection', async () => {
@@ -247,7 +318,6 @@ describe('Submodule Management overlay in the webview', () => {
 			configuredBranch: 'main',
 			currentBranch: 'main',
 			hash: '1111111111111111111111111111111111111111',
-			describe: 'heads/main',
 			status: 'clean',
 			dirty: false,
 			children: [
@@ -261,7 +331,6 @@ describe('Submodule Management overlay in the webview', () => {
 					configuredBranch: null,
 					currentBranch: 'dev',
 					hash: '2222222222222222222222222222222222222222',
-					describe: 'heads/dev',
 					status: 'modified',
 					dirty: true,
 					children: []
@@ -276,7 +345,6 @@ describe('Submodule Management overlay in the webview', () => {
 					configuredBranch: null,
 					currentBranch: null,
 					hash: '3333333333333333333333333333333333333333',
-					describe: null,
 					status: 'uninitialized',
 					dirty: false,
 					children: []
@@ -293,7 +361,6 @@ describe('Submodule Management overlay in the webview', () => {
 			configuredBranch: null,
 			currentBranch: 'main',
 			hash: '4444444444444444444444444444444444444444',
-			describe: 'heads/main',
 			status: 'clean',
 			dirty: false,
 			children: []

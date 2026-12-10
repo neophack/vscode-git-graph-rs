@@ -38,7 +38,7 @@ use crate::status::ScmChange;
 use crate::types::{
     CommitFile, CommitOrdering, ConfigSnapshot, GitActivityCell, GitAuthor, GitAuthorStat,
     GitCommitData, GitCommitDetails, GitFileChange, GitHistoryMatch, GitRepoInfo, GitStash,
-    GitTagDetails, LogOptions, RefReadOptions, RefSnapshot,
+    GitSubmoduleNode, GitTagDetails, LogOptions, RefReadOptions, RefSnapshot,
 };
 use serde::Deserialize;
 
@@ -278,6 +278,12 @@ impl Engine {
 
     pub fn submodules(&self) -> Result<Vec<String>> {
         crate::config::submodules(&self.repo)
+    }
+
+    /// The repository's submodules, each with its own — the tree the Submodule Management dialog
+    /// lists.
+    pub fn submodule_tree(&self) -> Result<Vec<GitSubmoduleNode>> {
+        crate::submodule::tree(&self.repo)
     }
 
     /// Every distinct author, for an author filter.

@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 
-const { CliBackend, NativeBackend } = await import('../out/backend/index.js');
+const { CliBackend, NativeBackend, createBackend } = await import('../out/backend/index.js');
 
 /* ---------- Fixture ---------- */
 
@@ -861,6 +861,44 @@ describe('the Rust engine and the git CLI agree', () => {
 		assert.deepEqual(a.map(normalise), b.map(normalise));
 		assert.equal(a.length, 1);
 		assert.equal(path.basename(a[0]), 'sub');
+	});
+
+	it('lists the same submodule tree', async () => {
+		const [a, b] = await Promise.all([rust.getSubmoduleTree(root), cli.getSubmoduleTree(root)]);
+		// The same spelling tolerance as above, applied to the tree's paths.
+		const normalise = (value) => fs.realpathSync.native(value).replace(/\\/g, '/').toLowerCase();
+		const normaliseTree = (nodes) => nodes.map((node) => ({
+			...node,
+			absolutePath: normalise(node.absolutePath),
+			parentRepoPath: normalise(node.parentRepoPath),
+			children: normaliseTree(node.children)
+		}));
+		assert.deepEqual(normaliseTree(a), normaliseTree(b));
+		// The fixture's submodule is a repository below its path that `git submodule init` never
+		// activated: both list it as uninitialised, with the commit its parent records.
+		assert.equal(a.length, 1);
+		assert.equal(a[0].path, 'sub');
+		assert.equal(a[0].status, 'uninitialized');
+		assert.equal(a[0].children.length, 0);
+	});
+
+	it('hands a `submodule.active` pathspec from the engine over to the CLI', async () => {
+		// The engine does not evaluate the pathspec and declines the tree; the backend the
+		// extension builds answers with the CLI's, in which git's own evaluation decides.
+		git(['config', 'submodule.active', 'sub']);
+		// The engine reads a repository's config once at open time, and the extension drops the
+		// warm handle whenever it writes the config; the same drop makes the engine see this.
+		rust.closeRepository(root);
+		try {
+			await assert.rejects(rust.getSubmoduleTree(root), (error) => error.isFallbackWorthy);
+			const tree = await createBackend().getSubmoduleTree(root);
+			assert.equal(tree.length, 1);
+			assert.equal(tree[0].path, 'sub');
+			assert.equal(tree[0].status, 'clean');
+		} finally {
+			git(['config', '--unset', 'submodule.active']);
+			rust.closeRepository(root);
+		}
 	});
 
 	it('serves the remaining reads the same way', async () => {

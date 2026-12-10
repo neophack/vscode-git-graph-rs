@@ -37,7 +37,8 @@ fn init_runtime() {
 use git_graph_core::dispatch::RefOptionsPayload;
 use git_graph_core::types::LogOptions;
 use git_graph_core::{
-    blob, config, details, diff, gerrit, graph, log, refs, stash, stats, status, Error, RepoManager,
+    blob, config, details, diff, gerrit, graph, log, refs, stash, stats, status, submodule, Error,
+    RepoManager,
 };
 
 /// Open a repository and keep it open.
@@ -322,6 +323,17 @@ pub async fn submodules(path: String) -> Result<Vec<String>> {
     run(move || {
         let repo = RepoManager::global().get(&path)?;
         config::submodules(&repo)
+    })
+    .await
+}
+
+/// The repository's submodules, nested ones included, each with its state — the tree the
+/// Submodule Management dialog lists — as a JSON array of `GitSubmoduleNode`.
+#[napi]
+pub async fn submodule_tree(path: String) -> Result<String> {
+    run(move || {
+        let repo = RepoManager::global().get(&path)?;
+        encode(&submodule::tree(&repo)?)
     })
     .await
 }

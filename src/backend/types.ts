@@ -142,6 +142,49 @@ export interface GitLineCounts {
 	readonly deletions: number | null;
 }
 
+/* ---------- Submodules ---------- */
+
+/** A submodule's checked-out commit against the one its parent repository's index records. */
+export const enum GitSubmoduleStatus {
+	Clean = 'clean',
+	Uninitialized = 'uninitialized',
+	Modified = 'modified',
+	Conflict = 'conflict'
+}
+
+/**
+ * One node of a repository's submodule tree: a submodule of the repository, or of one of its
+ * submodules, at any depth.
+ */
+export interface GitSubmoduleNode {
+	/** The submodule's name in `.gitmodules`, or its path when the file does not name it. */
+	readonly name: string;
+	/** The submodule's path relative to the repository that contains it. */
+	readonly path: string;
+	/** The same path relative to the root repository of the tree. */
+	readonly fullRelativePath: string;
+	/** The submodule's working tree on disk. */
+	readonly absolutePath: string;
+	/** The working tree of the repository containing the submodule. */
+	readonly parentRepoPath: string;
+	/** The URL `.gitmodules` declares, or NULL when it declares none. */
+	readonly url: string | null;
+	/** The branch `.gitmodules` declares for `git submodule update --remote`, or NULL. */
+	readonly configuredBranch: string | null;
+	/** The branch checked out in the submodule, or NULL when its HEAD is detached. */
+	readonly currentBranch: string | null;
+	/**
+	 * The submodule's checked-out commit — or, when it is not initialised, the commit its parent
+	 * records for it. All zeroes for a conflicted submodule, as git reports it.
+	 */
+	readonly hash: string;
+	readonly status: GitSubmoduleStatus;
+	/** TRUE when the submodule's working tree has uncommitted changes, untracked files included. */
+	readonly dirty: boolean;
+	/** The submodules of the submodule. */
+	readonly children: ReadonlyArray<GitSubmoduleNode>;
+}
+
 /* ---------- Commit details ---------- */
 
 export const enum GitSignatureStatus {

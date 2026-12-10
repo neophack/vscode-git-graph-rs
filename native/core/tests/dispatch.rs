@@ -244,6 +244,7 @@ fn the_table_covers_the_host_workflow() {
     assert_eq!(ask(&root, "currentBranchName", json!({})), json!("main"));
     assert_eq!(ask(&root, "remoteNames", json!({})), json!([]));
     assert_eq!(ask(&root, "submodules", json!({})), json!([]));
+    assert_eq!(ask(&root, "submoduleTree", json!({})), json!([]));
     assert!(ask(&root, "loadConfig", json!({}))["remotes"]
         .as_array()
         .is_some());

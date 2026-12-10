@@ -37,6 +37,7 @@ interface NativeAddon {
 	remoteUrl(path: string, remote: string): Promise<string | null>;
 	newPathOfRenamedFile(path: string, commitHash: string, oldFilePath: string): Promise<string | null>;
 	submodules(path: string): Promise<string[]>;
+	submoduleTree(path: string): Promise<string>;
 	currentBranchUpstream(path: string): Promise<string | null>;
 	countCommitsBefore(
 		path: string,

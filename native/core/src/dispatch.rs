@@ -234,6 +234,7 @@ fn answer(repo_path: &str, method: &str, params: Value) -> Result<Value> {
         }
         "remoteNames" => respond(crate::config::remote_names(&repo)),
         "submodules" => respond(crate::config::submodules(&repo)),
+        "submoduleTree" => respond(crate::submodule::tree(&repo)),
         "currentBranchName" => respond(crate::config::current_branch_name(&repo)),
         "currentBranchUpstream" => respond(crate::config::current_branch_upstream(&repo)),
         "searchHistory" => {

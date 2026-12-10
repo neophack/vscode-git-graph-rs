@@ -27,6 +27,7 @@ import {
 	GitRepoInfo,
 	GitSignature,
 	GitStash,
+	GitSubmoduleNode,
 	GitTagDetails,
 	LogOptions,
 	RefReadOptions
@@ -136,6 +137,12 @@ export interface GitBackend {
 
 	/** The roots of the repository's initialised submodules. */
 	getSubmodules(repo: string): Promise<ReadonlyArray<string>>;
+
+	/**
+	 * The repository's submodules, nested ones included, each with the state `git submodule
+	 * status` reports it in — the tree the Submodule Management dialog lists.
+	 */
+	getSubmoduleTree(repo: string): Promise<ReadonlyArray<GitSubmoduleNode>>;
 
 	/** The upstream of the checked-out branch (`origin/main`), or NULL when there is none. */
 	getCurrentBranchUpstream(repo: string): Promise<string | null>;
@@ -345,6 +352,10 @@ export class NativeBackend implements GitBackend {
 
 	public getSubmodules(repo: string): Promise<ReadonlyArray<string>> {
 		return call(() => this.addon.submodules(repo));
+	}
+
+	public getSubmoduleTree(repo: string): Promise<ReadonlyArray<GitSubmoduleNode>> {
+		return callJson<GitSubmoduleNode[]>(() => this.addon.submoduleTree(repo));
 	}
 
 	public getCurrentBranchUpstream(repo: string): Promise<string | null> {

@@ -5,6 +5,8 @@
 //! - **How many things are uncommitted?** ([`count_changes`]) The graph needs only this to decide
 //!   whether to draw the "Uncommitted Changes" row, and it is on the critical path of every view
 //!   load, so it stops as soon as it has the count.
+//! - **Is anything at all uncommitted?** ([`has_changes`]) The same lines, with untracked files
+//!   included, answered at the first one.
 //! - **Which files are untracked or deleted?** ([`status_files`]) Neither is visible to a
 //!   tree-to-tree diff, so the Commit Details view layers them on top of one.
 //! - **What changed against a revision?** ([`uncommitted_changes`]) The full file list, combining
@@ -55,7 +57,43 @@ fn scan(
     if git.workdir().is_none() {
         return Ok(states);
     }
+    let iter = status_platform(&git, include_untracked, renames)?
+        .into_iter(None)
+        .git_ctx("Could not read the working tree status")?;
 
+    for item in iter {
+        let item = item.git_ctx("Could not read the working tree status")?;
+        match item {
+            gix::status::Item::TreeIndex(change) => {
+                let (path, status, old_path) = classify_staged(&change);
+                let state = states.entry(path).or_default();
+                state.staged = Some(status);
+                if old_path.is_some() {
+                    state.old_path = old_path;
+                }
+            }
+            gix::status::Item::IndexWorktree(item) => {
+                if let Some((path, status, untracked)) = classify_unstaged(&item) {
+                    let state = states.entry(path).or_default();
+                    state.unstaged = Some(status);
+                    state.untracked |= untracked;
+                    state.conflicted |= is_conflict(&item);
+                }
+            }
+        }
+    }
+
+    Ok(states)
+}
+
+/// The working tree of an open repository as one status scan, paired with the given rename policy.
+///
+/// [`scan`] collects the whole of it; [`has_changes`] stops at the first change.
+fn status_platform(
+    git: &gix::Repository,
+    include_untracked: bool,
+    renames: Renames,
+) -> Result<gix::status::Platform<'_, gix::progress::Discard>> {
     // `git status` pairs staged deletions and additions into renames unless `status.renames` (or,
     // when that is unset, `diff.renames`) turns it off — and then prints both halves, which the
     // count must see as two lines. Resolved here rather than left to gix's own reading of the
@@ -95,34 +133,7 @@ fn scan(
         } else {
             gix::status::UntrackedFiles::None
         });
-
-    let iter = platform
-        .into_iter(None)
-        .git_ctx("Could not read the working tree status")?;
-
-    for item in iter {
-        let item = item.git_ctx("Could not read the working tree status")?;
-        match item {
-            gix::status::Item::TreeIndex(change) => {
-                let (path, status, old_path) = classify_staged(&change);
-                let state = states.entry(path).or_default();
-                state.staged = Some(status);
-                if old_path.is_some() {
-                    state.old_path = old_path;
-                }
-            }
-            gix::status::Item::IndexWorktree(item) => {
-                if let Some((path, status, untracked)) = classify_unstaged(&item) {
-                    let state = states.entry(path).or_default();
-                    state.unstaged = Some(status);
-                    state.untracked |= untracked;
-                    state.conflicted |= is_conflict(&item);
-                }
-            }
-        }
-    }
-
-    Ok(states)
+    Ok(platform)
 }
 
 /// How [`scan`] pairs staged deletions and additions into renames.
@@ -367,6 +378,34 @@ pub fn is_dirty(repo: &Repo) -> Result<bool> {
     let git = repo.borrow_uncached();
     git.is_dirty()
         .git_ctx("Could not read the working tree status")
+}
+
+/// Would `git status --porcelain` print any line — is anything at all uncommitted, untracked
+/// files included?
+///
+/// The lines are the ones [`count_changes`] counts, read with the same classification (so an
+/// entry whose cached stat is merely stale is not a change), and the scan stops at the first of
+/// them: a clean working tree still has to be read whole, but a dirty one is answered as soon as
+/// its first change turns up.
+pub fn has_changes(repo: &Repo) -> Result<bool> {
+    let git = repo.borrow_uncached();
+    if git.workdir().is_none() {
+        return Ok(false);
+    }
+    let iter = status_platform(&git, true, Renames::AsStatus)?
+        .into_iter(None)
+        .git_ctx("Could not read the working tree status")?;
+    for item in iter {
+        let item = item.git_ctx("Could not read the working tree status")?;
+        let is_change = match item {
+            gix::status::Item::TreeIndex(_) => true,
+            gix::status::Item::IndexWorktree(item) => classify_unstaged(&item).is_some(),
+        };
+        if is_change {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The plumbing types the status items carry, re-exported under a short name for the matches above.

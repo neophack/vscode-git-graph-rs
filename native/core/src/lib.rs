@@ -27,6 +27,7 @@ pub mod repository;
 pub mod stash;
 pub mod stats;
 pub mod status;
+pub mod submodule;
 pub mod text;
 pub mod types;
 

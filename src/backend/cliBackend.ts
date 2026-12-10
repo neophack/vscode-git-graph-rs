@@ -37,6 +37,8 @@ import {
 	GitRepoInfo,
 	GitSignatureStatus,
 	GitStash,
+	GitSubmoduleNode,
+	GitSubmoduleStatus,
 	GitTagDetails,
 	GitTagRef,
 	LogOptions,
@@ -65,6 +67,16 @@ const EOL = /\r\n|\r|\n/;
 
 /** How much output a single `git` call may produce before it is treated as runaway. */
 const MAX_BUFFER = 100 * 1024 * 1024;
+
+/** How deep submodules may nest before the submodule tree's walk stops. */
+const SUBMODULE_TREE_MAX_DEPTH = 16;
+
+/** One submodule's entry in a `.gitmodules` file. */
+export interface GitSubmoduleMeta {
+	name: string;
+	url: string | null;
+	branch: string | null;
+}
 
 export class CliBackend implements GitBackend {
 	public readonly name = 'git-cli';
@@ -804,6 +816,132 @@ export class CliBackend implements GitBackend {
 				resolve(submodules);
 			});
 		});
+	}
+
+	/**
+	 * The repository's submodules, nested ones included, each with the state `git submodule
+	 * status` reports it in.
+	 *
+	 * The command is asked once per repository of the tree. It is a shell script that, for every
+	 * submodule it names, runs up to four `git describe` children to append a description — which
+	 * is dropped here, the dialog never having shown it.
+	 */
+	public async getSubmoduleTree(repo: string): Promise<GitSubmoduleNode[]> {
+		const root = path.resolve(repo);
+		return this.buildSubmoduleTree(root, '', new Set([safeRealpath(root)]), 0);
+	}
+
+	private async buildSubmoduleTree(repoDir: string, prefix: string, visited: Set<string>, depth: number): Promise<GitSubmoduleNode[]> {
+		if (depth > SUBMODULE_TREE_MAX_DEPTH) return [];
+
+		// `core.quotePath=false` leaves a non-ASCII path as the UTF-8 the output is read as,
+		// where git's default would print it C-quoted.
+		let statusLines: string[];
+		try {
+			statusLines = (await this.run(['-c', 'core.quotePath=false', 'submodule', 'status'], repoDir))
+				.split(EOL)
+				.filter((line) => line !== '');
+		} catch {
+			return [];
+		}
+		if (statusLines.length === 0) return [];
+
+		const metaByPath = await this.readGitmodulesMeta(repoDir);
+		const parentRepoPath = path.normalize(repoDir).replace(/\\/g, '/');
+
+		// Nodes (and the recursion into their own submodules) are read concurrently with their
+		// siblings: every read spawns a `git` process, and serialising them would make the load
+		// time the sum of the whole tree's spawns instead of the slowest branch of it.
+		const nodes = await Promise.all(statusLines.map((line) =>
+			this.buildSubmoduleNode(line, repoDir, prefix, parentRepoPath, metaByPath, visited, depth)
+		));
+		return nodes.filter((node): node is GitSubmoduleNode => node !== null);
+	}
+
+	private async buildSubmoduleNode(
+		line: string,
+		repoDir: string,
+		prefix: string,
+		parentRepoPath: string,
+		metaByPath: ReadonlyMap<string, GitSubmoduleMeta>,
+		visited: Set<string>,
+		depth: number
+	): Promise<GitSubmoduleNode | null> {
+		const parsed = parseSubmoduleStatusLine(line);
+		if (parsed === null) return null;
+		const relPath = parsed.path;
+		const meta = metaByPath.get(relPath);
+		const name = meta !== undefined ? meta.name : relPath;
+		const url = meta !== undefined ? meta.url : null;
+		const configuredBranch = meta !== undefined ? meta.branch : null;
+		const fullRelativePath = prefix !== '' ? prefix + '/' + relPath : relPath;
+		const absolutePath = path.normalize(path.join(repoDir, relPath)).replace(/\\/g, '/');
+
+		let currentBranch: string | null = null;
+		let dirty = false;
+		let children: GitSubmoduleNode[] = [];
+
+		if (parsed.status !== GitSubmoduleStatus.Uninitialized && fs.existsSync(path.join(absolutePath, '.git'))) {
+			const canonical = safeRealpath(absolutePath);
+			// Claim the node before recursing, so cycles cannot run away; the submodule's own
+			// status read and the scan of its children then run at the same time.
+			const recurse = !visited.has(canonical);
+			if (recurse) visited.add(canonical);
+			const [state, childNodes] = await Promise.all([
+				this.readSubmoduleState(absolutePath).catch(() => null),
+				recurse ? this.buildSubmoduleTree(absolutePath, fullRelativePath, visited, depth + 1) : Promise.resolve<GitSubmoduleNode[]>([])
+			]);
+			currentBranch = state !== null ? state.branch : null;
+			dirty = state !== null ? state.dirty : false;
+			children = childNodes;
+		}
+
+		return {
+			name,
+			path: relPath,
+			fullRelativePath,
+			absolutePath,
+			parentRepoPath,
+			url,
+			configuredBranch,
+			currentBranch,
+			hash: parsed.hash,
+			status: parsed.status,
+			dirty,
+			children
+		};
+	}
+
+	/**
+	 * Read a submodule's current branch and dirty flag from a single `git status --porcelain=v2
+	 * --branch` run — one spawned Git process instead of the two (`symbolic-ref` + `status`)
+	 * each submodule would otherwise need. Untracked files count as dirty, as with `--porcelain`.
+	 */
+	private async readSubmoduleState(repoDir: string): Promise<{ branch: string | null, dirty: boolean }> {
+		const stdout = await this.run(['status', '--porcelain=v2', '--branch'], repoDir);
+		let branch: string | null = null, dirty = false;
+		for (const line of stdout.split(EOL)) {
+			if (line === '') continue;
+			if (line.startsWith('# branch.head ')) {
+				const head = line.substring('# branch.head '.length).trim();
+				// A detached HEAD is reported as `(detached)`; an unborn branch keeps its
+				// name but wrapped in parentheses, e.g. `(main)`.
+				branch = head === '(detached)' ? null : head.replace(/^\((.+)\)$/, '$1');
+			} else if (!line.startsWith('#')) {
+				dirty = true;
+			}
+		}
+		return { branch, dirty };
+	}
+
+	/** The submodules the repository's `.gitmodules` declares, keyed by the path each declares. */
+	private async readGitmodulesMeta(repoDir: string): Promise<Map<string, GitSubmoduleMeta>> {
+		if (!fs.existsSync(path.join(repoDir, '.gitmodules'))) return new Map();
+		try {
+			return parseGitmodulesMeta(await this.run(['config', '--file', '.gitmodules', '--list'], repoDir));
+		} catch {
+			return new Map();
+		}
 	}
 
 	/** The upstream of the checked-out branch, or NULL when there is none. */
@@ -1597,4 +1735,68 @@ function removeTrailingBlankLines(lines: string[]): string[] {
 
 function message(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The submodules a `.gitmodules` file declares, keyed by the path each declares — from the
+ * listing `git config --file .gitmodules --list` gives. A submodule whose entry sets the same
+ * property twice keeps the last value, and so does a path two submodules declare.
+ */
+export function parseGitmodulesMeta(listing: string): Map<string, GitSubmoduleMeta> {
+	const byName = new Map<string, { path?: string, url: string | null, branch: string | null }>();
+	for (const line of listing.split(EOL)) {
+		if (line === '') continue;
+		const eqIdx = line.indexOf('=');
+		if (eqIdx === -1) continue;
+		const key = line.substring(0, eqIdx);
+		const value = line.substring(eqIdx + 1);
+		const match = key.match(/^submodule\.(.+)\.(path|url|branch)$/);
+		if (match === null) continue;
+		const name = match[1], prop = match[2];
+		let entry = byName.get(name);
+		if (entry === undefined) {
+			entry = { url: null, branch: null };
+			byName.set(name, entry);
+		}
+		if (prop === 'path') entry.path = value.replace(/\\/g, '/').replace(/\/+$/, '');
+		else if (prop === 'url') entry.url = value;
+		else if (prop === 'branch') entry.branch = value;
+	}
+
+	const result = new Map<string, GitSubmoduleMeta>();
+	for (const [name, entry] of byName) {
+		if (entry.path !== undefined) {
+			result.set(entry.path, { name, url: entry.url, branch: entry.branch });
+		}
+	}
+	return result;
+}
+
+/** One line of `git submodule status`: its state character, commit and path. */
+function parseSubmoduleStatusLine(line: string): { status: GitSubmoduleStatus, hash: string, path: string } | null {
+	const match = line.match(/^([ +\-U])([0-9a-f]{40,64}) (.+)$/);
+	if (match === null) return null;
+	const prefix = match[1];
+	const status = prefix === '-' ? GitSubmoduleStatus.Uninitialized
+		: prefix === '+' ? GitSubmoduleStatus.Modified
+			: prefix === 'U' ? GitSubmoduleStatus.Conflict
+				: GitSubmoduleStatus.Clean;
+	let path = match[3];
+	if (status !== GitSubmoduleStatus.Uninitialized) {
+		// An initialised submodule's line ends with the description in parentheses, which a path
+		// of its own may contain — only the last pair is the description's.
+		const describeMatch = path.match(/^(.*) \(([^)]+)\)$/);
+		if (describeMatch !== null) {
+			path = describeMatch[1];
+		}
+	}
+	return { status, hash: match[2], path: path.replace(/\\/g, '/').replace(/\/+$/, '') };
+}
+
+function safeRealpath(dir: string): string {
+	try {
+		return fs.realpathSync(dir);
+	} catch {
+		return path.resolve(dir);
+	}
 }
