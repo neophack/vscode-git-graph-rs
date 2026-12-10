@@ -9,7 +9,7 @@ rust-version = "1.82"
 license = "MIT"
 
 [workspace.dependencies]
-gix = { version = "0.87", default-features = false }
+gix = { version = "0.91", default-features = false }
 regex = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -21,3 +21,10 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "unwind"
+
+# issue #19: these crates map the commit-graph file and the .git index copy-on-write, which
+# commits the whole file size to the system commit limit on Windows. (gix-pack had the same
+# problem and is fixed upstream since 0.76 / gix 0.89, so it is no longer vendored.)
+[patch.crates-io]
+gix-commitgraph = { path = "third_party/gix-commitgraph" }
+gix-index = { path = "third_party/gix-index" }

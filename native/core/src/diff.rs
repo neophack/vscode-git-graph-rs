@@ -238,7 +238,7 @@ fn collect_changes(
         if let Some(record) = classify(&change) {
             collected.push(record);
         }
-        Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()))
+        Ok::<_, gix::Error>(std::ops::ControlFlow::Continue(()))
     });
     outcome.map_err(|e| Error::git(format!("Could not diff the trees: {e}")))?;
 
@@ -341,10 +341,10 @@ pub fn line_counts(
         // drops the directory-level tree rewrites, which must never settle a folder path here
         // even if one is asked for.
         if classify(&change).is_none() {
-            return Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()));
+            return Ok::<_, gix::Error>(std::ops::ControlFlow::Continue(()));
         }
         if !wanted.contains(change.location().to_str_lossy().as_ref()) {
-            return Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()));
+            return Ok::<_, gix::Error>(std::ops::ControlFlow::Continue(()));
         }
         // A submodule's numstat is the one `Subproject commit <hash>` line, computed from the
         // modes alone — no blob to read, so its counts are settled right here.
@@ -373,7 +373,7 @@ pub fn line_counts(
             new_id,
             settled: counts,
         });
-        Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()))
+        Ok::<_, gix::Error>(std::ops::ControlFlow::Continue(()))
     });
     outcome.map_err(|e| Error::git(format!("Could not diff the trees: {e}")))?;
 

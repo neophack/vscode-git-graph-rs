@@ -413,8 +413,7 @@ fn diff_decision(
         .diff_resource_cache_for_tree_diff()
         .git_ctx("Could not prepare the diff")?;
     cache.options.skip_internal_diff_if_external_is_configured = false;
-    let null = gix::ObjectId::null(git.object_hash());
-    // A missing side is a null id at the other side's path and kind, which the cache reads as
+    // A missing side is a `None` id at the other side's path and kind, which the cache reads as
     // "no data" — the shape an addition or a deletion takes in a tree diff.
     let kind = |entry: Option<(gix::object::tree::EntryMode, gix::ObjectId)>| {
         entry
@@ -425,7 +424,7 @@ fn diff_decision(
     };
     cache
         .set_resource(
-            old.map_or(null, |(_, id)| id),
+            old.map(|(_, id)| id),
             kind(old),
             old_path.into(),
             ResourceKind::OldOrSource,
@@ -434,7 +433,7 @@ fn diff_decision(
         .git_ctx("Could not read the old side of the diff")?;
     cache
         .set_resource(
-            new.map_or(null, |(_, id)| id),
+            new.map(|(_, id)| id),
             kind(new),
             new_path.into(),
             ResourceKind::NewOrDestination,
@@ -443,9 +442,11 @@ fn diff_decision(
         .git_ctx("Could not read the new side of the diff")?;
     let prepared = cache.prepare_diff().git_ctx("Could not prepare the diff")?;
     Ok(match prepared.operation {
-        Operation::InternalDiff { algorithm } => (false, algorithm),
+        Operation::InternalDiff { algorithm, .. } => (false, algorithm),
         Operation::SourceOrDestinationIsBinary => (true, Algorithm::Myers),
         Operation::ExternalCommand { .. } => (false, Algorithm::Myers),
+        // Both sides missing — no comparison exists; report the default like an external diff.
+        Operation::NeitherExists => (false, Algorithm::Myers),
     })
 }
 

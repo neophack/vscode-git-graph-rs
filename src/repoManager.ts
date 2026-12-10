@@ -333,9 +333,9 @@ export class RepoManager extends Disposable {
 			return false;
 		} else {
 			this.repos[repo] = Object.assign({}, DEFAULT_REPO_STATE);
-			// Open a repository handle in the Git backend (fire-and-forget: a failure just means the
-			// backend reads this repository through the `git` CLI instead)
-			this.dataSource.openRepository(repo);
+			// Do NOT open a native repository handle here: that memory-maps every packfile, which
+			// on huge repositories commits tens of GB at startup even if the view is never opened
+			// (issue #19). The engine opens (and LRU-caches) a handle lazily on the first request.
 			this.updateReposWorkspaceFolderIndex(repo);
 			this.extensionState.saveRepos(this.repos);
 			this.logger.log('Added new repo: ' + repo);
