@@ -1689,6 +1689,26 @@ function applyCdvFileListFilter(view: GitGraphView) {
 }
 
 
+/**
+ * Attach one delegated handler per event + row class, scoped to the file view. The tree builds a
+ * folder's rows on first expansion, so rows appear long after makeCdvFileViewInteractive() ran;
+ * adding a listener to each element at that point misses them (a large commit's subfolder, file
+ * and context menu stayed dead). The handlers read the row from e.target themselves.
+ */
+const cdvDelegatedHandlers = new Set<string>();
+function addCdvDelegatedListener(event: string, className: string, listener: EventListener) {
+	const key = event + ' ' + className;
+	if (cdvDelegatedHandlers.has(key)) return;
+	cdvDelegatedHandlers.add(key);
+	document.addEventListener(event, (e) => {
+		const target = e.target;
+		if (target === null || !(target instanceof Element)) return;
+		const row = target.closest('.' + className);
+		if (row === null || row.closest('#cdvFiles') === null) return;
+		listener(e);
+	});
+}
+
 function makeCdvFileViewInteractive(view: GitGraphView) {
 
 	const filterInput = <HTMLInputElement | null>document.getElementById('cdvFilesFilter');
@@ -1927,7 +1947,7 @@ function makeCdvFileViewInteractive(view: GitGraphView) {
 
 
 
-	addListenerToClass('fileTreeFolder', 'click', (e) => {
+	addCdvDelegatedListener('click', 'fileTreeFolder', (e) => {
 
 		let expandedCommit = view.expandedCommit;
 
@@ -1994,7 +2014,7 @@ function makeCdvFileViewInteractive(view: GitGraphView) {
 
 
 
-	addListenerToClass('fileTreeFile', 'click', (e) => {
+	addCdvDelegatedListener('click', 'fileTreeFile', (e) => {
 
 		const expandedCommit = view.expandedCommit;
 
@@ -2012,7 +2032,7 @@ function makeCdvFileViewInteractive(view: GitGraphView) {
 
 
 
-	addListenerToClass('copyGitFile', 'click', (e) => {
+	addCdvDelegatedListener('click', 'copyGitFile', (e) => {
 
 		const expandedCommit = view.expandedCommit;
 
@@ -2028,7 +2048,7 @@ function makeCdvFileViewInteractive(view: GitGraphView) {
 
 
 
-	addListenerToClass('viewGitFileAtRevision', 'click', (e) => {
+	addCdvDelegatedListener('click', 'viewGitFileAtRevision', (e) => {
 
 		const expandedCommit = view.expandedCommit;
 
@@ -2044,7 +2064,7 @@ function makeCdvFileViewInteractive(view: GitGraphView) {
 
 
 
-	addListenerToClass('openGitFile', 'click', (e) => {
+	addCdvDelegatedListener('click', 'openGitFile', (e) => {
 
 		const expandedCommit = view.expandedCommit;
 
@@ -2060,7 +2080,7 @@ function makeCdvFileViewInteractive(view: GitGraphView) {
 
 
 
-	addListenerToClass('fileTreeFileRecord', 'contextmenu', (e: Event) => {
+	addCdvDelegatedListener('contextmenu', 'fileTreeFileRecord', (e: Event) => {
 
 		handledEvent(e);
 
