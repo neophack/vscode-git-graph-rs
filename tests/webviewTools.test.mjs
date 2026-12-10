@@ -277,3 +277,74 @@ describe('the Worktrees overlay tooltips', () => {
 	// test above ("pops the shared tooltip when the mouse enters a cell"); here only the badge
 	// wiring needs proving, which the test above does.
 });
+
+describe('the Worktrees overlay actions', () => {
+	/** Boot the view and render the Worktrees overlay over a main, a plain, a locked and a detached worktree. */
+	async function bootWithWorktrees(currentWindowPaths) {
+		const h = await bootView(5);
+		click(h, h.document.getElementById('settingsBtn'));
+		click(h, h.document.getElementById('openWorktreeDialog'));
+		const worktree = (path, i, extra) => Object.assign({ path, hash: 'c000' + i + 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', branch: 'feature', detached: false, locked: false, prunable: false, isMain: false }, extra);
+		h.dispatch({
+			command: 'worktreeList',
+			worktrees: [
+				worktree('/repo', 0, { branch: 'main', isMain: true }),
+				worktree('/repo-wt', 1),
+				worktree('/repo-locked', 2, { locked: true }),
+				worktree('/repo-detached', 3, { branch: null, detached: true })
+			],
+			currentWindowPaths
+		});
+		return h;
+	}
+
+	const row = (h, path) => h.document.querySelector('.worktreeRow[data-path="' + path + '"]');
+	const actionsOf = (h, path) => Array.from(row(h, path).querySelectorAll('.worktreeNodeActions > *')).map((btn) => btn.classList.item(1));
+
+	it('lays every row out like a Submodule one: a folder icon, the path over a branch icon and commit chip, and one bar of SVG icon buttons', async () => {
+		const h = await bootWithWorktrees(['/repo']);
+		const rows = Array.from(h.document.querySelectorAll('#worktreeContent .worktreeRow'));
+		assert.equal(rows.length, 4, 'the rows rendered');
+		for (const r of rows) {
+			assert.ok(r.querySelector('.worktreeFolderIcon svg') !== null, r.getAttribute('data-path') + ' has the folder icon');
+			assert.equal(r.querySelector('.worktreeNodePath').textContent, r.getAttribute('data-path'), 'the path is the row title');
+			assert.ok(r.querySelector('.worktreeNodeMeta .worktreeCommitHash') !== null, 'the commit chip');
+			for (const btn of r.querySelectorAll('.worktreeNodeActions > *')) {
+				assert.ok(btn.classList.contains('worktreeActionBtn'), btn.className + ' is an icon button');
+				assert.ok(btn.querySelector('svg') !== null, btn.className + ' is an SVG icon, not an emoji');
+			}
+		}
+		// The main worktree can be neither locked nor removed; a locked one offers Unlock instead of Lock
+		assert.deepEqual(actionsOf(h, '/repo'), ['worktreeCopyBtn']);
+		assert.deepEqual(actionsOf(h, '/repo-wt'), ['worktreeOpenBtn', 'worktreeCopyBtn', 'worktreeLockBtn', 'worktreeRemoveBtn']);
+		assert.deepEqual(actionsOf(h, '/repo-locked'), ['worktreeOpenBtn', 'worktreeCopyBtn', 'worktreeUnlockBtn', 'worktreeRemoveBtn']);
+		assert.deepEqual(actionsOf(h, '/repo-detached'), ['worktreeOpenBtn', 'worktreeCopyBtn', 'worktreeLockBtn', 'worktreeRemoveBtn']);
+	});
+
+	it('shows the branch with its icon, and a detached HEAD without one', async () => {
+		const h = await bootWithWorktrees([]);
+		assert.ok(row(h, '/repo-wt').querySelector('.worktreeBranchName svg') !== null, 'a branch carries the branch icon');
+		assert.equal(row(h, '/repo-wt').querySelector('.worktreeBranchName').textContent, 'feature');
+		const detached = row(h, '/repo-detached').querySelector('.worktreeNodeMeta');
+		assert.equal(detached.querySelector('.worktreeBranchName'), null, 'a detached HEAD has no branch icon');
+		assert.ok(detached.querySelector('i') !== null, 'a detached HEAD is labelled as such');
+	});
+
+	it('offers "open in new window" for every worktree except the one the window itself shows', async () => {
+		const h = await bootWithWorktrees(['/repo-locked']);
+		assert.deepEqual(actionsOf(h, '/repo'), ['worktreeOpenBtn', 'worktreeCopyBtn']);
+		assert.deepEqual(actionsOf(h, '/repo-locked'), ['worktreeCopyBtn', 'worktreeUnlockBtn', 'worktreeRemoveBtn']);
+
+		// A host that does not report the window's worktrees keeps the action everywhere
+		const legacy = await bootWithWorktrees(undefined);
+		assert.deepEqual(actionsOf(legacy, '/repo'), ['worktreeOpenBtn', 'worktreeCopyBtn']);
+	});
+
+	it('posts worktreeOpen for the worktree whose open button was clicked', async () => {
+		const h = await bootWithWorktrees(['/repo']);
+		const requests = spyOnRequests(h);
+		click(h, row(h, '/repo-wt').querySelector('.worktreeOpenBtn'));
+		assert.deepEqual(requests.map((m) => m.command), ['worktreeOpen']);
+		assert.equal(requests[0].path, '/repo-wt');
+	});
+});

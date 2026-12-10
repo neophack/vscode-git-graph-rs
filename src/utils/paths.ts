@@ -51,6 +51,24 @@ export function isPathInWorkspace(path: string) {
 }
 
 /**
+ * Check whether a normalised path is the one folder the current Visual Studio Code window has open
+ * (a folder window, not a `.code-workspace` or multi-root one). Unlike `isPathInWorkspace`, a
+ * workspace folder that merely contains the path doesn't count: VS Code still gives such a path a
+ * window of its own.
+ * @param path The normalised path to check.
+ * @returns TRUE => The path is the window's own folder, FALSE => It isn't.
+ */
+export function isWindowFolder(path: string) {
+	const workspaceFolders = vscode.workspace.workspaceFolders;
+	// Only a window opened on exactly this folder is "the window showing it": a workspace holding
+	// it as one of several roots, or through a .code-workspace file, is not reused for it
+	if (vscode.workspace.workspaceFile !== undefined || workspaceFolders === undefined || workspaceFolders.length !== 1) return false;
+	const folderPath = getPathFromUri(workspaceFolders[0].uri);
+	// Windows paths are case-insensitive, and the drive letter's case differs between Git and VS Code
+	return process.platform === 'win32' ? folderPath.toLowerCase() === path.toLowerCase() : folderPath === path;
+}
+
+/**
  * Get the normalised canonical absolute path (i.e. resolves symlinks in `path`).
  * @param path The path.
  * @param native Use the native realpath.

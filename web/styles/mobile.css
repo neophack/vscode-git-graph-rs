@@ -1470,8 +1470,13 @@ body.mobileMode #conflictBanner .roundedBtn{
 	font-size:14px;
 	font-weight:600;
 }
-body.mobileMode .reflogRow, body.mobileMode .worktreeTable tr{
+body.mobileMode .reflogRow{
 	height:var(--m-target);
+}
+/* A worktree row is two lines tall (path over branch): keep it at least a touch target */
+body.mobileMode .worktreeRow{
+	min-height:var(--m-target);
+	box-sizing:border-box;
 }
 
 /* No pointer to hover with: the tooltips get out of the way */

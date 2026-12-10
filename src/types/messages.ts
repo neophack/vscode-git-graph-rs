@@ -548,6 +548,13 @@ export interface ResponseWorktreeList extends BaseMessage {
 	readonly command: 'worktreeList';
 	readonly repo: string;
 	readonly worktrees: ReadonlyArray<GitWorktree>;
+	/**
+	 * The listed worktrees that are the folder of the window showing this view (as reported in
+	 * `worktrees[].path`). VS Code focuses the window already showing a folder instead of opening a
+	 * second one for it, so the view offers no "open in new window" action for these. Omitted when
+	 * there are none.
+	 */
+	readonly currentWindowPaths?: ReadonlyArray<string>;
 }
 
 export interface RequestWorktreeAdd extends RepoRequest {

@@ -165,7 +165,7 @@ window.__respond = async function () {
 					{ path: 'C:\\\\repo', hash: state.head, branch: 'main', detached: false, locked: false, prunable: false, isMain: true },
 					{ path: 'C:\\\\repo-wt', hash: ${JSON.stringify(h('c', 40))}, branch: 'feature-x', detached: false, locked: false, prunable: false, isMain: false },
 					{ path: 'C:\\\\repo-detached', hash: ${JSON.stringify(h('c', 80))}, branch: null, detached: true, locked: true, prunable: false, isMain: false }
-				] });
+				], currentWindowPaths: ['C:\\\\repo'] /* like the real host: the main worktree is the window's folder */ });
 			} else if (message.command === 'commitDetails') {
 				/* Answering this is what actually OPENS the Commit Details View, which switches the
 				 * table out of windowed rendering (canVirtualize is false while it is open) - the

@@ -11,6 +11,8 @@ class WorktreeDialog {
 	private readonly contentElem: HTMLElement;
 	private isOpen: boolean = false;
 	private worktrees: ReadonlyArray<GG.GitWorktree> = [];
+	/** The listed worktrees that are the folder of the window showing this view (see renderWorktree). */
+	private currentWindowPaths: ReadonlyArray<string> = [];
 
 	constructor(view: GitGraphView) {
 		this.view = view;
@@ -72,6 +74,7 @@ class WorktreeDialog {
 		// is accepted, like the conflict banner treats its omitted fields.
 		if (!this.isOpen || (msg.repo !== undefined && msg.repo !== this.view.currentRepo)) return;
 		this.worktrees = msg.worktrees;
+		this.currentWindowPaths = msg.currentWindowPaths ?? [];
 		this.render();
 	}
 
@@ -80,25 +83,11 @@ class WorktreeDialog {
 		if (this.worktrees.length === 0) {
 			html = '<div class="worktreeEmpty">' + escapeHtml(strings.worktreeNoneFound) + '</div>';
 		} else {
-			html = '<table class="worktreeTable"><tbody>';
+			html = '<div class="worktreeList">';
 			for (const worktree of this.worktrees) {
-				const badges = (worktree.isMain ? ' <span class="worktreeBadge worktreeBadgeMain">' + escapeHtml(strings.worktreeMainBadge) + '</span>' : '')
-					+ (worktree.locked ? ' <span class="worktreeBadge worktreeBadgeLocked">' + escapeHtml(strings.worktreeLocked) + '</span>' : '')
-					+ (worktree.prunable ? ' <span ' + helpTooltipAttrs(strings.worktreePrunableInfo, 'worktreeBadge worktreeBadgePrunable') + '>' + escapeHtml(strings.worktreePrunable) + '</span>' : '');
-				const lockBtn = worktree.isMain ? '' : (worktree.locked
-					? '<span ' + helpTooltipAttrs(strings.worktreeUnlockTitle, 'worktreeUnlockBtn') + ' role="button" tabindex="0">🔓</span>'
-					: '<span ' + helpTooltipAttrs(strings.worktreeLockTitle, 'worktreeLockBtn') + ' role="button" tabindex="0">🔒</span>');
-				html += '<tr class="worktreeRow" data-path="' + escapeHtml(worktree.path) + '">'
-					+ '<td class="worktreePathCol">' + escapeHtml(worktree.path) + badges + '</td>'
-					+ '<td class="worktreeBranchCol">' + (worktree.branch !== null ? escapeHtml(worktree.branch) : '<i>' + escapeHtml(strings.worktreeDetached) + ' (' + abbrevCommit(worktree.hash) + ')</i>') + '</td>'
-					+ '<td class="worktreeActionsCol">'
-					+ '<span ' + helpTooltipAttrs(strings.worktreeOpenTitle, 'worktreeOpenBtn') + ' role="button" tabindex="0">' + SVG_ICONS.openFile + '</span>'
-					+ '<span ' + helpTooltipAttrs(strings.worktreeCopyPathTitle, 'worktreeCopyBtn') + ' role="button" tabindex="0">' + SVG_ICONS.copy + '</span>'
-					+ lockBtn
-					+ (worktree.isMain ? '' : '<span ' + helpTooltipAttrs(strings.worktreeRemoveTitle, 'worktreeRemoveBtn') + ' role="button">' + SVG_ICONS.trash + '</span>')
-					+ '</td></tr>';
+				html += this.renderWorktree(worktree);
 			}
-			html += '</tbody></table>';
+			html += '</div>';
 		}
 		html += '<div id="worktreeAddBtn" class="roundedBtn" role="button" tabindex="0">' + escapeHtml(strings.worktreeAddTitle) + '</div>'
 			+ '<div id="worktreePruneBtn" class="roundedBtn" role="button" tabindex="0">' + escapeHtml(strings.worktreePruneTitle) + '</div>';
@@ -149,6 +138,42 @@ class WorktreeDialog {
 				runAction({ command: 'worktreePrune', repo: this.view.currentRepo }, strings.worktreePruneTitle);
 			}, null);
 		});
+	}
+
+	/**
+	 * Render one worktree with the same row anatomy as the Submodule Widget's nodes: a folder icon,
+	 * the path with its badges above the branch and commit, and a bar of icon buttons on the right.
+	 */
+	private renderWorktree(worktree: GG.GitWorktree): string {
+		const badges = (worktree.isMain ? '<span class="worktreeBadge worktreeBadgeMain">' + escapeHtml(strings.worktreeMainBadge) + '</span>' : '')
+			+ (worktree.locked ? '<span class="worktreeBadge worktreeBadgeLocked">' + escapeHtml(strings.worktreeLocked) + '</span>' : '')
+			+ (worktree.prunable ? '<span ' + helpTooltipAttrs(strings.worktreePrunableInfo, 'worktreeBadge worktreeBadgePrunable') + '>' + escapeHtml(strings.worktreePrunable) + '</span>' : '');
+		// VS Code only focuses the window already showing a folder: it never opens a second one for
+		// it, so the worktree this window has open has no "open in new window" action to offer
+		const openBtn = this.currentWindowPaths.includes(worktree.path) ? ''
+			: '<span ' + helpTooltipAttrs(strings.worktreeOpenTitle, 'worktreeActionBtn worktreeOpenBtn') + ' role="button">' + SVG_ICONS.openFile + '</span>';
+		const lockBtn = worktree.isMain ? '' : (worktree.locked
+			? '<span ' + helpTooltipAttrs(strings.worktreeUnlockTitle, 'worktreeActionBtn worktreeUnlockBtn') + ' role="button">' + SVG_ICONS.unlock + '</span>'
+			: '<span ' + helpTooltipAttrs(strings.worktreeLockTitle, 'worktreeActionBtn worktreeLockBtn') + ' role="button">' + SVG_ICONS.lock + '</span>');
+		const branchText = worktree.branch !== null
+			? '<span class="worktreeBranchName">' + SVG_ICONS.branch + escapeHtml(worktree.branch) + '</span>'
+			: '<i>' + escapeHtml(strings.worktreeDetached) + '</i>';
+		return '<div class="worktreeRow" data-path="' + escapeHtml(worktree.path) + '">'
+			+ '<span class="worktreeFolderIcon">' + SVG_ICONS.closedFolder + '</span>'
+			+ '<div class="worktreeNodeMain">'
+			+ '<div class="worktreeNodeHeader">'
+			+ '<span class="worktreeNodePath" title="' + escapeHtml(worktree.path) + '">' + escapeHtml(worktree.path) + '</span>'
+			+ badges
+			+ '</div>'
+			+ '<div class="worktreeNodeMeta">' + branchText + '<span class="worktreeCommitHash" title="' + escapeHtml(worktree.hash) + '">' + abbrevCommit(worktree.hash) + '</span></div>'
+			+ '</div>'
+			+ '<div class="worktreeNodeActions">'
+			+ openBtn
+			+ '<span ' + helpTooltipAttrs(strings.worktreeCopyPathTitle, 'worktreeActionBtn worktreeCopyBtn') + ' role="button">' + SVG_ICONS.copy + '</span>'
+			+ lockBtn
+			+ (worktree.isMain ? '' : '<span ' + helpTooltipAttrs(strings.worktreeRemoveTitle, 'worktreeActionBtn worktreeRemoveBtn') + ' role="button">' + SVG_ICONS.trash + '</span>')
+			+ '</div>'
+			+ '</div>';
 	}
 
 	private addWorktreeAction() {

@@ -63,6 +63,7 @@ import {
 } from './utils/actions';
 import { encodeJsonForInlineScript, getNonce } from './utils/format';
 import { unableToFindGitMsg } from './utils/findGit';
+import { getPathFromStr, isWindowFolder } from './utils/paths';
 import { Disposable, toDisposable } from './utils/disposable';
 
 /**
@@ -1040,13 +1041,18 @@ export class GitGraphView extends Disposable {
 				this.sendMessage({ command: 'repoStatistics', repo: msg.repo, authors: authors, activity: activity });
 				break;
 			}
-			case 'worktreeList':
+			case 'worktreeList': {
+				const worktrees = await this.dataSource.getWorktrees(msg.repo);
 				this.sendMessage({
 					command: 'worktreeList',
 					repo: msg.repo,
-					worktrees: await this.dataSource.getWorktrees(msg.repo)
+					worktrees: worktrees,
+					// VS Code only ever focuses the window already showing a folder - it never opens a
+					// second one for it, so the view offers no "open in new window" action for these
+					currentWindowPaths: worktrees.filter((worktree) => isWindowFolder(getPathFromStr(worktree.path))).map((worktree) => worktree.path)
 				});
 				break;
+			}
 			case 'worktreeAdd':
 				this.sendMessage({
 					command: 'worktreeAdd',

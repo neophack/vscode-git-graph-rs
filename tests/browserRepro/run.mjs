@@ -423,6 +423,53 @@ const handleCounts = await page.evaluate(() => Array.from(document.querySelector
 check(handleCounts.length > 0 && handleCounts.every((n, i) => n === (i === 0 || i === handleCounts.length - 1 ? 1 : 2)), 'resize handles: exactly one pair per header cell after all re-renders', handleCounts);
 
 
+/* ---------------- the Worktrees overlay: its rows share the Submodule overlay's icon layout (a
+   folder icon, a branch icon and commit chip, and ONE horizontal bar of 22px icon buttons - the
+   old 24px actions cell stacked them one per line), and the worktree open in this window offers no
+   "open in new window" action: VS Code would only focus this window instead of opening another. ---------------- */
+{
+	await load('');
+	/* the harness' own debug buttons sit top-right, over the overlay's corner */
+	await page.evaluate(() => { document.getElementById('testControls').style.display = 'none'; });
+	await page.evaluate(() => { document.getElementById('settingsBtn').click(); document.getElementById('openWorktreeDialog').click(); });
+	await page.waitForSelector('#worktreeWidget.active .worktreeRow', { visible: true });
+	await new Promise((r) => setTimeout(r, 600)); // the slide-in transition
+	const worktrees = await page.evaluate(() => {
+		const rect = (el) => { const b = el.getBoundingClientRect(); return { x: Math.round(b.left), y: Math.round(b.top), w: Math.round(b.width), h: Math.round(b.height) }; };
+		return Array.from(document.querySelectorAll('#worktreeContent .worktreeRow')).map((row) => {
+			const btns = Array.from(row.querySelectorAll('.worktreeNodeActions > *'));
+			return {
+				path: row.getAttribute('data-path'), row: rect(row),
+				folderIcon: row.querySelector('.worktreeFolderIcon svg') !== null,
+				branchIcon: row.querySelector('.worktreeBranchName svg') !== null,
+				detached: row.querySelector('.worktreeNodeMeta > i') !== null,
+				hash: row.querySelector('.worktreeCommitHash') !== null,
+				btns: btns.map((b) => ({ cls: b.classList.item(1), cursor: getComputedStyle(b).cursor, svg: b.querySelector('svg') !== null, ...rect(b) }))
+			};
+		});
+	});
+	const names = worktrees.map((w) => w.btns.map((b) => b.cls).join(','));
+	check(worktrees.length === 3 && worktrees.every((w) => w.folderIcon && w.hash && w.btns.length > 0), 'worktrees: three rows, each with the folder icon, commit chip and actions', worktrees.map((w) => w.path));
+	check(worktrees.every((w) => w.row.h <= 50), 'worktrees: the rows stay two lines tall (no vertical icon stack)', worktrees.map((w) => w.row.h));
+	check(worktrees.every((w) => w.btns.every((b) => b.cls !== undefined && b.cursor === 'pointer' && b.svg && b.w === 22 && b.h === 22 && b.y === w.btns[0].y)
+		&& w.btns.every((b, i) => i === 0 || b.x >= w.btns[i - 1].x + w.btns[i - 1].w)), 'worktrees: the actions are one horizontal bar of 22px pointer buttons', worktrees.map((w) => w.btns));
+	check(worktrees[0].branchIcon && !worktrees[0].detached && worktrees[1].branchIcon && !worktrees[1].detached && !worktrees[2].branchIcon && worktrees[2].detached,
+		'worktrees: a branch icon for a branch, a Detached label for a detached HEAD', worktrees.map((w) => [w.branchIcon, w.detached]));
+	check(names[0] === 'worktreeCopyBtn' && names[1] === 'worktreeOpenBtn,worktreeCopyBtn,worktreeLockBtn,worktreeRemoveBtn' && names[2] === 'worktreeOpenBtn,worktreeCopyBtn,worktreeUnlockBtn,worktreeRemoveBtn',
+		'worktrees: no open-in-new-window action for the window\'s own worktree; lock / unlock per state; no lock or remove for the main worktree', names);
+	/* a real click on a linked worktree's open button posts the request for that worktree */
+	await page.evaluate(() => {
+		window.__sentLog = [];
+		const api = window.VSCODE_API, post = api.postMessage;
+		api.postMessage = (m) => { window.__sentLog.push(m); return post(m); };
+	});
+	const target = worktrees[1].btns.find((b) => b.cls === 'worktreeOpenBtn');
+	await page.mouse.click(target.x + target.w / 2, target.y + target.h / 2);
+	const posted = await page.evaluate(() => window.__sentLog.map((m) => m.command + (m.path !== undefined ? ' ' + m.path : '')));
+	check(JSON.stringify(posted) === JSON.stringify(['worktreeOpen C:\\repo-wt']), 'worktrees: clicking Open on a linked worktree posts worktreeOpen for its path', posted);
+}
+
+
 /* ---------------- the mobile layout (?cfg=mobile, viewport below 600px): the app bar keeps only
  * Find / Refresh / ⋯, and the ⋯ action sheet's items sit on a solid card. Two pinned regressions:
  * (1) main.css's "#controls.fetchSupported #fetchBtn" (two ids) out-ranked the mobile one-id hide
@@ -482,6 +529,22 @@ check(handleCounts.length > 0 && handleCounts.every((n, i) => n === (i === 0 || 
 	});
 	check(panels.settings.active === true && panels.settings.top === '0px' && panels.settings.vis === 'visible', 'mobile: the Settings panel opens on screen (no frozen transition)', panels.settings);
 	check(panels.find.top === '0px' && panels.find.vis === 'visible', 'mobile: the Find bar opens over the app bar', panels.find);
+	/* the Worktrees overlay on a phone: its rows are at least a touch target tall, and the icon bar
+	   stays inside the screen (a horizontal bar cannot wrap the way the old stacked cell did) */
+	const worktreeRows = await page.evaluate(async () => {
+		document.getElementById('settingsBtn').click();
+		for (let i = 0; i < 40 && document.getElementById('openWorktreeDialog') === null; i++) await new Promise((r) => setTimeout(r, 100));
+		document.getElementById('openWorktreeDialog').click();
+		for (let i = 0; i < 40 && document.querySelector('#worktreeWidget .worktreeRow') === null; i++) await new Promise((r) => setTimeout(r, 100));
+		const rows = Array.from(document.querySelectorAll('#worktreeWidget .worktreeRow'));
+		const bar = document.querySelector('#worktreeWidget .worktreeNodeActions');
+		const res = { rows: rows.length, heights: rows.map((r) => Math.round(r.getBoundingClientRect().height)),
+			barRight: bar === null ? null : Math.round(bar.getBoundingClientRect().right), width: window.innerWidth };
+		document.getElementById('worktreeClose').click();
+		return res;
+	});
+	check(worktreeRows.rows === 3 && worktreeRows.heights.every((h) => h >= 44) && worktreeRows.barRight !== null && worktreeRows.barRight <= worktreeRows.width,
+		'mobile: the Worktrees rows are touch targets and the icon bar fits the screen', worktreeRows);
 	/* the ⋯ sheet carries the author filter (the app bar has no author dropdown on a phone) */
 	const authorEntry = await page.evaluate(() => {
 		document.getElementById('mobileMoreBtn').click();
