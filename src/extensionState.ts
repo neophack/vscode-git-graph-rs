@@ -9,6 +9,7 @@ import { getPathFromStr } from './utils/paths';
 import { Disposable } from './utils/disposable';
 import { GgEvent } from './utils/event';
 
+const AUTO_REFRESH_PROMPT_SHOWN = 'autoRefreshPromptShown';
 const AVATAR_STORAGE_FOLDER = '/avatars';
 const AVATAR_CACHE = 'avatarCache';
 const CODE_REVIEWS = 'codeReviews';
@@ -282,6 +283,28 @@ export class ExtensionState extends Disposable {
 	 */
 	private setLastKnownGitPath(path: string) {
 		this.updateGlobalState(LAST_KNOWN_GIT_PATH, path);
+	}
+
+
+	/* Auto Refresh Prompt */
+
+	/**
+	 * Get whether the first-use prompt for the `git-graph-rs.repository.autoRefresh` setting has
+	 * already been shown on this installation (the prompt runs once per installation, not once
+	 * per window).
+	 * @returns TRUE => the prompt was shown (or made unnecessary) before, FALSE => not yet.
+	 */
+	public getAutoRefreshPromptShown() {
+		return this.globalState.get<boolean>(AUTO_REFRESH_PROMPT_SHOWN, false);
+	}
+
+	/**
+	 * Record that the first-use prompt for the `git-graph-rs.repository.autoRefresh` setting was
+	 * shown — or was unnecessary because the user had already written the setting — so it is
+	 * never shown again.
+	 */
+	public setAutoRefreshPromptShown() {
+		this.updateGlobalState(AUTO_REFRESH_PROMPT_SHOWN, true);
 	}
 
 

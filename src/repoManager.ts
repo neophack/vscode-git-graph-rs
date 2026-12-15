@@ -40,7 +40,8 @@ export class RepoManager extends Disposable {
 	private readonly pinsWriteInFlight: Map<string, number> = new Map(); // per-repo refcount of pin writes currently being persisted to the External Configuration File
 
 	private readonly folderWatchers: { [workspace: string]: vscode.FileSystemWatcher } = {};
-	private readonly configWatcher: vscode.FileSystemWatcher;
+	/** NULL while `git-graph-rs.repository.autoRefresh` is disabled (no watcher is kept alive then). */
+	private configWatcher: vscode.FileSystemWatcher | null = null;
 
 	private readonly repoEventEmitter: EventEmitter<RepoChangeEvent>;
 
@@ -71,9 +72,7 @@ export class RepoManager extends Disposable {
 		this.ignoredRepos = extensionState.getIgnoredRepos().map((repo) => getPathFromStr(repo)).filter((repo, i, repos) => repos.indexOf(repo) === i);
 		this.maxDepthOfRepoSearch = getConfig().maxDepthOfRepoSearch;
 
-		this.configWatcher = vscode.workspace.createFileSystemWatcher('**/.vscode/git-graph-rs.json');
-		this.configWatcher.onDidCreate(this.onConfigWatcherCreateOrChange.bind(this));
-		this.configWatcher.onDidChange(this.onConfigWatcherCreateOrChange.bind(this));
+		this.startWatchingConfigFiles();
 
 		this.repoEventEmitter = new EventEmitter<RepoChangeEvent>();
 
@@ -114,18 +113,17 @@ export class RepoManager extends Disposable {
 				}
 			}),
 
-			// Monitor changes to the maxDepthOfRepoSearch Extension Setting, and trigger a new search if needed
+			// Monitor changes to the Extension Settings the RepoManager applies live
 			onDidChangeConfiguration((event) => {
 				if (event.affectsConfiguration('git-graph-rs.maxDepthOfRepoSearch')) {
 					this.maxDepthOfRepoSearchChanged();
+				} else if (event.affectsConfiguration('git-graph-rs.repository.autoRefresh')) {
+					this.autoRefreshChanged();
 				}
 			}),
 
 			// Dispose the Repository Event Emitter when disposed
 			this.repoEventEmitter,
-
-			// Dispose the configWatcher
-			this.configWatcher,
 
 			// Dispose the onWatcherCreateQueue
 			this.onWatcherCreateQueue,
@@ -136,12 +134,13 @@ export class RepoManager extends Disposable {
 			// Dispose the checkRepoConfigQueue,
 			this.checkRepoConfigQueue,
 
-			// Stop watching folders when disposed
+			// Stop watching the workspace folders and the External Configuration Files when disposed
 			toDisposable(() => {
 				const folders = Object.keys(this.folderWatchers);
 				for (let i = 0; i < folders.length; i++) {
 					this.stopWatchingFolder(folders[i]);
 				}
+				this.stopWatchingConfigFiles();
 			})
 		);
 	}
@@ -163,6 +162,27 @@ export class RepoManager extends Disposable {
 			this.searchWorkspaceForRepos();
 		} else {
 			this.maxDepthOfRepoSearch = newDepth;
+		}
+	}
+
+	/**
+	 * Apply the new value of `git-graph-rs.repository.autoRefresh` to the RepoManager: with it
+	 * disabled the workspace folders are no longer watched for repositories being added or
+	 * removed (discovery falls back to the startup scan, the one-time scan of an added folder,
+	 * and the Add Repository command), and the repositories' External Configuration Files are no
+	 * longer watched (they are read on activation and when a repository is added); with it
+	 * enabled both watchings are restarted, and the start methods skip what is already watched.
+	 */
+	private autoRefreshChanged() {
+		if (getConfig().autoRefresh) {
+			this.startWatchingFolders();
+			this.startWatchingConfigFiles();
+		} else {
+			const folders = Object.keys(this.folderWatchers);
+			for (let i = 0; i < folders.length; i++) {
+				this.stopWatchingFolder(folders[i]);
+			}
+			this.stopWatchingConfigFiles();
 		}
 	}
 
@@ -626,6 +646,10 @@ export class RepoManager extends Disposable {
 		// entry would orphan the previous watcher, whose handlers keep firing for the rest of
 		// the session — every event in the folder processed twice.
 		if (this.folderWatchers[path] !== undefined) return;
+		// The `git-graph-rs.repository.autoRefresh` opt-out: with it disabled the workspace
+		// folders are not watched at all — repositories are discovered on activation, when a
+		// folder is added (the one-time scan), or via the Add Repository command.
+		if (!getConfig().autoRefresh) return;
 		const watcher = vscode.workspace.createFileSystemWatcher(path + '/**');
 		watcher.onDidCreate(this.onWatcherCreate.bind(this));
 		watcher.onDidChange(this.onWatcherChange.bind(this));
@@ -761,6 +785,30 @@ export class RepoManager extends Disposable {
 			}
 		} catch (_) { }
 		return changes;
+	}
+
+	/**
+	 * Start watching for External Configuration Files being created or modified - the event
+	 * imports their pins and offers a newer export for import - unless
+	 * `git-graph-rs.repository.autoRefresh` is disabled: that watching is part of the automatic
+	 * detection of repository changes the setting turns off, so the files are then only read on
+	 * activation and when a repository is added. A watcher that already exists is kept.
+	 */
+	private startWatchingConfigFiles() {
+		if (this.configWatcher !== null || !getConfig().autoRefresh) return;
+		this.configWatcher = vscode.workspace.createFileSystemWatcher('**/.vscode/git-graph-rs.json');
+		this.configWatcher.onDidCreate(this.onConfigWatcherCreateOrChange.bind(this));
+		this.configWatcher.onDidChange(this.onConfigWatcherCreateOrChange.bind(this));
+	}
+
+	/**
+	 * Stop watching for External Configuration Files.
+	 */
+	private stopWatchingConfigFiles() {
+		if (this.configWatcher !== null) {
+			this.configWatcher.dispose();
+			this.configWatcher = null;
+		}
 	}
 
 	/**

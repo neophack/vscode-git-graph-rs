@@ -55,6 +55,7 @@ export interface BackendReport {
 }
 
 export interface GitGraphViewConfig {
+	readonly autoRefresh: boolean;
 	readonly commitAuthors: ReadonlyArray<CommitAuthor>;
 	readonly commitDetailsView: CommitDetailsViewConfig;
 	readonly commitOrdering: CommitOrdering;

@@ -22,6 +22,9 @@ const EN = {
 	/* Start-up notices */
 	noEngineForPlatform: 'Git Graph RS: no native engine is available for this system ({0}), so it runs over the git CLI instead (full functionality, original-extension read speed).',
 	noGitRunsOnEngine: 'Git Graph RS: no Git executable was found, so it runs on the Rust engine (viewing, comparing and searching all work; write operations need Git installed).',
+	autoRefreshPromptMessage: 'Git Graph can watch your repositories with file system watchers and automatically refresh the view when they change. Enable automatic refresh? (You can change this later in the settings: "Automatically refresh on repository changes")',
+	autoRefreshPromptEnable: 'Enable automatic refresh',
+	autoRefreshPromptDisable: 'Manual refresh only',
 
 	/* Command palette / quick picks & notifications */
 	automationTestRunning: 'Running the automation test suite — the Git Graph view drives itself; the report opens when it finishes.',
@@ -259,6 +262,9 @@ const ZH_CN: Record<MessageKey, string> = {
 	/* 启动提示 */
 	noEngineForPlatform: 'Git Graph RS：当前系统（{0}）没有原生引擎，将通过 git 命令行运行（功能完整，读操作为原版速度）。',
 	noGitRunsOnEngine: 'Git Graph RS：未找到 Git，将通过 Rust 引擎运行（查看、比较、搜索等全部可用；写入类操作需要安装 Git）。',
+	autoRefreshPromptMessage: 'Git Graph 可以通过文件系统监听器监视仓库变更并自动刷新视图。要启用自动刷新吗？（之后可在设置中更改：“仓库变更时自动刷新”）',
+	autoRefreshPromptEnable: '启用自动刷新',
+	autoRefreshPromptDisable: '仅手动刷新',
 
 	/* 命令面板 / 快速选择与通知 */
 	automationTestRunning: '正在运行自动化测试套件 —— Git Graph 视图将自行驱动所有操作，完成后自动打开报告。',

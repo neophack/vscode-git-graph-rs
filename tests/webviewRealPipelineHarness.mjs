@@ -71,9 +71,21 @@ let afterDeliver = null;
 export function setAfterDeliver(fn) { afterDeliver = fn; }
 
 function disposable() { return { dispose: () => {} }; }
+/* Setting values (relative to git-graph-rs) a test wants the booted extension to read. */
+const configurationValues = new Map();
+/** Make the booted extension read the setting `key` as `value`: call before bootRealView. */
+export function setConfigurationValue(key, value) { configurationValues.set(key, value); }
+/** Drop every setConfigurationValue of the test (an after-hook should always call it). */
+export function clearConfigurationValues() { configurationValues.clear(); }
 class FakeConfiguration {
-	get(_key, defaultValue) { return defaultValue; }
-	has() { return false; }
+	get(key, defaultValue) { return configurationValues.has(key) ? configurationValues.get(key) : defaultValue; }
+	has(key) { return configurationValues.has(key); }
+	// The GitGraphView constructor's autoRefresh first-use prompt (issue #25) calls inspect():
+	// a missing method throws inside the constructor, and a throw during bootRealView never
+	// tears the harness down — the four real-pipeline test files then hang forever instead of
+	// failing. `undefined` = the setting was never written, so the prompt asks (and the
+	// window stub's showInformationMessage dismisses it) once per boot.
+	inspect() { return undefined; }
 	update() { return Promise.resolve(); }
 }
 
@@ -128,6 +140,11 @@ export function fireRepoFileEvent(kind, absolutePath) {
 		if (watcher.__disposed) continue;
 		for (const handler of watcher.__handlers[kind]) handler(uri);
 	}
+}
+
+/** The FileSystemWatchers the extension has created and not disposed: what the editor is watching. */
+export function liveFileWatchers() {
+	return fileWatchers.filter((watcher) => !watcher.__disposed);
 }
 
 /** Flip the graph panel's visibility the way switching editor tabs does, notifying the extension. */

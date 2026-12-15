@@ -35,6 +35,7 @@ import { hasEngineForPlatform } from './backend/addon';
 import { BinaryCompareView } from './binaryCompareView';
 import { getConfig } from './config';
 import { CommitComparisonView } from './comparisonView';
+import { promptAutoRefreshOnFirstUse } from './autoRefreshPrompt';
 import { DataSource, GitCommitData, GitCommitDetailsData, GitConfigKey } from './dataSource';
 import { ExtensionState } from './extensionState';
 import { buildFetchRefspecs, changeShard, filterChangeStates, GERRIT_FETCH_WINDOW_FACTOR, limitChanges, limitChangeStates, nextGerritSampleWindow, parseChangeRef, selectDisplayedChangeStates } from './gerrit';
@@ -197,6 +198,9 @@ const WRITABLE_GLOBAL_SETTINGS: { readonly [setting: string]: (value: any) => bo
 
 	/* Review Integration */
 	'pullRequests.enabled': isBoolean,
+
+	/* Repository Watching */
+	'repository.autoRefresh': isBoolean,
 
 	/* Logging */
 	'enableLog': isBoolean
@@ -661,7 +665,13 @@ export class GitGraphView extends Disposable {
 							// commit cache serves them without rescanning when nothing changed while
 							// the view was hidden, and freshly - the watcher or the background poll
 							// below invalidated the cache - when something did.
-							this.sendMessage({ command: 'refresh' });
+							// With `repository.autoRefresh` disabled the shown page is left as it was:
+							// nothing invalidates the commit cache without the watcher and the poll,
+							// so the soft refresh would redraw the old commits under a freshly read
+							// branch list. The graph then refreshes when the user presses Refresh.
+							if (getConfig().autoRefresh) {
+								this.sendMessage({ command: 'refresh' });
+							}
 						} else {
 							// The page isn't rendered yet, or a "load view to" request (e.g. Show
 							// File History) was made while the panel was hidden: regenerate the
@@ -719,6 +729,14 @@ export class GitGraphView extends Disposable {
 					// The Gerrit fetch settings (remote, fetch limit) may have changed: drop the
 					// cached change data so it is re-derived under the new settings
 					this.clearGerritCaches();
+					// Apply the watching policy live: disabling autoRefresh releases every file
+					// watcher (the background poll stands down on its next tick), enabling it
+					// restarts the watching of the repository open in the view.
+					if (!config.autoRefresh) {
+						this.repoFileWatcher.stop();
+					} else if (this.repoFileWatcher.getRepo() === null && this.currentRepo !== null) {
+						this.repoFileWatcher.start(this.currentRepo);
+					}
 					this.panel.iconPath = config.tabIconColourTheme === TabIconColourTheme.Colour
 						? this.getResourcesUri('git-graph-rs-webview-icon.svg')
 						: {
@@ -773,6 +791,12 @@ export class GitGraphView extends Disposable {
 
 		// Poll the repository for changes the file watcher may have missed
 		this.rescheduleBackgroundPoll();
+
+		// First-use choice for the watching behaviour (issue #25): ask once per installation when
+		// the user first opens a Git Graph View. The config-change handler registered above
+		// applies the answer live (the repo-level watcher here, the RepoManager's folder
+		// watchers), whichever way the user answers.
+		void promptAutoRefreshOnFirstUse(this.extensionState, this.logger);
 
 		// Render the content of the Webview
 		this.update();
@@ -1574,7 +1598,14 @@ export class GitGraphView extends Disposable {
 				if (msg.repo !== this.currentRepo) {
 					this.currentRepo = msg.repo;
 					this.extensionState.setLastActiveRepo(msg.repo);
-					this.repoFileWatcher.start(msg.repo);
+					// With `repository.autoRefresh` disabled the view must not watch the repository:
+					// no file system watchers are created, and the graph only refreshes on a manual
+					// Refresh (or on the response of a Git action the user ran).
+					if (getConfig().autoRefresh) {
+						this.repoFileWatcher.start(msg.repo);
+					} else {
+						this.repoFileWatcher.stop();
+					}
 					// The signature of the previous repository says nothing about this one
 					this.lastRepoSignature = null;
 					// The uncommitted count of the previous repository says nothing about this one
@@ -1866,6 +1897,9 @@ export class GitGraphView extends Disposable {
 		// page is simply dropped - the invalidation, not the delivery, is what matters here).
 		// Skip while a previous poll is still running (no re-entrant pileup) or while a Git Graph
 		// action is actively mutating the repo (avoids reading half-finished ref states mid-action).
+		// With `repository.autoRefresh` disabled there is no background detection at all: the poll
+		// is the fallback for changes the file watcher missed, so it stands down with it.
+		if (!getConfig().autoRefresh) return;
 		if (repo === null || this.isDisposed() || this.backgroundCheckInFlight || this.repoFileWatcher.isMuted()) return;
 		this.backgroundCheckInFlight = true;
 		try {
@@ -1896,6 +1930,7 @@ export class GitGraphView extends Disposable {
 	 */
 	private getWebviewConfig(config: ReturnType<typeof getConfig>): GitGraphViewConfig {
 		return {
+			autoRefresh: config.autoRefresh,
 			commitAuthors: config.commitAuthors,
 			commitDetailsView: config.commitDetailsView,
 			commitOrdering: config.commitOrder,

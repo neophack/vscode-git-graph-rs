@@ -219,6 +219,7 @@
 	"config.git-graph-rs.repository.commits.order.enumDescription2": "避免将多条历史线上的提交交错显示。",
 	"config.git-graph-rs.repository.commits.showBodyInline.description": "在 Git Graph 表格中同时显示提交正文和主题。禁用时仅显示提交主题（第一行）。",
 	"config.git-graph-rs.repository.commits.showSignatureStatus.description": "在提交详情视图中将提交的签名状态显示在提交者右侧（仅限已签名的提交）。将鼠标悬停在签名图标上可显示签名详情的工具提示。需要在与 Visual Studio Code 相同的机器上安装 Git（>= 2.4.0）和 GPG（或等效工具）。",
+	"config.git-graph-rs.repository.autoRefresh.description": "自动检测仓库变更并刷新 Git Graph 视图和仓库列表。禁用后不会创建任何文件系统监听器：视图仅在点击\"刷新\"时更新，仓库仅在激活时、添加工作区文件夹时或通过\"添加仓库\"命令被发现，外部配置文件（.vscode/git-graph-rs.json）仅在激活时或添加仓库时读取。",
 	"config.git-graph-rs.repository.fetchAndPrune.description": "使用 Git Graph 视图控制栏上的\"拉取\"按钮从远程仓库拉取之前，删除远程上已不存在的远程跟踪引用。",
 	"config.git-graph-rs.repository.trackRemoteTags.description": "通过向仓库的 git 配置添加引用规格 '+refs/tags/*:refs/remotes/<remote>/tags/*'，在本地自动跟踪远程标签。警告：这会修改本地仓库的 git 配置。",
 	"config.git-graph-rs.repository.fetchAndPruneTags.description": "使用 Git Graph 视图控制栏上的\"拉取\"按钮从远程仓库拉取之前，删除远程上已不存在的本地标签。需要 Git >= 2.17.0，并且需启用\"仓库: 拉取并清理(Fetch And Prune)\"设置。注意：如果您在具有多个远程仓库的仓库中工作，不建议使用此设置（您可以通过 Git Graph 视图上仓库设置挂件中的\"拉取远程\"对话框针对特定远程清理标签）。",

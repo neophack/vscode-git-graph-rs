@@ -405,6 +405,10 @@ class SettingsWidget {
 				SettingsWidget.checkbox('settingsPullRequestsEnabled', strings.settingsPullRequestsEnabled, viewConfig.pullRequests.enabled, strings.settingsPullRequestsEnabledInfo) +
 				'</div>';
 
+			globalHtml += '<div class="settingsSection"><h3>' + strings.settingsSectionRepository + '</h3>' +
+				SettingsWidget.checkbox('settingsAutoRefresh', strings.settingsAutoRefresh, viewConfig.autoRefresh, strings.settingsAutoRefreshInfo) +
+				'</div>';
+
 			globalHtml += '<div class="settingsSection centered"><h3>' + strings.settingsSectionLog + '</h3>' +
 				SettingsWidget.checkbox('settingsEnableLog', strings.settingsEnableLog, viewConfig.enableLog, strings.settingsEnableLogInfo) +
 				'<div class="settingsSectionButtons">' +
@@ -440,6 +444,8 @@ class SettingsWidget {
 			this.wireGlobalCheckbox('settingsCdvFileListPathFilter', 'commitDetailsView.fileListPathFilter');
 			this.wireGlobalCheckbox('settingsMobileAdaptation', 'mobileAdaptation');
 			this.wireGlobalCheckbox('settingsEnableLog', 'enableLog');
+
+			this.wireGlobalCheckbox('settingsAutoRefresh', 'repository.autoRefresh');
 
 			this.wireGlobalNumber('settingsInitialLoad', 'repository.commits.initialLoad', 1, 100000, viewConfig.initialLoadCommits);
 			this.wireGlobalNumber('settingsLoadMore', 'repository.commits.loadMore', 1, 100000, viewConfig.loadMoreCommits);

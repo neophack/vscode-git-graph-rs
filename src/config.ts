@@ -596,6 +596,16 @@ class Config {
 	}
 
 	/**
+	 * Get the value of the `git-graph-rs.repository.autoRefresh` Extension Setting. When disabled,
+	 * no file system watchers are created (and the background poll stands down): the view only
+	 * refreshes on a manual Refresh, and repositories are only discovered on activation, when a
+	 * workspace folder is added, or via the Add Repository command.
+	 */
+	get autoRefresh() {
+		return !!this.config.get('repository.autoRefresh', true);
+	}
+
+	/**
 	 * Get the value of the `git-graph-rs.repository.commits.showBodyInline` Extension Setting.
 	 */
 	get showCommitBodyInline() {

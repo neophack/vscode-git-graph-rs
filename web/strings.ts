@@ -358,6 +358,11 @@ const STRINGS_EN = {
 	settingsSavingSetting: 'Saving Setting',
 	settingsUnableToSaveSetting: 'Unable to save the Setting',
 
+	/* Global Settings > Repository */
+	settingsSectionRepository: 'Repository',
+	settingsAutoRefresh: 'Automatically refresh on repository changes',
+	settingsAutoRefreshInfo: 'Watches the repository and the workspace folders for changes with file system watchers, refreshing the graph and the repository list automatically. When disabled, no file system watchers are created: refresh manually with the Refresh button, and discover repositories via the Add Repository command.',
+
 	/* Global Settings > Graph & Display */
 	settingsSectionGraphDisplay: 'Graph & Display',
 	settingsGraphStyleLabel: 'Graph Style:',
@@ -1426,6 +1431,11 @@ const STRINGS_ZH_CN: WebviewStrings = {
 	settingsColumnGlobalHint: '应用于所有仓库（保存到 VS Code 用户设置）',
 	settingsSavingSetting: '正在保存设置',
 	settingsUnableToSaveSetting: '无法保存设置',
+
+	/* Global Settings > Repository */
+	settingsSectionRepository: '仓库',
+	settingsAutoRefresh: '仓库变更时自动刷新',
+	settingsAutoRefreshInfo: '使用文件系统监听器监视仓库与工作区文件夹的变更，自动刷新图表和仓库列表。禁用后不会创建任何文件系统监听器：请使用"刷新"按钮手动刷新，并通过"添加仓库"命令发现仓库。',
 
 	/* Global Settings > Graph & Display */
 	settingsSectionGraphDisplay: '图形与显示',

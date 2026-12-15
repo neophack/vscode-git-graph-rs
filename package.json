@@ -1253,6 +1253,11 @@
 					"default": false,
 					"description": "%config.git-graph-rs.repository.commits.showSignatureStatus.description%"
 				},
+				"git-graph-rs.repository.autoRefresh": {
+					"type": "boolean",
+					"default": true,
+					"description": "%config.git-graph-rs.repository.autoRefresh.description%"
+				},
 				"git-graph-rs.repository.fetchAndPrune": {
 					"type": "boolean",
 					"default": false,

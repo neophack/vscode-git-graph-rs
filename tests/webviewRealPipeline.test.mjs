@@ -19,7 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it, after } from 'node:test';
 import { VIEWPORT_HEIGHT, measureRowCoordinates } from './webviewHarness.mjs';
-import { createRepo, bootRealView, setAfterDeliver, setOnExtensionMessage, fireRepoFileEvent, setGraphPanelVisible, sleep } from './webviewRealPipelineHarness.mjs';
+import { createRepo, bootRealView, setAfterDeliver, setOnExtensionMessage, fireRepoFileEvent, setGraphPanelVisible, setConfigurationValue, clearConfigurationValues, liveFileWatchers, sleep } from './webviewRealPipelineHarness.mjs';
 
 const repoDir = path.join(os.tmpdir(), 'git-graph-rs-jump-repro');
 const git = (...args) => execFileSync('git', args, { cwd: repoDir });
@@ -319,6 +319,80 @@ describe('a refresh click during an in-flight load cycle is honoured, not droppe
 
 	after(async () => {
 		setOnExtensionMessage(null);
+		if (context !== null) {
+			context.dispose();
+			context.window.close();
+		}
+		let lastError = null;
+		for (let i = 0; i < 40; i++) {
+			try {
+				fs.rmSync(repoDir, { recursive: true, force: true });
+				lastError = null;
+				break;
+			} catch (error) {
+				lastError = error;
+				await sleep(250);
+			}
+		}
+		if (lastError !== null) throw lastError;
+	});
+});
+
+describe('with repository.autoRefresh disabled nothing watches the file system, and the view refreshes only on request', () => {
+	let context = null;
+	const repoDir = path.join(os.tmpdir(), 'git-graph-rs-manual-refresh');
+	const git = (...args) => execFileSync('git', args, { cwd: repoDir });
+
+	it('the booted extension holds no FileSystemWatcher, a tab switch back refreshes nothing, and the Refresh button does', async () => {
+		// The contract of the setting: no file system watcher at all - the view's repo-level watcher,
+		// the RepoManager's workspace folder watchers and its External Configuration File watcher
+		// alike - and nothing refreshes the view on its own. The regression this pins on the
+		// refresh side: the soft refresh that used to go out on every tab switch back is answered
+		// from the commit cache, which nothing invalidates without the watcher and the background
+		// poll, so the old commits came back under a freshly read branch list.
+		// Watchers of earlier boots in this process are never disposed (the harness's dispose does
+		// not dispose the RepoManager), so what is asserted is that this boot adds none.
+		setAfterDeliver(null);
+		setOnExtensionMessage(null);
+		setConfigurationValue('repository.autoRefresh', false);
+		createRepo(repoDir);
+		const watchersBefore = liveFileWatchers().length;
+		const h = await bootRealView(repoDir);
+		context = h;
+		for (let i = 0; i < 200 && h.rows().length === 0; i++) await sleep(100);
+		assert.ok(h.rows().length > 0, 'commits were rendered');
+		assert.equal(liveFileWatchers().length, watchersBefore,
+			'no FileSystemWatcher was created for the repository, the workspace folder or the External Configuration Files');
+
+		const commands = [];
+		setOnExtensionMessage((message) => { commands.push(message.command); });
+		const message = 'committed while hidden, manual refresh only';
+		const rendered = () => h.rows().some((row) => row.textContent.includes(message));
+
+		// A commit lands from outside this view while its tab is hidden, for well under the 30s
+		// after which a hidden view drops its commit cache on its own
+		setGraphPanelVisible(false);
+		git('commit', '-q', '--allow-empty', '-m', message);
+		await sleep(1500);
+		commands.length = 0;
+		setGraphPanelVisible(true);
+		await sleep(2500);
+		assert.ok(!commands.includes('refresh'), 'showing the tab again sends no refresh, got: ' + JSON.stringify(commands));
+		assert.equal(rendered(), false, 'the commit made while hidden is not rendered on its own');
+
+		// The Refresh button is the one thing that refreshes the view
+		h.document.getElementById('refreshBtn').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+		let appeared = false;
+		for (let i = 0; i < 100 && !appeared; i++) {
+			appeared = rendered();
+			if (!appeared) await sleep(100);
+		}
+		assert.ok(appeared, 'the commit made while hidden is rendered after the Refresh button');
+	}, 120000);
+
+	after(async () => {
+		setOnExtensionMessage(null);
+		clearConfigurationValues();
 		if (context !== null) {
 			context.dispose();
 			context.window.close();
