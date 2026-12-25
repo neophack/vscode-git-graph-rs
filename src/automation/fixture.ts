@@ -363,12 +363,18 @@ function fastImportOnce(cwd: string, stream: Buffer): Promise<void> {
 	return new Promise((resolve, reject) => {
 		const child = spawn('git', [...GIT_BASE_ARGS, 'fast-import', '--quiet'], {
 			cwd,
+			windowsHide: true,
 			env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
 		});
+		const timer = setTimeout(() => {
+			try { child.kill(); } catch (_) { }
+			reject(new Error('git fast-import timed out after ' + GIT_TIMEOUT_MS + ' ms'));
+		}, GIT_TIMEOUT_MS);
 		let stderr = '';
 		child.stderr.on('data', (chunk) => { stderr += chunk; });
-		child.once('error', reject);
+		child.once('error', (err) => { clearTimeout(timer); reject(err); });
 		child.once('close', (code) => {
+			clearTimeout(timer);
 			if (code === 0) resolve();
 			else reject(new Error('git fast-import exited with code ' + code + ': ' + stderr.trim()));
 		});

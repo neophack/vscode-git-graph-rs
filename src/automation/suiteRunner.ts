@@ -81,6 +81,8 @@ export interface SuiteRunOptions {
 	readonly registerRepo?: (repo: string) => Promise<void>;
 	/** Fixture generation parameters for the empty-repository path (defaults: 2000 commits, 50 branches, 40 tags, 20 authors). */
 	readonly fixtureOptions?: Partial<FixtureOptions>;
+	/** Optional confirmation callback before generating fixture history into a non-fixture empty repo. */
+	readonly confirmEmptyRepoSeed?: (repo: string) => Promise<boolean>;
 }
 
 /** Is `repo` a fixture clone carrying the `.gg-fixture` marker? */
@@ -92,8 +94,33 @@ export function isAutomationFixtureClone(repo: string): boolean {
 	}
 }
 
+/** Clear Windows read-only attributes on files (git marks object/pack files read-only). */
+function clearReadOnlyFiles(target: string): void {
+	if (process.platform !== 'win32') return;
+	let stat: fs.Stats;
+	try {
+		stat = fs.lstatSync(target);
+	} catch (_) {
+		return;
+	}
+	if (stat.isDirectory()) {
+		let names: string[];
+		try {
+			names = fs.readdirSync(target);
+		} catch (_) {
+			return;
+		}
+		for (const name of names) clearReadOnlyFiles(path.join(target, name));
+	} else {
+		try {
+			fs.chmodSync(target, 0o666);
+		} catch (_) { }
+	}
+}
+
 /** Remove a directory tree across the Node versions this extension builds against. */
 function rmRecursive(target: string): void {
+	clearReadOnlyFiles(target);
 	const f = fs as unknown as {
 		rmSync?: (p: string, o: { recursive: boolean; force: boolean }) => void;
 		rmdirSync: (p: string, o?: { recursive?: boolean }) => void;
@@ -534,8 +561,12 @@ export async function runAutomationSuite(options: SuiteRunOptions): Promise<Suit
 	server.start();
 	try {
 		const timeoutMs = options.actionTimeoutMs ?? 30000;
-		const sameRepo = (a: string | null, b: string) =>
-			a !== null && a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
+		const sameRepo = (a: string | null, b: string) => {
+			if (a === null) return false;
+			const na = a.replace(/\\/g, '/');
+			const nb = b.replace(/\\/g, '/');
+			return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+		};
 		let repo = options.repo ?? server.status().currentRepo;
 		if (repo === null || repo === '') {
 			throw new Error('No repository is active in the Git Graph view');
@@ -557,37 +588,32 @@ export async function runAutomationSuite(options: SuiteRunOptions): Promise<Suit
 		let fixtureMarker = fixture ? readFixtureMarker(repo) : null;
 		let includeWrite = !options.skipWriteSuite && fixture;
 		if (!options.skipWriteSuite && !fixture && (await countRepoCommits(repo)) === 0) {
-			// An empty repository (no commits on any ref) cannot hold real work in git terms, so the
-			// button takes it over: the full fixture history (2000+ commits by default) is written
-			// into it in place, and both suites then have a real graph to run against.
-			const opts = options.fixtureOptions ?? EMPTY_REPO_FIXTURE_OPTIONS;
-			options.logger.log('[fixture] ' + repo + ' has no commits - generating the fixture history ('
-				+ opts.commits + ' main commits, ' + opts.branches + ' branches, ' + opts.tags + ' tags)');
-			await seedEmptyRepo(repo, options.fixtureOptions);
-			// The engine opened this repository while it was still empty (the view's first load),
-			// and its warm handle can keep serving the pre-generation state (the authors read
-			// walked the empty repository even after the history landed). Drop the handle - the
-			// next host request re-opens the repository fresh, exactly like the reseed does.
-			bridge.closeRepository(repo);
-			fixture = true;
-			fixtureGenerated = true;
-			fixtureMarker = readFixtureMarker(repo);
-			includeWrite = true;
-			// The view still shows the repository as it loaded it (empty), and loadRepos skips a
-			// repository it is already showing - drive the view's own controls to reload it onto
-			// the generated history instead of racing the 5 s background change poll.
-			try {
-				await reloadViewAfterGeneration(server);
-			} catch (error) {
-				// One bounded retry. Nothing ever re-requests the repository config once the page
-				// is up, so a read that raced the generation (a warm handle or a cached promise
-				// still serving the pre-generation state - the exact hazard the close above
-				// guards against) would fail the whole run on a state nothing re-reads. Drop the
-				// handle and drive the reload once more; a real failure throws again, loudly.
-				options.logger.logError('post-generation reload failed once - retrying: '
-					+ (error instanceof Error ? error.message : String(error)));
-				bridge.closeRepository(repo);
-				await reloadViewAfterGeneration(server);
+			// Verify the empty repository has no uncommitted/untracked user files before seeding,
+			// and ask for modal confirmation before writing fixture history into a non-fixture repo.
+			const statusOut = await git(['-C', repo, 'status', '--porcelain']).catch(() => ({ stdout: 'dirty' }));
+			if (statusOut.stdout.trim() === '') {
+				const confirmed = options.confirmEmptyRepoSeed ? await options.confirmEmptyRepoSeed(repo) : true;
+				if (confirmed) {
+					const opts = options.fixtureOptions ?? EMPTY_REPO_FIXTURE_OPTIONS;
+					options.logger.log('[fixture] ' + repo + ' has no commits - generating the fixture history ('
+						+ opts.commits + ' main commits, ' + opts.branches + ' branches, ' + opts.tags + ' tags)');
+					await seedEmptyRepo(repo, options.fixtureOptions);
+					bridge.closeRepository(repo);
+					fixture = true;
+					fixtureGenerated = true;
+					fixtureMarker = readFixtureMarker(repo);
+					includeWrite = true;
+					try {
+						await reloadViewAfterGeneration(server);
+					} catch (error) {
+						options.logger.logError('post-generation reload failed once - retrying: '
+							+ (error instanceof Error ? error.message : String(error)));
+						bridge.closeRepository(repo);
+						await reloadViewAfterGeneration(server);
+					}
+				}
+			} else {
+				options.logger.log('[fixture] skipping empty-repo fixture generation because ' + repo + ' has uncommitted/untracked files');
 			}
 		}
 		// The fixture's submodule is the catalog's second known repository (`anotherRepo`, the

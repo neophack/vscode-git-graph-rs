@@ -18,8 +18,6 @@ class Dropdown {
 	private optionsSelected: boolean[] = [];
 	private lastSelected: number = 0; // Only used when multipleAllowed === false
 	private dropdownVisible: boolean = false;
-	private lastClicked: number = 0;
-	private doubleClickTimeout: NodeJS.Timeout | null = null;
 	private highlighted: number = -1; // The option currently highlighted by keyboard navigation (-1 => none)
 
 	private readonly elem: HTMLElement;
@@ -166,14 +164,15 @@ class Dropdown {
 				}
 			}
 		}
-		if (selectedOption === -1) {
+		if (selectedOption === -1 && options.length > 0) {
 			selectedOption = 0;
 			this.optionsSelected[selectedOption] = true;
+		} else if (selectedOption === -1) {
+			selectedOption = 0;
 		}
 		this.lastSelected = selectedOption;
 		if (this.dropdownVisible && options.length <= 1) this.close();
 		this.render();
-		this.clearDoubleClickTimeout();
 	}
 
 	/**
@@ -223,7 +222,7 @@ class Dropdown {
 	 */
 	public selectOnlyOption(value: string) {
 		const optionIndex = this.options.findIndex((option) => value === option.value);
-		if (optionIndex === -1 || (this.optionsSelected.length === 1 && this.optionsSelected[optionIndex])) return;
+		if (optionIndex === -1 || (this.optionsSelected.filter(Boolean).length === 1 && this.optionsSelected[optionIndex])) return;
 
 		this.optionsSelected = this.options.map((_, i) => i === optionIndex);
 		this.lastSelected = optionIndex;
@@ -290,7 +289,6 @@ class Dropdown {
 	public close() {
 		this.elem.classList.remove('dropdownOpen');
 		this.dropdownVisible = false;
-		this.clearDoubleClickTimeout();
 	}
 
 	/**
@@ -383,6 +381,7 @@ class Dropdown {
 	 * @returns The array of the selected options.
 	 */
 	private getSelectedOptions(names: boolean) {
+		if (this.options.length === 0) return [];
 		let selected = [];
 		if (this.multipleAllowed && this.optionsSelected[0]) {
 			// Note: Show All is always the first option (0 index) when multiple selected items are allowed
@@ -399,83 +398,54 @@ class Dropdown {
 	 * @param option The index of the option to select.
 	 */
 	private onOptionClick(option: number) {
+		if (option < 0 || option >= this.options.length) return;
 		// Note: Show All is always the first option (0 index) when multiple selected items are allowed
 		let change = false;
-		let doubleClick = this.doubleClickTimeout !== null && this.lastClicked === option;
-		if (this.doubleClickTimeout !== null) this.clearDoubleClickTimeout();
 
-		if (doubleClick) {
-			// Double click
-			if (this.multipleAllowed && option === 0) {
-				for (let i = 1; i < this.optionsSelected.length; i++) {
-					this.optionsSelected[i] = !this.optionsSelected[i];
-				}
-				change = true;
-			}
-		} else {
-			// Single Click
-			if (this.multipleAllowed) {
-				// Multiple dropdown options can be selected
-				if (option === 0) {
-					// Show All was selected
-					if (!this.optionsSelected[0]) {
-						this.optionsSelected[0] = true;
-						for (let i = 1; i < this.optionsSelected.length; i++) {
-							this.optionsSelected[i] = false;
-						}
-						change = true;
-					}
-				} else {
-					if (this.optionsSelected[0]) {
-						// Deselect "Show All" if it is enabled
-						this.optionsSelected[0] = false;
-					}
-
-					this.optionsSelected[option] = !this.optionsSelected[option];
-
-					if (this.optionsSelected.every(selected => !selected)) {
-						// All items have been unselected, select "Show All"
-						this.optionsSelected[0] = true;
+		// Single Click
+		if (this.multipleAllowed) {
+			// Multiple dropdown options can be selected
+			if (option === 0) {
+				// Show All was selected
+				if (!this.optionsSelected[0]) {
+					this.optionsSelected[0] = true;
+					for (let i = 1; i < this.optionsSelected.length; i++) {
+						this.optionsSelected[i] = false;
 					}
 					change = true;
 				}
 			} else {
-				// Only a single dropdown option can be selected
-				this.close();
-				if (this.lastSelected !== option) {
-					this.optionsSelected[this.lastSelected] = false;
-					this.optionsSelected[option] = true;
-					this.lastSelected = option;
-					change = true;
+				if (this.optionsSelected[0]) {
+					// Deselect "Show All" if it is enabled
+					this.optionsSelected[0] = false;
 				}
-			}
 
-			if (change) {
-				// If a change has occurred, trigger the callback
-				this.changeCallback(this.getSelectedOptions(false));
+				this.optionsSelected[option] = !this.optionsSelected[option];
+
+				if (this.optionsSelected.every(selected => !selected)) {
+					// All items have been unselected, select "Show All"
+					this.optionsSelected[0] = true;
+				}
+				change = true;
+			}
+		} else {
+			// Only a single dropdown option can be selected
+			this.close();
+			if (this.lastSelected !== option) {
+				this.optionsSelected[this.lastSelected] = false;
+				this.optionsSelected[option] = true;
+				this.lastSelected = option;
+				change = true;
 			}
 		}
 
 		if (change) {
-			// If a change has occurred, re-render the dropdown elements
+			// If a change has occurred, trigger the callback
+			this.changeCallback(this.getSelectedOptions(false));
+			// Re-render the dropdown elements
 			let menuScroll = this.menuElem.scrollTop;
 			this.render();
 			if (this.dropdownVisible) this.menuElem.scroll(0, menuScroll);
-		}
-
-		this.lastClicked = option;
-		this.doubleClickTimeout = setTimeout(() => {
-			this.clearDoubleClickTimeout();
-		}, 500);
-	}
-
-	/**
-	 * Clear the timeout used to detect double clicks.
-	 */
-	private clearDoubleClickTimeout() {
-		if (this.doubleClickTimeout !== null) {
-			clearTimeout(this.doubleClickTimeout);
-			this.doubleClickTimeout = null;
 		}
 	}
 }

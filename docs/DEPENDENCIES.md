@@ -56,7 +56,7 @@ pinned by `Cargo.lock`. All direct dependencies are MIT OR Apache-2.0.
 
 | Dependency | What it is used for |
 |---|---|
-| `gix 0.86` | The Git implementation: object database, refs, index, status, tree diff, revision walking. Features enabled: `revision`, `blob-diff`, `status`, `dirwalk`, `index`, `parallel`, `mailmap` (+ defaults) |
+| `gix 0.91` | The Git implementation: object database, refs, index, status, tree diff, revision walking. Features enabled: `revision`, `blob-diff`, `status`, `dirwalk`, `index`, `parallel`, `mailmap`, `sha1` |
 | `regex` | The pattern behind `searchHistory` (`git log -E -i --grep` semantics) |
 | `serde` / `serde_json` | The JSON contract crossing the Node-API boundary |
 | `thiserror` | The engine's error type (`ErrorKind` drives CLI fallback decisions) |
@@ -87,8 +87,7 @@ these crates appears in the build graph at all:
 
 ## The extension side (TypeScript / npm)
 
-- Runtime dependency: `iconv-lite` (character-set detection for file contents shown in the
-  details view).
+- Runtime dependencies: none (the extension is self-contained; `node_modules` is excluded from the VSIX).
 - Dev/tooling: `typescript`, `@napi-rs/cli` (drives `cargo` for the addon), `@vscode/vsce`
   (VSIX packaging), `esbuild` + `sharp` (webview minification and icon generation).
 - Runs inside the VS Code extension host (`vscode` API); the webview is dependency-free

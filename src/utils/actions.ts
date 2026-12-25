@@ -174,6 +174,28 @@ export function openExtensionSettings(): Thenable<ErrorInfo> {
 	);
 }
 
+function isSafeExternalUrl(url: string): boolean {
+	try {
+		const parsed = new URL(url);
+		return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+	} catch (_) {
+		return false;
+	}
+}
+
+function resolvePathInsideRepo(repo: string, filePath: string): string | null {
+	if (typeof filePath !== 'string' || filePath.length === 0 || filePath.indexOf('\0') !== -1) {
+		return null;
+	}
+	const resolvedRepo = path.resolve(repo);
+	const resolvedFile = path.resolve(resolvedRepo, filePath);
+	const rel = path.relative(resolvedRepo, resolvedFile);
+	if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+		return null;
+	}
+	return resolvedFile;
+}
+
 /**
  * Open an External URL using the default application.
  * @param url The URL for Visual Studio Code to open.
@@ -182,6 +204,9 @@ export function openExtensionSettings(): Thenable<ErrorInfo> {
  */
 export function openExternalUrl(url: string, type: string = t('externalUrlType')): Thenable<ErrorInfo> {
 	const getErrorMessage = () => t('openUrlFailed', type, url);
+	if (!isSafeExternalUrl(url)) {
+		return Promise.resolve(getErrorMessage());
+	}
 	try {
 		return vscode.env.openExternal(vscode.Uri.parse(url)).then(
 			(success) => success ? null : getErrorMessage(),
@@ -203,13 +228,16 @@ export function openExternalUrl(url: string, type: string = t('externalUrlType')
  */
 export async function openFile(repo: string, filePath: string, hash: string | null = null, dataSource: DataSource | null = null, viewColumn: vscode.ViewColumn | null = null) {
 	let newFilePath = filePath;
-	let newAbsoluteFilePath = path.join(repo, newFilePath);
+	let newAbsoluteFilePath = resolvePathInsideRepo(repo, newFilePath);
+	if (newAbsoluteFilePath === null) {
+		return t('fileNotInRepo', newFilePath);
+	}
 	let fileExists = await doesFileExist(newAbsoluteFilePath);
 	if (!fileExists && hash !== null && dataSource !== null) {
 		const renamedFilePath = await dataSource.getNewPathOfRenamedFile(repo, hash, filePath);
 		if (renamedFilePath !== null) {
-			const renamedAbsoluteFilePath = path.join(repo, renamedFilePath);
-			if (await doesFileExist(renamedAbsoluteFilePath)) {
+			const renamedAbsoluteFilePath = resolvePathInsideRepo(repo, renamedFilePath);
+			if (renamedAbsoluteFilePath !== null && await doesFileExist(renamedAbsoluteFilePath)) {
 				newFilePath = renamedFilePath;
 				newAbsoluteFilePath = renamedAbsoluteFilePath;
 				fileExists = true;

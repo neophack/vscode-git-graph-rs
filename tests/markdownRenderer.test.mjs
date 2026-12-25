@@ -143,6 +143,16 @@ describe('renderMarkdown - XSS safety', () => {
 		assert.ok(!/<script[ >]/.test(html), 'no live <script> element either, even though one was embedded in the attempted URL');
 	});
 
+	it('renders remote https:// images as external links and strips mailto: image sources', () => {
+		assert.equal(
+			renderMarkdown('![pic](https://example.com/a.png)'),
+			'<p><a class="externalUrl" href="https:&#x2F;&#x2F;example.com&#x2F;a.png" tabindex="-1">pic</a></p>'
+		);
+		const mailHtml = renderMarkdown('![mail](mailto:a@b.com)');
+		assert.equal(mailHtml, '<p>mail</p>');
+		assert.ok(!mailHtml.includes('<img') && !mailHtml.includes('<a '));
+	});
+
 	it('escapes a raw <script> tag embedded directly in the message instead of ever rendering it as an element', () => {
 		const html = renderMarkdown('before\n<script>alert(1)</script>\nafter');
 		assert.ok(!/<script[ >]/.test(html), 'no live <script> element in the output');

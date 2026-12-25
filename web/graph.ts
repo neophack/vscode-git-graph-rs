@@ -44,10 +44,21 @@ type VertexOrNull = Vertex | null;
 
 /* Branch Class */
 
+interface LineRun {
+	readonly start: number;
+	end: number;
+	readonly minY: number;
+	maxY: number;
+}
+
 class Branch {
 	private readonly colour: number;
 	private end: number = 0;
 	private lines: Line[] = [];
+	/** Monotonic runs within `lines` (each run has strictly increasing `p1.y`/`p2.y`). Usually 1
+	 *  run; merges into an existing branch append additional runs. Enables O(runs * log N + visible)
+	 *  windowed rendering without disturbing segment ordering. */
+	private runs: LineRun[] = [];
 	private numUncommitted: number = 0;
 	private minRow: number = Infinity;
 	private maxRow: number = -1;
@@ -57,6 +68,14 @@ class Branch {
 	}
 
 	public addLine(p1: Point, p2: Point, isCommitted: boolean, lockedFirst: boolean) {
+		const idx = this.lines.length;
+		const lastRun = this.runs.length > 0 ? this.runs[this.runs.length - 1] : null;
+		if (lastRun !== null && p1.y >= this.lines[idx - 1].p1.y && p2.y >= this.lines[idx - 1].p2.y) {
+			lastRun.end = idx + 1;
+			if (p2.y > lastRun.maxY) lastRun.maxY = p2.y;
+		} else {
+			this.runs.push({ start: idx, end: idx + 1, minY: p1.y, maxY: p2.y });
+		}
 		this.lines.push({ p1: p1, p2: p2, lockedFirst: lockedFirst });
 		if (p1.y < this.minRow) this.minRow = p1.y;
 		if (p2.y > this.maxRow) this.maxRow = p2.y;
@@ -90,19 +109,42 @@ class Branch {
 		const rangeEnd = visibleRange !== null ? visibleRange.end : -1;
 		if (visibleRange !== null && (this.maxRow < rangeStart || this.minRow > rangeEnd)) return;
 
-		let colour = config.colours[this.colour % config.colours.length], i, x1, y1, x2, y2, lines: PlacedLine[] = [], curPath = '', d = config.grid.y * (config.style === GG.GraphStyle.Angular ? 0.38 : 0.8), line;
+		let colour = config.colours[this.colour % config.colours.length], i, x1, y1, x2, y2, lines: PlacedLine[] = [], pathParts: string[] = [], d = config.grid.y * (config.style === GG.GraphStyle.Angular ? 0.38 : 0.8), line;
+		const gridX = config.grid.x, gridY = config.grid.y, offsetX = config.grid.offsetX, offsetY = config.grid.offsetY;
 
 		// Convert branch lines into pixel coordinates, respecting row expansions
 		// (each expansion inserts extra height after commit row `index`, e.g. the inline Commit Details View)
 		let segments: { x1: number, y1: number, row1: number, x2: number, y2: number, row2: number, isCommitted: boolean, lockedFirst: boolean }[] = [];
-		for (i = 0; i < this.lines.length; i++) {
-			line = this.lines[i];
-			if (visibleRange !== null && (line.p2.y < rangeStart || line.p1.y > rangeEnd)) continue;
-			segments.push({
-				x1: line.p1.x * config.grid.x + config.grid.offsetX, y1: line.p1.y * config.grid.y + config.grid.offsetY, row1: line.p1.y,
-				x2: line.p2.x * config.grid.x + config.grid.offsetX, y2: line.p2.y * config.grid.y + config.grid.offsetY, row2: line.p2.y,
-				isCommitted: i >= this.numUncommitted, lockedFirst: line.lockedFirst
-			});
+		if (visibleRange === null) {
+			for (i = 0; i < this.lines.length; i++) {
+				line = this.lines[i];
+				segments.push({
+					x1: line.p1.x * gridX + offsetX, y1: line.p1.y * gridY + offsetY, row1: line.p1.y,
+					x2: line.p2.x * gridX + offsetX, y2: line.p2.y * gridY + offsetY, row2: line.p2.y,
+					isCommitted: i >= this.numUncommitted, lockedFirst: line.lockedFirst
+				});
+			}
+		} else {
+			for (let r = 0; r < this.runs.length; r++) {
+				const run = this.runs[r];
+				if (run.maxY < rangeStart || run.minY > rangeEnd) continue;
+				// Binary search for the first line in this monotonic run with p2.y >= rangeStart.
+				let lo = run.start, hi = run.end;
+				while (lo < hi) {
+					const mid = (lo + hi) >>> 1;
+					if (this.lines[mid].p2.y < rangeStart) lo = mid + 1;
+					else hi = mid;
+				}
+				for (i = lo; i < run.end; i++) {
+					line = this.lines[i];
+					if (line.p1.y > rangeEnd) break;
+					segments.push({
+						x1: line.p1.x * gridX + offsetX, y1: line.p1.y * gridY + offsetY, row1: line.p1.y,
+						x2: line.p2.x * gridX + offsetX, y2: line.p2.y * gridY + offsetY, row2: line.p2.y,
+						isCommitted: i >= this.numUncommitted, lockedFirst: line.lockedFirst
+					});
+				}
+			}
 		}
 		if (segments.length === 0) return;
 		for (const expansion of expansions) {
@@ -119,9 +161,9 @@ class Branch {
 					next.push(s);
 				} else if (s.lockedFirst) { // If the line is locked to the first point, the transition stays in its normal position
 					next.push({ x1: s.x1, y1: s.y1, row1: s.row1, x2: s.x2, y2: s.y2, row2: s.row1, isCommitted: s.isCommitted, lockedFirst: s.lockedFirst }); // Display the normal transition
-					next.push({ x1: s.x2, y1: s.y1 + config.grid.y, row1: s.row1, x2: s.x2, y2: s.y2 + expansion.height, row2: s.row2, isCommitted: s.isCommitted, lockedFirst: s.lockedFirst }); // Extend the line over the expansion from the transition end point
+					next.push({ x1: s.x2, y1: s.y1 + gridY, row1: s.row1, x2: s.x2, y2: s.y2 + expansion.height, row2: s.row2, isCommitted: s.isCommitted, lockedFirst: s.lockedFirst }); // Extend the line over the expansion from the transition end point
 				} else { // If the line is locked to the second point, the transition moves to after the expansion
-					next.push({ x1: s.x1, y1: s.y1, row1: s.row1, x2: s.x1, y2: s.y2 - config.grid.y + expansion.height, row2: s.row2, isCommitted: s.isCommitted, lockedFirst: s.lockedFirst }); // Extend the line over the expansion to the new transition start point
+					next.push({ x1: s.x1, y1: s.y1, row1: s.row1, x2: s.x1, y2: s.y2 - gridY + expansion.height, row2: s.row2, isCommitted: s.isCommitted, lockedFirst: s.lockedFirst }); // Extend the line over the expansion to the new transition start point
 					next.push({ x1: s.x1, y1: s.y1 + expansion.height, row1: s.row2, x2: s.x2, y2: s.y2 + expansion.height, row2: s.row2, isCommitted: s.isCommitted, lockedFirst: s.lockedFirst });
 				}
 			}
@@ -144,27 +186,29 @@ class Branch {
 			x2 = line.p2.x; y2 = line.p2.y;
 
 			// If the new point belongs to a different path, render the current path and reset it for the new path
-			if (curPath !== '' && i > 0 && line.isCommitted !== lines[i - 1].isCommitted) {
-				Branch.drawPath(svg, curPath, lines[i - 1].isCommitted, colour, config.uncommittedChanges);
-				curPath = '';
+			if (pathParts.length > 0 && i > 0 && line.isCommitted !== lines[i - 1].isCommitted) {
+				Branch.drawPath(svg, pathParts.join(''), lines[i - 1].isCommitted, colour, config.uncommittedChanges);
+				pathParts.length = 0;
 			}
 
 			// If the path hasn't been started or the new point belongs to a different path, move to p1
-			if (curPath === '' || (i > 0 && (x1 !== lines[i - 1].p2.x || y1 !== lines[i - 1].p2.y))) curPath += 'M' + x1.toFixed(0) + ',' + y1.toFixed(1);
+			if (pathParts.length === 0 || (i > 0 && (x1 !== lines[i - 1].p2.x || y1 !== lines[i - 1].p2.y))) {
+				pathParts.push('M', x1.toFixed(0), ',', y1.toFixed(1));
+			}
 
 			if (x1 === x2) { // If the path is vertical, draw a straight line
-				curPath += 'L' + x2.toFixed(0) + ',' + y2.toFixed(1);
+				pathParts.push('L', x2.toFixed(0), ',', y2.toFixed(1));
 			} else { // If the path moves horizontal, draw the appropriate transition
 				if (config.style === GG.GraphStyle.Angular) {
-					curPath += 'L' + (line.lockedFirst ? (x2.toFixed(0) + ',' + (y2 - d).toFixed(1)) : (x1.toFixed(0) + ',' + (y1 + d).toFixed(1))) + 'L' + x2.toFixed(0) + ',' + y2.toFixed(1);
+					pathParts.push('L', line.lockedFirst ? (x2.toFixed(0) + ',' + (y2 - d).toFixed(1)) : (x1.toFixed(0) + ',' + (y1 + d).toFixed(1)), 'L', x2.toFixed(0), ',', y2.toFixed(1));
 				} else {
-					curPath += 'C' + x1.toFixed(0) + ',' + (y1 + d).toFixed(1) + ' ' + x2.toFixed(0) + ',' + (y2 - d).toFixed(1) + ' ' + x2.toFixed(0) + ',' + y2.toFixed(1);
+					pathParts.push('C', x1.toFixed(0), ',', (y1 + d).toFixed(1), ' ', x2.toFixed(0), ',', (y2 - d).toFixed(1), ' ', x2.toFixed(0), ',', y2.toFixed(1));
 				}
 			}
 		}
 
-		if (curPath !== '') {
-			Branch.drawPath(svg, curPath, lines[lines.length - 1].isCommitted, colour, config.uncommittedChanges); // Draw the remaining path
+		if (pathParts.length > 0) {
+			Branch.drawPath(svg, pathParts.join(''), lines[lines.length - 1].isCommitted, colour, config.uncommittedChanges); // Draw the remaining path
 		}
 	}
 
@@ -360,6 +404,7 @@ class Graph {
 	private branches: Branch[] = [];
 	private availableColours: number[] = [];
 	private maxWidth: number = -1;
+	private maxNextX: number = 0;
 
 	private commits: ReadonlyArray<GG.GitCommit> = [];
 	private commitHead: string | null = null;
@@ -428,6 +473,7 @@ class Graph {
 		this.vertices = [];
 		this.branches = [];
 		this.availableColours = [];
+		this.maxNextX = 0;
 		if (commits.length === 0) return;
 
 		const nullVertex = new Vertex(NULL_VERTEX_ID, false);
@@ -483,6 +529,13 @@ class Graph {
 				visitsAtI = 0;
 			}
 		}
+
+		let maxX = 0;
+		for (i = 0; i < this.vertices.length; i++) {
+			const nextX = this.vertices[i].getNextPoint().x;
+			if (nextX > maxX) maxX = nextX;
+		}
+		this.maxNextX = maxX;
 	}
 
 	public render(expandedCommit: ExpandedCommit | null, metaExpansions: RowExpansion[] = [], visibleRange: { start: number, end: number } | null = null) {
@@ -499,17 +552,20 @@ class Graph {
 			this.branches[i].draw(group, this.config, this.expansions, visibleRange);
 		}
 
-		// this.expansions is sorted by index, so the offset for each vertex (in increasing index
-		// order) can be accumulated in a single pass, instead of rescanning all expansions per vertex
+		// Jump straight to the visible slice (O(expansions + visible) instead of scanning all
+		// vertices on every scroll frame).
+		const startIndex = visibleRange !== null ? Math.max(0, visibleRange.start) : 0;
+		const endIndex = visibleRange !== null ? Math.min(this.vertices.length, visibleRange.end) : this.vertices.length;
 		let expansionOffset = 0, nextExpansion = 0;
-		for (i = 0; i < this.vertices.length; i++) {
+		while (nextExpansion < this.expansions.length && this.expansions[nextExpansion].index < startIndex) {
+			expansionOffset += this.expansions[nextExpansion].height;
+			nextExpansion++;
+		}
+		for (i = startIndex; i < endIndex; i++) {
 			while (nextExpansion < this.expansions.length && this.expansions[nextExpansion].index < i) {
 				expansionOffset += this.expansions[nextExpansion].height;
 				nextExpansion++;
 			}
-			// Windowed rendering: only the vertices of the rendered commit rows are drawn (the
-			// branch paths above always span the whole graph - there are only a few of them)
-			if (visibleRange !== null && (i < visibleRange.start || i >= visibleRange.end)) continue;
 			this.vertices[i].draw(group, this.config, expansionOffset);
 		}
 
@@ -548,12 +604,7 @@ class Graph {
 	/* Get */
 
 	public getContentWidth() {
-		let x = 0, i, p;
-		for (i = 0; i < this.vertices.length; i++) {
-			p = this.vertices[i].getNextPoint();
-			if (p.x > x) x = p.x;
-		}
-		return 2 * this.config.grid.offsetX + (x - 1) * this.config.grid.x;
+		return Math.max(0, 2 * this.config.grid.offsetX + (this.maxNextX - 1) * this.config.grid.x);
 	}
 
 	public getHeight() {
@@ -591,29 +642,19 @@ class Graph {
 			return false; // No vertex (e.g. the commit is no longer loaded), or no parents
 		}
 
-		const isPossible = (v: Vertex): boolean | null => {
-			if (v.isMerge()) {
-				// Commit is a merge - fails topological test
-				return null;
-			}
-
-			let children = v.getChildren();
-			if (children.length > 1) {
-				// Commit has multiple children - fails topological test
-				return null;
-			} else if (children.length === 1) {
-				const recursivelyPossible = isPossible(children[0]);
-				if (recursivelyPossible !== false) {
-					// Topological tests failed (recursivelyPossible === NULL), or the HEAD has already been found (recursivelyPossible === TRUE)
-					return recursivelyPossible;
-				}
-			}
-
-			// Check if the current vertex is the HEAD if it has no children, or the HEAD has not been found in its recursive children.
-			return this.commits[v.id].hash === this.commitHead;
-		};
-
-		return isPossible(this.vertices[i]) || false;
+		// Iterative walk avoids stack overflow on very long linear histories.
+		let cur: Vertex | null = this.vertices[i];
+		const visited = new Set<number>();
+		while (cur !== null) {
+			if (visited.has(cur.id)) return false;
+			visited.add(cur.id);
+			if (cur.isMerge()) return false;
+			const children = cur.getChildren();
+			if (children.length > 1) return false;
+			if (this.commits[cur.id].hash === this.commitHead) return true;
+			cur = children.length === 1 ? children[0] : null;
+		}
+		return false;
 	}
 
 	/**
@@ -630,17 +671,18 @@ class Graph {
 	}
 
 	private getAllChildren(i: number) {
-		let visited: { [id: string]: number } = {};
-		const rec = (vertex: Vertex) => {
-			const idStr = vertex.id.toString();
-			if (typeof visited[idStr] !== 'undefined') return;
-
-			visited[idStr] = vertex.id;
-			let children = vertex.getChildren();
-			for (let i = 0; i < children.length; i++) rec(children[i]);
-		};
-		rec(this.vertices[i]);
-		return Object.keys(visited).map((key) => visited[key]).sort((a, b) => a - b);
+		const visited = new Set<number>();
+		const stack: Vertex[] = [this.vertices[i]];
+		while (stack.length > 0) {
+			const vertex = stack.pop()!;
+			if (visited.has(vertex.id)) continue;
+			visited.add(vertex.id);
+			const children = vertex.getChildren();
+			for (let j = 0; j < children.length; j++) {
+				if (!visited.has(children[j].id)) stack.push(children[j]);
+			}
+		}
+		return Array.from(visited).sort((a, b) => a - b);
 	}
 
 	public getMutedCommits(currentHash: string | null) {
@@ -661,20 +703,22 @@ class Graph {
 
 		// Mute any commits that are not ancestors of the commit head if the Extension Setting is enabled, and the head commit is in the graph
 		if (this.muteConfig.commitsNotAncestorsOfHead && currentHash !== null && typeof this.commitLookup[currentHash] === 'number') {
-			let ancestor: boolean[] = [];
-			for (let i = 0; i < this.commits.length; i++) {
-				ancestor[i] = false;
-			}
+			const ancestor: boolean[] = new Array(this.commits.length).fill(false);
 
-			// Recursively discover ancestors of commit head
-			const rec = (vertex: Vertex) => {
-				if (vertex.id === NULL_VERTEX_ID || ancestor[vertex.id]) return;
+			// Iterative DFS avoids stack overflow on deep commit graphs.
+			const stack: Vertex[] = [this.vertices[this.commitLookup[currentHash]]];
+			while (stack.length > 0) {
+				const vertex = stack.pop()!;
+				if (vertex.id === NULL_VERTEX_ID || ancestor[vertex.id]) continue;
 				ancestor[vertex.id] = true;
 
-				let parents = vertex.getParents();
-				for (let i = 0; i < parents.length; i++) rec(parents[i]);
-			};
-			rec(this.vertices[this.commitLookup[currentHash]]);
+				const parents = vertex.getParents();
+				for (let j = 0; j < parents.length; j++) {
+					if (parents[j].id !== NULL_VERTEX_ID && !ancestor[parents[j].id]) {
+						stack.push(parents[j]);
+					}
+				}
+			}
 
 			for (let i = 0; i < this.commits.length; i++) {
 				if (!ancestor[i] && (this.commits[i].stash === null || typeof this.commitLookup[this.commits[i].stash!.baseHash] !== 'number' || !ancestor[this.commitLookup[this.commits[i].stash!.baseHash]])) {

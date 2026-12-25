@@ -12,7 +12,7 @@
 //! - **What changed against a revision?** ([`uncommitted_changes`]) The full file list, combining
 //!   the staged and unstaged sides.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use gix::bstr::ByteSlice;
 use serde::Serialize;
@@ -121,11 +121,14 @@ fn status_platform(
             gix::status::tree_index::TrackRenames::Given(crate::diff::rewrites())
         }
     };
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
     let platform = git
         .status(gix::progress::Discard)
         .git_ctx("Could not read the working tree status")?
         .index_worktree_options_mut(|opts| {
-            opts.thread_limit = Some(2);
+            opts.thread_limit = Some(threads);
         })
         .tree_index_track_renames(track_renames)
         .untracked_files(if include_untracked {
@@ -248,9 +251,37 @@ impl PathState {
 /// This is the number of lines `git status --porcelain` would print, which is what the
 /// "Uncommitted Changes (N)" row shows.
 pub fn count_changes(repo: &Repo, include_untracked: bool) -> Result<usize> {
-    Ok(scan(repo, include_untracked, Renames::AsStatus)?
+    let git = repo.borrow_uncached();
+    if git.workdir().is_none() {
+        return Ok(0);
+    }
+    let iter = status_platform(&git, include_untracked, Renames::AsStatus)?
+        .into_iter(None)
+        .git_ctx("Could not read the working tree status")?;
+    // Only `(staged_is_deleted, untracked)` matters for counting porcelain lines; HashMap avoids
+    // BTreeMap comparison overhead while deduplicating paths that changed in both index & worktree.
+    let mut states: HashMap<String, (bool, bool)> = HashMap::new();
+    for item in iter {
+        let item = item.git_ctx("Could not read the working tree status")?;
+        match item {
+            gix::status::Item::TreeIndex(change) => {
+                let (path, status, _) = classify_staged(&change);
+                let entry = states.entry(path).or_insert((false, false));
+                if status == GitFileStatus::Deleted {
+                    entry.0 = true;
+                }
+            }
+            gix::status::Item::IndexWorktree(item) => {
+                if let Some((path, _, untracked)) = classify_unstaged(&item) {
+                    let entry = states.entry(path).or_insert((false, false));
+                    entry.1 |= untracked;
+                }
+            }
+        }
+    }
+    Ok(states
         .values()
-        .map(|state| 1 + usize::from(state.deleted_and_untracked()))
+        .map(|&(staged_deleted, untracked)| 1 + usize::from(staged_deleted && untracked))
         .sum())
 }
 
@@ -293,8 +324,12 @@ pub fn uncommitted_changes(repo: &Repo) -> Result<Vec<GitFileChange>> {
         let kind = if state.untracked {
             GitFileStatus::Untracked
         } else if let Some(staged) = state.staged {
-            // A file staged as added and then deleted from the working tree is gone overall.
+            // A file staged as added and then deleted from the working tree (`AD`) does not exist
+            // in HEAD or the working tree, so `git diff HEAD` omits it.
             if state.unstaged == Some(GitFileStatus::Deleted) {
+                if staged == GitFileStatus::Added {
+                    continue;
+                }
                 GitFileStatus::Deleted
             } else {
                 staged
@@ -376,8 +411,23 @@ pub fn scm_changes(repo: &Repo) -> Result<Vec<ScmChange>> {
 /// caller that must see untracked-only repositories as dirty needs [`count_changes`] instead.
 pub fn is_dirty(repo: &Repo) -> Result<bool> {
     let git = repo.borrow_uncached();
-    git.is_dirty()
-        .git_ctx("Could not read the working tree status")
+    if git.workdir().is_none() {
+        return Ok(false);
+    }
+    let iter = status_platform(&git, false, Renames::AsStatus)?
+        .into_iter(None)
+        .git_ctx("Could not read the working tree status")?;
+    for item in iter {
+        let item = item.git_ctx("Could not read the working tree status")?;
+        let is_change = match item {
+            gix::status::Item::TreeIndex(_) => true,
+            gix::status::Item::IndexWorktree(item) => classify_unstaged(&item).is_some(),
+        };
+        if is_change {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Would `git status --porcelain` print any line — is anything at all uncommitted, untracked

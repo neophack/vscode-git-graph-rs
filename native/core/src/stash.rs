@@ -17,7 +17,7 @@ use crate::types::GitStash;
 /// A repository with no stash has no `refs/stash` at all, which is not an error: it returns an
 /// empty list, and the view simply shows no stash rows.
 pub fn read_stashes(repo: &Repo) -> Result<Vec<GitStash>> {
-    let git = repo.borrow_uncached();
+    let git = repo.borrow();
     let Ok(Some(reference)) = git.try_find_reference("refs/stash") else {
         return Ok(Vec::new());
     };
@@ -35,19 +35,21 @@ pub fn read_stashes(repo: &Repo) -> Result<Vec<GitStash>> {
         let Ok(commit) = git.find_commit(hash) else {
             continue;
         };
-        let parents: Vec<gix::ObjectId> =
-            commit.parent_ids().map(|parent| parent.detach()).collect();
+        let Ok(decoded) = commit.decode() else {
+            continue;
+        };
+        let parents: Vec<gix::ObjectId> = decoded.parents().collect();
         let Some(base) = parents.first() else {
             continue;
         };
 
-        let Ok(author) = commit.author() else {
+        let Ok(author) = decoded.author() else {
             continue;
         };
-        let Ok(committer) = commit.committer() else {
+        let Ok(committer) = decoded.committer() else {
             continue;
         };
-        let encoding = crate::text::CommitEncoding::of(&commit);
+        let encoding = crate::text::CommitEncoding::from_decoded(&decoded);
 
         stashes.push(GitStash {
             hash: hash.to_string(),
@@ -58,7 +60,7 @@ pub fn read_stashes(repo: &Repo) -> Result<Vec<GitStash>> {
             author: encoding.decode(author.name),
             email: encoding.decode(author.email),
             date: committer.time().map(|time| time.seconds).unwrap_or(0),
-            message: crate::text::commit_subject(&commit, &encoding),
+            message: crate::text::commit_subject_from_bytes(decoded.message, &encoding),
         });
     }
 

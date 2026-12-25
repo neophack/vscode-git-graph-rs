@@ -21,6 +21,12 @@ export class Disposable implements vscode.Disposable {
 	 * Register a single disposable.
 	 */
 	protected registerDisposable(disposable: vscode.Disposable) {
+		if (this.disposed) {
+			try {
+				disposable.dispose();
+			} catch (_) { }
+			return;
+		}
 		this.disposables.push(disposable);
 	}
 
@@ -28,6 +34,14 @@ export class Disposable implements vscode.Disposable {
 	 * Register multiple disposables.
 	 */
 	protected registerDisposables(...disposables: vscode.Disposable[]) {
+		if (this.disposed) {
+			disposables.forEach((disposable) => {
+				try {
+					disposable.dispose();
+				} catch (_) { }
+			});
+			return;
+		}
 		this.disposables.push(...disposables);
 	}
 

@@ -94,20 +94,12 @@ export class ExtensionState extends Disposable {
 		this.workspaceState = context.workspaceState;
 
 		this.globalStoragePath = getPathFromStr(context.globalStoragePath);
-		fs.stat(this.globalStoragePath + AVATAR_STORAGE_FOLDER, (err) => {
-			if (!err) {
-				this.avatarStorageAvailable = true;
-			} else {
-				fs.mkdir(this.globalStoragePath, () => {
-					fs.mkdir(this.globalStoragePath + AVATAR_STORAGE_FOLDER, (err) => {
-						if (!err || err.code === 'EEXIST') {
-							// The directory was created, or it already exists
-							this.avatarStorageAvailable = true;
-						}
-					});
-				});
-			}
-		});
+		try {
+			fs.mkdirSync(this.globalStoragePath + AVATAR_STORAGE_FOLDER, { recursive: true });
+			this.avatarStorageAvailable = true;
+		} catch (_) {
+			this.avatarStorageAvailable = false;
+		}
 
 		this.registerDisposable(
 			onDidChangeGitExecutable((gitExecutable) => {
@@ -365,8 +357,8 @@ export class ExtensionState extends Disposable {
 	 * @param avatar The details of the avatar.
 	 */
 	public saveAvatar(email: string, avatar: Avatar) {
-		let avatars = this.getAvatarCache();
-		avatars[email] = avatar;
+		const avatars = Object.assign({}, this.getAvatarCache());
+		avatars[email] = Object.assign({}, avatar);
 		this.updateGlobalState(AVATAR_CACHE, avatars);
 	}
 
@@ -375,7 +367,7 @@ export class ExtensionState extends Disposable {
 	 * @param email The email address of the avatar to remove.
 	 */
 	public removeAvatarFromCache(email: string) {
-		let avatars = this.getAvatarCache();
+		const avatars = Object.assign({}, this.getAvatarCache());
 		delete avatars[email];
 		this.updateGlobalState(AVATAR_CACHE, avatars);
 	}
@@ -386,7 +378,7 @@ export class ExtensionState extends Disposable {
 	 */
 	public removeAvatarsFromCache(emails: string[]) {
 		if (emails.length === 0) return;
-		let avatars = this.getAvatarCache();
+		const avatars = Object.assign({}, this.getAvatarCache());
 		for (let i = 0; i < emails.length; i++) {
 			delete avatars[emails[i]];
 		}
@@ -398,14 +390,13 @@ export class ExtensionState extends Disposable {
 	 * @returns A Thenable resolving to the ErrorInfo that resulted from executing this method.
 	 */
 	public clearAvatarCache() {
-		return this.updateGlobalState(AVATAR_CACHE, {}).then((errorInfo) => {
+		return this.updateGlobalState(AVATAR_CACHE, {}).then(async (errorInfo) => {
 			if (errorInfo === null) {
-				fs.readdir(this.globalStoragePath + AVATAR_STORAGE_FOLDER, (err, files) => {
-					if (err) return;
-					for (let i = 0; i < files.length; i++) {
-						fs.unlink(this.globalStoragePath + AVATAR_STORAGE_FOLDER + '/' + files[i], () => { });
-					}
-				});
+				const dir = this.globalStoragePath + AVATAR_STORAGE_FOLDER;
+				try {
+					const files = await fs.promises.readdir(dir);
+					await Promise.all(files.map((file) => fs.promises.unlink(dir + '/' + file).catch(() => { })));
+				} catch (_) { }
 			}
 			return errorInfo;
 		});

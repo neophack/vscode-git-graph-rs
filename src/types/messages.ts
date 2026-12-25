@@ -167,6 +167,7 @@ export interface RequestCommitDetails extends RepoRequest {
 }
 export interface ResponseCommitDetails extends ResponseWithErrorInfo {
 	readonly command: 'commitDetails';
+	readonly repo?: string;
 	readonly commitDetails: GitCommitDetails | null;
 	readonly avatar: string | null;
 	readonly codeReview: CodeReview | null;
@@ -191,6 +192,7 @@ export interface RequestCommitFileCounts extends RepoRequest {
 }
 export interface ResponseCommitFileCounts extends ResponseWithErrorInfo {
 	readonly command: 'commitFileCounts';
+	readonly repo?: string;
 	readonly commitHash: string;
 	readonly compareWithHash: string | null;
 	readonly counts: { [path: string]: GitLineCounts };
@@ -206,6 +208,7 @@ export interface RequestCommitBodies extends RepoRequest {
 }
 export interface ResponseCommitBodies {
 	readonly command: 'commitBodies';
+	readonly repo?: string;
 	readonly bodies: { [hash: string]: string };
 	/** The requestId of the request this response answers. */
 	readonly requestId: number;
@@ -221,6 +224,7 @@ export interface RequestCompareCommits extends RepoRequest {
 }
 export interface ResponseCompareCommits extends ResponseWithErrorInfo {
 	readonly command: 'compareCommits';
+	readonly repo?: string;
 	readonly commitHash: string;
 	readonly compareWithHash: string;
 	readonly fileChanges: ReadonlyArray<GitFileChange>;
@@ -479,6 +483,7 @@ export interface RequestCountCommitsBefore extends RepoRequest {
 }
 export interface ResponseCountCommitsBefore {
 	readonly command: 'countCommitsBefore';
+	readonly repo?: string;
 	readonly hash: string;
 	readonly count: number | null; // null => the hash is unknown to Git in this repository
 }
@@ -723,11 +728,13 @@ export interface RequestReflog extends RepoRequest {
 	readonly command: 'reflog';
 	readonly ref: string;
 	readonly limit: number;
+	readonly requestId?: number;
 }
 export interface ResponseReflog extends ResponseWithErrorInfo {
 	readonly command: 'reflog';
 	readonly repo: string;
 	readonly ref: string;
+	readonly requestId?: number;
 	readonly entries: ReadonlyArray<GitReflogEntry>;
 	readonly moreAvailable: boolean;
 }
@@ -739,6 +746,7 @@ export interface RequestPredictConflicts extends RepoRequest {
 }
 export interface ResponsePredictConflicts extends BaseMessage {
 	readonly command: 'predictConflicts';
+	readonly repo?: string;
 	readonly ours: string;
 	readonly theirs: string;
 	readonly prediction: GitConflictPrediction | null;

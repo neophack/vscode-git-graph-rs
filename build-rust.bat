@@ -89,7 +89,11 @@ call :build x86_64-pc-windows-msvc ""
 call :build x86_64-unknown-linux-gnu "--cross-compile"
 call :build aarch64-unknown-linux-gnu "--cross-compile"
 call :build aarch64-apple-darwin "--cross-compile"
-if defined FULL (
+set "BUILD_NICHE="
+if defined FULL set "BUILD_NICHE=1"
+if /i "%ONLY%"=="aarch64-pc-windows-msvc" set "BUILD_NICHE=1"
+if /i "%ONLY%"=="x86_64-apple-darwin" set "BUILD_NICHE=1"
+if defined BUILD_NICHE (
     call :build aarch64-pc-windows-msvc "--cross-compile"
     call :build x86_64-apple-darwin "--cross-compile"
 ) else (
@@ -100,6 +104,11 @@ if defined FULL (
 echo.
 if %FAILED% GTR 0 (
     echo BUILD FINISHED WITH FAILURES: %BUILT% built, %FAILED% failed.
+    endlocal
+    exit /b 1
+)
+if not "%ONLY%"=="" if %BUILT% EQU 0 (
+    echo BUILD FAILED: unknown target "%ONLY%".
     endlocal
     exit /b 1
 )

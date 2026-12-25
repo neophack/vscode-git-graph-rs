@@ -4,7 +4,7 @@ import * as vscode from 'vscode';
 import { Logger } from './logger';
 import { getPathFromStr, getPathFromUri } from './utils/paths';
 
-const FILE_CHANGE_REGEX = /(^\.git\/(config|index|packed-refs|HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_LOG|rebase-merge\/.*|rebase-apply\/.*|reftable\/.*|refs\/stash|refs\/heads\/.*|refs\/remotes\/.*|refs\/tags\/.*|refs\/replace\/.*)$)|(^(?!\.git).*$)|(^\.git[^\/]+$)/;
+const FILE_CHANGE_REGEX = /(^\.git\/(config|index|packed-refs|shallow|HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_LOG|rebase-merge\/.*|rebase-apply\/.*|reftable\/.*|logs\/refs\/stash|refs\/stash|refs\/heads\/.*|refs\/remotes\/.*|refs\/tags\/.*|refs\/replace\/.*)$)|(^(?!\.git).*$)|(^\.git[^\/]+$)/;
 
 /**
  * Paths whose modification can change the commit graph itself (the checked-out branch, any ref,
@@ -18,7 +18,7 @@ const FILE_CHANGE_REGEX = /(^\.git\/(config|index|packed-refs|HEAD|MERGE_HEAD|CH
  * (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge/*`, `rebase-apply/*`) are
  * included so external conflict starts/aborts refresh the conflict banner and graph state.
  */
-const COMMITS_AFFECTED_REGEX = /^\.git\/(config|HEAD|packed-refs|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_LOG|rebase-merge\/.*|rebase-apply\/.*|reftable\/.*|refs\/.*)$/;
+const COMMITS_AFFECTED_REGEX = /^\.git\/(config|HEAD|packed-refs|shallow|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_LOG|rebase-merge\/.*|rebase-apply\/.*|reftable\/.*|logs\/refs\/stash|refs\/.*)$/;
 
 /**
  * Watches a Git repository for file events.
@@ -28,12 +28,16 @@ export class RepoFileWatcher {
 	private readonly repoChangeCallback: (commitsAffected: boolean) => void;
 	private readonly repoConfigChangeCallback: (() => void) | null;
 	private repo: string | null = null;
+	private repoReal: string | null = null;
 	private externalGitDir: string | null = null;
+	private externalGitDirReal: string | null = null;
 	private commonGitDir: string | null = null;
+	private commonGitDirReal: string | null = null;
 	private fsWatcher: vscode.FileSystemWatcher | null = null;
 	private fsWatcherGit: vscode.FileSystemWatcher | null = null;
 	private fsWatcherCommonGit: vscode.FileSystemWatcher | null = null;
 	private refreshTimeout: NodeJS.Timeout | null = null;
+	private configChangeTimeout: NodeJS.Timeout | null = null;
 	private pendingCommitsAffected: boolean = false;
 	/**
 	 * A repo change event arrived while muted. The watcher is muted for the whole duration of every
@@ -77,26 +81,29 @@ export class RepoFileWatcher {
 		// so a native-separator path (e.g. `path.join` output) would make every comparison miss on
 		// Windows and misclassify ref changes as working-tree-only events.
 		this.repo = getPathFromStr(repo);
+		this.repoReal = safeRealpathDiff(this.repo);
 		this.externalGitDir = resolveExternalGitDir(this.repo);
+		this.externalGitDirReal = this.externalGitDir !== null ? safeRealpathDiff(this.externalGitDir) : null;
 		this.commonGitDir = this.externalGitDir !== null ? resolveCommonGitDir(this.externalGitDir) : null;
+		this.commonGitDirReal = this.commonGitDir !== null ? safeRealpathDiff(this.commonGitDir) : null;
 		// Create a File System Watcher for all events within the specified repository
 		this.fsWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(repo, '**'));
-		this.fsWatcher.onDidCreate(uri => this.refresh(uri));
-		this.fsWatcher.onDidChange(uri => this.refresh(uri));
-		this.fsWatcher.onDidDelete(uri => this.refresh(uri));
+		this.fsWatcher.onDidCreate(uri => this.refresh(uri, true));
+		this.fsWatcher.onDidChange(uri => this.refresh(uri, true));
+		this.fsWatcher.onDidDelete(uri => this.refresh(uri, true));
 
 		this.fsWatcherGit = this.externalGitDir !== null
 			? vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(this.externalGitDir, '**'))
 			: vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(repo, '.git/**'));
-		this.fsWatcherGit.onDidCreate(uri => this.refresh(uri));
-		this.fsWatcherGit.onDidChange(uri => this.refresh(uri));
-		this.fsWatcherGit.onDidDelete(uri => this.refresh(uri));
+		this.fsWatcherGit.onDidCreate(uri => this.refresh(uri, false));
+		this.fsWatcherGit.onDidChange(uri => this.refresh(uri, false));
+		this.fsWatcherGit.onDidDelete(uri => this.refresh(uri, false));
 
 		if (this.commonGitDir !== null) {
 			this.fsWatcherCommonGit = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(this.commonGitDir, '**'));
-			this.fsWatcherCommonGit.onDidCreate(uri => this.refresh(uri));
-			this.fsWatcherCommonGit.onDidChange(uri => this.refresh(uri));
-			this.fsWatcherCommonGit.onDidDelete(uri => this.refresh(uri));
+			this.fsWatcherCommonGit.onDidCreate(uri => this.refresh(uri, false));
+			this.fsWatcherCommonGit.onDidChange(uri => this.refresh(uri, false));
+			this.fsWatcherCommonGit.onDidDelete(uri => this.refresh(uri, false));
 		}
 
 		this.logger.log('Started watching repo: ' + repo);
@@ -128,15 +135,29 @@ export class RepoFileWatcher {
 			this.fsWatcherCommonGit = null;
 		}
 		this.repo = null;
+		this.repoReal = null;
 		this.externalGitDir = null;
+		this.externalGitDirReal = null;
 		this.commonGitDir = null;
+		this.commonGitDirReal = null;
 		if (this.refreshTimeout !== null) {
 			// If a timeout is active, clear it
 			clearTimeout(this.refreshTimeout);
 			this.refreshTimeout = null;
 		}
+		if (this.configChangeTimeout !== null) {
+			clearTimeout(this.configChangeTimeout);
+			this.configChangeTimeout = null;
+		}
 		this.pendingCommitsAffected = false;
 		this.pendingRefreshWhileMuted = false;
+	}
+
+	/**
+	 * Dispose the watcher and clear any pending timers.
+	 */
+	public dispose() {
+		this.stop();
 	}
 
 	/**
@@ -176,26 +197,37 @@ export class RepoFileWatcher {
 	 * Handle a file event triggered by the File System Watcher.
 	 * @param uri The URI of the file that the event occurred on.
 	 */
-	private refresh(uri: vscode.Uri) {
+	private refresh(uri: vscode.Uri, fromWorktreeWatcher: boolean = false) {
 		if (this.repo === null) return;
 		const fullPath = getPathFromUri(uri);
 		let relativePath: string;
-		if (this.externalGitDir !== null && pathStartsWith(fullPath, this.externalGitDir + '/')) {
-			relativePath = '.git/' + fullPath.substring(this.externalGitDir.length + 1);
-		} else if (this.commonGitDir !== null && pathStartsWith(fullPath, this.commonGitDir + '/')) {
-			const commonRel = fullPath.substring(this.commonGitDir.length + 1);
+		const extRel = matchPrefix(fullPath, this.externalGitDir, this.externalGitDirReal);
+		const commonRel = extRel === null ? matchPrefix(fullPath, this.commonGitDir, this.commonGitDirReal) : null;
+		const repoRel = extRel === null && commonRel === null ? matchPrefix(fullPath, this.repo, this.repoReal) : null;
+		if (extRel !== null) {
+			relativePath = '.git/' + extRel;
+		} else if (commonRel !== null) {
 			// Only shared metadata lives in commondir; per-worktree files like HEAD/index belong to the main worktree.
-			if (commonRel !== 'config' && commonRel !== 'packed-refs' && !commonRel.startsWith('refs/') && !commonRel.startsWith('reftable/')) return;
+			if (commonRel !== 'config' && commonRel !== 'packed-refs' && commonRel !== 'shallow' && commonRel !== 'logs/refs/stash' && !commonRel.startsWith('refs/') && !commonRel.startsWith('reftable/')) return;
 			relativePath = '.git/' + commonRel;
-		} else if (pathStartsWith(fullPath, this.repo + '/')) {
-			relativePath = fullPath.substring(this.repo.length + 1);
+		} else if (repoRel !== null) {
+			relativePath = repoRel;
 		} else {
 			relativePath = fullPath;
 		}
+		if (fromWorktreeWatcher && this.externalGitDir === null && (relativePath === '.git' || relativePath.startsWith('.git/'))) {
+			return;
+		}
 		if (relativePath === '.git/config') {
 			// Config modifications must invalidate caches even while muted (Git actions run by the
-			// Git Graph View itself may change the config), otherwise stale data could be served
-			if (this.repoConfigChangeCallback !== null) this.repoConfigChangeCallback();
+			// Git Graph View itself may change the config). Fire immediately on the leading edge
+			// and throttle subsequent writes for 100ms to coalesce multi-write bursts.
+			if (this.repoConfigChangeCallback !== null && this.configChangeTimeout === null) {
+				this.repoConfigChangeCallback();
+				this.configChangeTimeout = setTimeout(() => {
+					this.configChangeTimeout = null;
+				}, 100);
+			}
 		}
 		if (!relativePath.match(FILE_CHANGE_REGEX)) return;
 
@@ -274,6 +306,28 @@ function resolveCommonGitDir(externalGitDir: string): string | null {
 	} catch (_) {
 		return null;
 	}
+}
+
+function safeRealpathDiff(p: string): string | null {
+	try {
+		const resolved = getPathFromStr(fs.realpathSync(p));
+		const same = process.platform === 'win32'
+			? resolved.toLowerCase() === p.toLowerCase()
+			: resolved === p;
+		return same ? null : resolved;
+	} catch (_) {
+		return null;
+	}
+}
+
+function matchPrefix(fullPath: string, primary: string | null, fallback: string | null): string | null {
+	if (primary !== null && pathStartsWith(fullPath, primary + '/')) {
+		return fullPath.substring(primary.length + 1);
+	}
+	if (fallback !== null && pathStartsWith(fullPath, fallback + '/')) {
+		return fullPath.substring(fallback.length + 1);
+	}
+	return null;
 }
 
 function pathStartsWith(fullPath: string, prefix: string): boolean {

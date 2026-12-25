@@ -465,6 +465,8 @@ function observeKeyboardEvents(view: GitGraphView) {
 
 			} else if (e.keyCode ? e.keyCode === 13 : e.key === 'Enter') {
 
+				if (e.isComposing || e.keyCode === 229) return;
+
 				// Use keyCode === 13 to detect 'Enter' events if available (for compatibility with IME Keyboards used by Chinese / Japanese / Korean users)
 
 				const target = <HTMLElement>e.target;
@@ -514,6 +516,7 @@ function observeKeyboardEvents(view: GitGraphView) {
 			}
 
 			const curHashIndex = view.commitLookup[view.expandedCommit.commitHash];
+			if (typeof curHashIndex !== 'number') return;
 
 			let newHashIndex = -1;
 
@@ -712,7 +715,7 @@ function observeUrls(view: GitGraphView) {
 		const urlElem = e.target !== null ? <HTMLElement | null>(<Element>e.target).closest('.' + CLASS_INTERNAL_URL) : null;
 		if (urlElem !== null) {
 
-			const value = unescapeHtml(urlElem.dataset.value!);
+			const value = urlElem.dataset.value!;
 
 			switch (urlElem.dataset.type!) {
 				case 'commit':
@@ -1049,11 +1052,11 @@ function observeTableEvents(view: GitGraphView) {
 				// requiring the deepest event target to be the label itself
 				const remoteHeadElem = <HTMLElement | null>eventTarget.closest('.gitRefHeadRemote');
 
-				let refName = unescapeHtml(eventElem.dataset.name!), isHead = eventElem.classList.contains(CLASS_REF_HEAD), isRemoteCombinedWithHead = remoteHeadElem !== null;
+				let refName = eventElem.dataset.name!, isHead = eventElem.classList.contains(CLASS_REF_HEAD), isRemoteCombinedWithHead = remoteHeadElem !== null;
 
 				if (isHead && remoteHeadElem !== null) {
 
-					refName = unescapeHtml(remoteHeadElem.dataset.fullref!);
+					refName = remoteHeadElem.dataset.fullref!;
 
 					sourceElem = remoteHeadElem;
 
@@ -1079,7 +1082,7 @@ function observeTableEvents(view: GitGraphView) {
 
 
 
-				checkoutBranchAction(view, refName, isHead ? null : unescapeHtml((isRemoteCombinedWithHead ? remoteHeadElem! : eventElem).dataset.remote!), null, target);
+				checkoutBranchAction(view, refName, isHead ? null : (isRemoteCombinedWithHead ? remoteHeadElem! : eventElem).dataset.remote!, null, target);
 
 			}
 
@@ -1132,7 +1135,7 @@ function observeTableEvents(view: GitGraphView) {
 
 				index: parseInt(commitElem.dataset.id!),
 
-				ref: unescapeHtml(eventElem.dataset.name!),
+				ref: eventElem.dataset.name!,
 
 				elem: <HTMLElement>eventElem.children[1]
 
@@ -1160,7 +1163,7 @@ function observeTableEvents(view: GitGraphView) {
 
 				if (isHead && remoteHeadElem !== null) {
 
-					target.ref = unescapeHtml(remoteHeadElem.dataset.fullref!);
+					target.ref = remoteHeadElem.dataset.fullref!;
 
 					target.elem = remoteHeadElem;
 
@@ -1174,7 +1177,7 @@ function observeTableEvents(view: GitGraphView) {
 
 				} else {
 
-					const remote = unescapeHtml((isRemoteCombinedWithHead ? remoteHeadElem! : eventElem).dataset.remote!);
+					const remote = (isRemoteCombinedWithHead ? remoteHeadElem! : eventElem).dataset.remote!;
 
 					actions = getRemoteBranchContextMenuActions(view, remote, target);
 
@@ -1478,6 +1481,13 @@ function makeTableResizable(view: GitGraphView) {
 	// Attached inside the wiring guard above: the <table> is kept across renders now, so an
 	// unguarded attach would stack one listener per renderTable call.
 	if (signal === null) return;
+	const syncColumnWidths = () => {
+		const live = view.gitRepos[view.currentRepo].columnWidths;
+		if (live !== null) {
+			columnWidths = [live[0], COLUMN_AUTO, live[1], live[2], live[3]];
+		}
+	};
+
 	tableRootElem.addEventListener('mousedown', (e) => {
 
 		// The mobile layout keeps the automatic column layout: dragging a resize handle there
@@ -1486,6 +1496,8 @@ function makeTableResizable(view: GitGraphView) {
 
 		const resizeColElem = e.target !== null ? (<HTMLElement>e.target).closest('.resizeCol') : null;
 		if (resizeColElem === null) return;
+
+		syncColumnWidths();
 
 		col = parseInt((<HTMLElement>resizeColElem).dataset.col!);
 
@@ -1510,6 +1522,8 @@ function makeTableResizable(view: GitGraphView) {
 	colHeadersElem.addEventListener('contextmenu', (e: MouseEvent) => {
 
 		handledEvent(e);
+
+		syncColumnWidths();
 
 
 

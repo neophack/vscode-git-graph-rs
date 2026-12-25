@@ -406,10 +406,12 @@ export class AutomationServer {
 				// a real, run-blocking dialog. A command that never completes must not stall the
 				// serialized chain either, so race the run timeout and fail the action instead.
 				const command = this.bridge.executeVscodeCommand(action.vscodeCommand!, context);
+				let cmdTimer: ReturnType<typeof setTimeout> | null = null;
 				const incomplete = await Promise.race([
 					command.then(() => false),
-					new Promise<boolean>((resolve) => { setTimeout(() => resolve(true), timeoutMs); })
+					new Promise<boolean>((resolve) => { cmdTimer = setTimeout(() => resolve(true), timeoutMs); })
 				]);
+				if (cmdTimer !== null) clearTimeout(cmdTimer);
 				if (incomplete) {
 					return this.record(action, mode, { ok: false, error: 'The command did not complete within ' + timeoutMs + ' ms' });
 				}

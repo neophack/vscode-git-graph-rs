@@ -37,13 +37,21 @@ export class BinaryCompareView extends Disposable {
 		new BinaryCompareView(dataSource, repo, fromHash, toHash, file, key);
 	}
 
+	public static disposeAll() {
+		for (const view of Array.from(BinaryCompareView.openViews.values())) {
+			view.dispose();
+		}
+		BinaryCompareView.openViews.clear();
+	}
+
 	private constructor(dataSource: DataSource, repo: string, private readonly fromHash: string, private readonly toHash: string, file: GitFileChange, key: string) {
 		super();
 
 		const filePath = file.newFilePath !== '' ? file.newFilePath : file.oldFilePath;
 		const toLabel = toHash === UNCOMMITTED || toHash === '' ? t('comparePresentLabel') : abbrevCommit(toHash);
 		this.panel = vscode.window.createWebviewPanel('git-graph-rs.binaryCompare', t('binaryCompareTitle', filePath, abbrevCommit(fromHash), toLabel), vscode.ViewColumn.Active, {
-			enableScripts: true
+			enableScripts: true,
+			localResourceRoots: []
 		});
 
 		this.session = createHexSession(dataSource, repo, fromHash, toHash, file);

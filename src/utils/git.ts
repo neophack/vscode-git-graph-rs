@@ -39,18 +39,14 @@ export function isValidCommitHash(commitHash: string): boolean {
  */
 export function isSafeRefName(name: string): boolean {
 	if (typeof name !== 'string' || name.length === 0) return false;
-	if (name[0] === '-' || name[0] === '.') return false;
-	if (name.endsWith('/') || name.endsWith('.') || name.endsWith('.lock')) return false;
-	// Reject ASCII control characters (including newlines), and characters disallowed in ref names
-	if (/[\u0000-\u001f\u007f]/.test(name)) return false;
-	return ['..', '@{', '\\', '^', ':', '?', '[', '*'].every((seq) => name.indexOf(seq) === -1);
+	if (name[0] === '-' || name[0] === '/' || name.endsWith('/') || name.endsWith('.')) return false;
+	// Reject ASCII control characters (including newlines), spaces, and characters disallowed in ref names
+	if (/[\u0000-\u0020\u007f]/.test(name)) return false;
+	if (['..', '@{', '\\', '~', '^', ':', '?', '[', '*'].some((seq) => name.indexOf(seq) !== -1)) return false;
+	return name.split('/').every((comp) => comp.length > 0 && comp[0] !== '.' && !comp.endsWith('.lock'));
 }
 
 const STASH_SELECTOR_REGEX = /^refs\/stash@\{\d+\}$/;
-
-/**
- * Check whether a stash selector received from an untrusted source matches the expected
- * `stash@{N}` format, and therefore cannot be misinterpreted by git as an option.
 
 /**
  * Check whether a stash selector received from an untrusted source matches the expected

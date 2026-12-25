@@ -35,10 +35,16 @@ function hasMarkdown(text: string): boolean {
 }
 
 const MARKDOWN_SAFE_URL_SCHEME = /^(?:https?:\/\/|mailto:)/i;
+const MARKDOWN_SAFE_IMAGE_SCHEME = /^https?:\/\//i;
 
-/** NULL for anything but an http(s)/mailto URL - blocks `javascript:` and other dangerous schemes from ever reaching a rendered `href`/`src`. */
+/** NULL for anything but an http(s)/mailto URL - blocks `javascript:` and other dangerous schemes from ever reaching a rendered `href`. */
 function markdownSafeUrl(url: string | number | null): string | null {
 	return typeof url === 'string' && MARKDOWN_SAFE_URL_SCHEME.test(url) ? url : null;
+}
+
+/** NULL for anything but an http(s) URL - disallows `mailto:` and other non-HTTP schemes for image sources. */
+function markdownSafeImageUrl(url: string | number | null): string | null {
+	return typeof url === 'string' && MARKDOWN_SAFE_IMAGE_SCHEME.test(url) ? url : null;
 }
 
 /**
@@ -167,8 +173,9 @@ function renderMarkdownLeaf(token: MarkdownItToken): string {
 		case 'hardbreak':
 			return '<br>';
 		case 'image': {
-			const url = markdownSafeUrl(token.attrGet('src'));
-			return url === null ? escapeHtml(token.content) : '<img src="' + escapeHtml(url) + '" alt="' + escapeHtml(token.content) + '">';
+			// Render remote http(s) images as external links so the CSP (`img-src data:;`) is honoured and remote tracking pixels are never fetched automatically.
+			const url = markdownSafeImageUrl(token.attrGet('src'));
+			return url === null ? escapeHtml(token.content) : '<a class="' + CLASS_EXTERNAL_URL + '" href="' + escapeHtml(url) + '" tabindex="-1">' + escapeHtml(token.content || url) + '</a>';
 		}
 		case 'html_block':
 		case 'html_inline':

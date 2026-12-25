@@ -633,7 +633,7 @@ class SettingsWidget {
 						// following the gerrit.fetchLimit Extension Setting again; a value is clamped
 						// into the 1..10000 range the setting allows
 						const raw = String(values[0]).trim();
-						const parsed = parseInt(raw, 10);
+						const parsed = /^\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
 						const limit = raw !== '' && Number.isFinite(parsed) && parsed >= 1 ? Math.min(Math.floor(parsed), 10000) : null;
 						this.view.saveRepoStateValue(this.currentRepo, 'gerritFetchLimit', limit);
 						this.render();
@@ -1051,7 +1051,8 @@ class SettingsWidget {
 		const elem = <HTMLInputElement | null>document.getElementById(id);
 		if (elem === null) return;
 		elem.addEventListener('change', () => {
-			const value = parseInt(elem.value, 10);
+			const raw = elem.value.trim();
+			const value = /^\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
 			if (isNaN(value) || value < min || value > max) {
 				elem.value = String(current);
 				return;
@@ -1248,10 +1249,9 @@ class SettingsWidget {
 			let issueRegex = (<string>values[0]).trim(), issueUrl = (<string>values[1]).trim(), useGlobally = <boolean>values[2];
 			let regExpParseError = null;
 			try {
-				if (issueRegex.indexOf('(') === -1 || issueRegex.indexOf(')') === -1) {
+				new RegExp(issueRegex, 'gu');
+				if (new RegExp('(?:' + issueRegex + ')|', 'u').exec('')!.length <= 1) {
 					regExpParseError = strings.settingsIssueRegexNoGroup;
-				} else if (new RegExp(issueRegex, 'gu')) {
-					regExpParseError = null;
 				}
 			} catch (e) {
 				regExpParseError = (<Error>e).message;
@@ -1260,7 +1260,7 @@ class SettingsWidget {
 				dialog.showError(strings.settingsInvalidIssueRegex, regExpParseError, strings.settingsGoBack, () => {
 					this.showIssueLinkingDialog(issueRegex, issueUrl, useGlobally, isEdit);
 				});
-			} else if (!(/\$([1-9][0-9]*)/.test(issueUrl))) {
+			} else if (!isSafeHttpUrl(issueUrl) || !(/\$([1-9][0-9]*)/.test(issueUrl))) {
 				dialog.showError(strings.settingsInvalidIssueUrl, strings.settingsIssueUrlNoPlaceholders, strings.settingsGoBack, () => {
 					this.showIssueLinkingDialog(issueRegex, issueUrl, useGlobally, isEdit);
 				});
@@ -1363,7 +1363,7 @@ class SettingsWidget {
 
 			if (config.sourceRemote !== newSourceRemote) {
 				config.sourceRemote = newSourceRemote;
-				const match = newSourceUrl !== null ? newSourceUrl.match(/^(https?:\/\/|git@)[^/:]+[/:]([^/]+)\/([^/]*?)(.git|)$/) : null;
+				const match = newSourceUrl !== null ? newSourceUrl.match(/^(https?:\/\/|git@)[^/:]+[/:]([^/]+)\/([^/]*?)(\.git)?$/) : null;
 				config.sourceOwner = match !== null ? match[2] : '';
 				config.sourceRepo = match !== null ? match[3] : '';
 			}
@@ -1375,7 +1375,7 @@ class SettingsWidget {
 			if (config.destRemote !== newDestRemote) {
 				config.destRemote = newDestRemote;
 				if (newDestRemote !== null) {
-					const match = newDestUrl !== null ? newDestUrl.match(/^(https?:\/\/|git@)[^/:]+[/:]([^/]+)\/([^/]*?)(.git|)$/) : null;
+					const match = newDestUrl !== null ? newDestUrl.match(/^(https?:\/\/|git@)[^/:]+[/:]([^/]+)\/([^/]*?)(\.git)?$/) : null;
 					config.destOwner = match !== null ? match[2] : '';
 					config.destRepo = match !== null ? match[3] : '';
 					const branches = this.view.getBranches()

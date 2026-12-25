@@ -165,7 +165,7 @@ class WorktreeDialog {
 			+ '<span class="worktreeNodePath" title="' + escapeHtml(worktree.path) + '">' + escapeHtml(worktree.path) + '</span>'
 			+ badges
 			+ '</div>'
-			+ '<div class="worktreeNodeMeta">' + branchText + '<span class="worktreeCommitHash" title="' + escapeHtml(worktree.hash) + '">' + abbrevCommit(worktree.hash) + '</span></div>'
+			+ '<div class="worktreeNodeMeta">' + branchText + '<span class="worktreeCommitHash" title="' + escapeHtml(worktree.hash) + '">' + escapeHtml(abbrevCommit(worktree.hash)) + '</span></div>'
 			+ '</div>'
 			+ '<div class="worktreeNodeActions">'
 			+ openBtn

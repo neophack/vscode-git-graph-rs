@@ -8,7 +8,7 @@
 //! deliberately stays in the webview. It is a rendering decision that depends on the viewport, and
 //! the engine's job ends at producing the commits and their parent relationships.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::Result;
 use crate::log::{self, WalkOptions};
@@ -90,17 +90,20 @@ pub fn load_commits(repo: &Repo, options: &LogOptions) -> Result<GitCommitData> 
         hide_branches: options.hide_branches.clone(),
         show_change_refs: options.gerrit_show_change_refs,
     };
+    // Share one warm borrowed handle across ref scanning, tip resolution, commit walk and Gerrit
+    // pinning so the object cache stays hot through every stage of the page load.
+    let git = repo.borrow();
     // A failed ref scan is propagated (see `repo_info`), not served as an empty graph. The stash
     // is skipped with `show_stashes`: an empty list keeps its base hashes out of the walk tips
     // and its rows out of the graph, which is the whole of the three things a disabled stash does.
-    let snapshot = read_refs(repo, &ref_options)?;
+    let snapshot = crate::refs::read_refs_in(&git, &ref_options)?;
     let stashes = if options.show_stashes {
         read_stashes(repo).unwrap_or_default()
     } else {
         Vec::new()
     };
 
-    let tips = resolve_tips(repo, options, &snapshot.ref_data, &stashes)?;
+    let tips = resolve_tips(&git, options, &snapshot.ref_data, &stashes)?;
     if tips.is_empty() {
         // A repository with no commits yet renders an empty graph rather than an error.
         return Ok(GitCommitData {
@@ -113,13 +116,13 @@ pub fn load_commits(repo: &Repo, options: &LogOptions) -> Result<GitCommitData> 
     // One extra commit is requested so that the view can tell whether a "Load More" button is
     // needed, without a second query to find out.
     let walk_options = WalkOptions {
-        limit: options.max_commits as usize + 1,
+        limit: (options.max_commits as usize).saturating_add(1),
         ordering: options.commit_ordering,
         first_parent_only: options.only_follow_first_parent,
         authors: options.authors.clone(),
         filter_paths: options.filter_paths.clone(),
     };
-    let mut records = log::walk(repo, &tips, &walk_options)?;
+    let mut records = log::walk_in(&git, &tips, &walk_options)?;
 
     let more_commits_available = records.len() > options.max_commits as usize;
     if more_commits_available {
@@ -130,9 +133,10 @@ pub fn load_commits(repo: &Repo, options: &LogOptions) -> Result<GitCommitData> 
     // the newest commits only: a change whose patchset is older than the page would lose its row
     // — and with it the badge the fetch limit promised. Those commits are pinned onto the page.
     if let Some(gerrit_refs) = &options.gerrit_refs {
-        let pinned = log::resolve_tips(repo, gerrit_refs)?;
-        log::pin_commits(repo, &mut records, &pinned)?;
+        let pinned = log::resolve_tips_in(&git, gerrit_refs)?;
+        log::pin_commits_in(&git, &mut records, &pinned)?;
     }
+    drop(git);
 
     let mut commits: Vec<GitCommit> = records
         .into_iter()
@@ -154,9 +158,10 @@ pub fn load_commits(repo: &Repo, options: &LogOptions) -> Result<GitCommitData> 
     insert_stashes(&stashes, &mut commits);
     annotate_refs(&snapshot.ref_data, options, &mut commits);
 
-    let mut tags: Vec<String> = Vec::new();
+    let mut seen_tags: HashSet<&str> = HashSet::with_capacity(snapshot.ref_data.tags.len());
+    let mut tags: Vec<String> = Vec::with_capacity(snapshot.ref_data.tags.len());
     for tag in &snapshot.ref_data.tags {
-        if !tags.contains(&tag.name) {
+        if seen_tags.insert(tag.name.as_str()) {
             tags.push(tag.name.clone());
         }
     }
@@ -173,7 +178,7 @@ pub fn load_commits(repo: &Repo, options: &LogOptions) -> Result<GitCommitData> 
 
 /// The revisions the walk starts from.
 fn resolve_tips(
-    repo: &Repo,
+    git: &gix::Repository,
     options: &LogOptions,
     ref_data: &GitRefData,
     stashes: &[GitStash],
@@ -209,7 +214,7 @@ fn resolve_tips(
                     ref_data
                         .remotes
                         .iter()
-                        .filter(|remote| !remote.name.contains("/changes/"))
+                        .filter(|remote| !crate::refs::is_gerrit_change_ref(&remote.name))
                         .map(|remote| remote.hash.clone()),
                 );
             }
@@ -235,7 +240,7 @@ fn resolve_tips(
         revisions.extend(gerrit_refs.iter().cloned());
     }
 
-    log::resolve_tips(repo, &revisions)
+    log::resolve_tips_in(git, &revisions)
 }
 
 /// Add the "Uncommitted Changes" row above HEAD, when there is anything uncommitted.
@@ -359,6 +364,10 @@ fn annotate_refs(ref_data: &GitRefData, options: &LogOptions, commits: &mut [Git
         }
     }
 
+    // Sort remotes longest-first once so a remote like `origin/sub` matches before `origin`.
+    let mut remotes_longest_first: Vec<&str> = options.remotes.iter().map(String::as_str).collect();
+    remotes_longest_first.sort_by_key(|name| std::cmp::Reverse(name.len()));
+
     for remote in &ref_data.remotes {
         if let Some(&index) = lookup.get(&remote.hash) {
             // The ref name starts with the remote it belongs to, unless that remote has since been
@@ -366,13 +375,13 @@ fn annotate_refs(ref_data: &GitRefData, options: &LogOptions, commits: &mut [Git
             // formatting one per remote ref (`remote.name.strip_prefix` on each configured remote
             // in turn): a Gerrit repository carries tens of thousands of change refs.
             let mut owner = None;
-            for name in &options.remotes {
+            for &name in &remotes_longest_first {
                 if remote
                     .name
-                    .strip_prefix(name.as_str())
+                    .strip_prefix(name)
                     .is_some_and(|rest| rest.starts_with('/'))
                 {
-                    owner = Some(name.clone());
+                    owner = Some(name.to_string());
                     break;
                 }
             }

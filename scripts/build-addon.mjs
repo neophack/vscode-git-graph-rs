@@ -96,12 +96,15 @@ function cargoArtifactName(target) {
 function buildEnvironment() {
 	const probe = spawnSync('zig', ['version'], { encoding: 'utf8', shell: true });
 	if (probe.status === 0) return process.env;
-	const locate = spawnSync('python', ['-c', 'import ziglang, os; print(os.path.dirname(ziglang.__file__))'], { encoding: 'utf8' });
-	if (locate.status === 0) {
-		const zigDirectory = locate.stdout.trim();
-		if (zigDirectory !== '' && fs.existsSync(path.join(zigDirectory, 'zig.exe'))) {
-			const separator = process.platform === 'win32' ? ';' : ':';
-			return { ...process.env, PATH: `${process.env.PATH}${separator}${zigDirectory}` };
+	for (const pythonCmd of ['python3', 'python']) {
+		const locate = spawnSync(pythonCmd, ['-c', 'import ziglang, os; print(os.path.dirname(ziglang.__file__))'], { encoding: 'utf8' });
+		if (locate.status === 0) {
+			const zigDirectory = locate.stdout.trim();
+			const zigExe = process.platform === 'win32' ? 'zig.exe' : 'zig';
+			if (zigDirectory !== '' && fs.existsSync(path.join(zigDirectory, zigExe))) {
+				const separator = process.platform === 'win32' ? ';' : ':';
+				return { ...process.env, PATH: `${process.env.PATH}${separator}${zigDirectory}` };
+			}
 		}
 	}
 	return process.env;
@@ -195,6 +198,17 @@ function buildWindowsArm64Locally(options, target, directory) {
 	place(artifact, target, directory, options);
 }
 
+function compareNumericVersions(a, b) {
+	const pa = a.split(/[^0-9]+/).filter(Boolean).map(Number);
+	const pb = b.split(/[^0-9]+/).filter(Boolean).map(Number);
+	const len = Math.max(pa.length, pb.length);
+	for (let i = 0; i < len; i++) {
+		const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+		if (diff !== 0) return diff;
+	}
+	return a.localeCompare(b);
+}
+
 /** The Windows SDK's ARM64 import-library directories, from the newest SDK on disk. */
 function findWindowsKitsArm64() {
 	const root = process.env.GGR_WINDOWS_KITS ?? 'C:\\Program Files (x86)\\Windows Kits\\10\\Lib';
@@ -205,7 +219,7 @@ function findWindowsKitsArm64() {
 			fs.existsSync(path.join(root, version, 'um', 'arm64', 'kernel32.lib')) &&
 			fs.existsSync(path.join(root, version, 'ucrt', 'arm64', 'libucrt.lib'))
 		)
-		.sort();
+		.sort(compareNumericVersions);
 	if (versions.length === 0) return null;
 	const latest = versions[versions.length - 1];
 	return {
@@ -241,9 +255,10 @@ function extractArm64CrtLibraries(vsix) {
 	fs.mkdirSync(extracted, { recursive: true });
 	const zip = path.join(cacheRoot, 'crt.zip');
 	fs.copyFileSync(vsix, zip);
+	const psQuote = (value) => "'" + value.replace(/'/g, "''") + "'";
 	const expand = spawnSync(
 		'powershell',
-		['-NoProfile', '-Command', `Expand-Archive -LiteralPath "${zip}" -DestinationPath "${extracted}" -Force`],
+		['-NoProfile', '-Command', `Expand-Archive -LiteralPath ${psQuote(zip)} -DestinationPath ${psQuote(extracted)} -Force`],
 		{ stdio: 'inherit' }
 	);
 	if (expand.status !== 0) {
@@ -365,7 +380,7 @@ function main() {
 	// not engage (it considers the request redundant), so the pieces are assembled directly.
 	const forcedSameFamilyCross =
 		options.crossCompile && target !== host && osFamilyOf(target) === osFamilyOf(host);
-	if (forcedSameFamilyCross && osFamilyOf(target) === 'windows') {
+	if (forcedSameFamilyCross && osFamilyOf(target) === 'windows' && target === 'aarch64-pc-windows-msvc') {
 		buildWindowsArm64Locally(options, target, directory);
 		return;
 	}

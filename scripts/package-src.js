@@ -1,4 +1,3 @@
-const cp = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -158,7 +157,7 @@ function replaceInCode(source, search, replacement) {
 				lastCodeChar = c;
 				lastCodeWord = '';
 			}
-		} else if (source.startsWith(search, i) && lastCodeChar !== '.') {
+		} else if (source.startsWith(search, i) && lastCodeChar !== '.' && !IDENTIFIER_PART.test(lastCodeChar)) {
 			output += replacement;
 			i += search.length;
 			count++;
@@ -180,22 +179,39 @@ function replaceInCode(source, search, replacement) {
 	return { text: output, count: count };
 }
 
-// Adjust any scripts that require the Node.js File System Module to use the Node.js version (as Electron overrides the fs module with its own version of the module)
-fs.readdirSync(OUT_DIRECTORY).forEach((fileName) => {
-	if (fileName.endsWith('.js')) {
-		const scriptFilePath = path.join(OUT_DIRECTORY, fileName);
-		const mapFilePath = scriptFilePath + '.map';
+// Adjust any scripts (recursively under out/) that require the Node.js File System Module to use
+// the Node.js version (as Electron overrides the fs module with its own ASAR-aware version).
+function walkJsFiles(directory) {
+	const results = [];
+	for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+		const fullPath = path.join(directory, entry.name);
+		if (entry.isDirectory()) {
+			results.push(...walkJsFiles(fullPath));
+		} else if (entry.isFile() && entry.name.endsWith('.js')) {
+			results.push(fullPath);
+		}
+	}
+	return results;
+}
 
-		let script = fs.readFileSync(scriptFilePath).toString();
-		const adjusted = replaceInCode(script, 'require("fs")', 'requireWithFallback("original-fs", "fs")');
-		if (adjusted.count > 0) {
-			// Adjust the requirement (the helper is undefined until injected, and the injection
-			// point is the directive every compiled module starts with)
-			adjusted.text = adjusted.text.replace('"use strict";', '"use strict";\r\nfunction requireWithFallback(electronModule, nodeModule) { try { return require(electronModule); } catch (err) {} return require(nodeModule); }');
-			fs.writeFileSync(scriptFilePath, adjusted.text);
+walkJsFiles(OUT_DIRECTORY).forEach((scriptFilePath) => {
+	const mapFilePath = scriptFilePath + '.map';
 
-			// Adjust the mapping file, as we added requireWithFallback on a new line at the start of the file.
-			let data = JSON.parse(fs.readFileSync(mapFilePath).toString());
+	let script = fs.readFileSync(scriptFilePath, 'utf8');
+	if (script.includes('function requireWithFallback(')) {
+		return;
+	}
+	const adjusted = replaceInCode(script, 'require("fs")', 'requireWithFallback("original-fs", "fs")');
+	if (adjusted.count > 0) {
+		const eol = script.includes('\r\n') ? '\r\n' : '\n';
+		// Adjust the requirement (the helper is undefined until injected, and the injection
+		// point is the directive every compiled module starts with)
+		adjusted.text = adjusted.text.replace('"use strict";', '"use strict";' + eol + 'function requireWithFallback(electronModule, nodeModule) { try { return require(electronModule); } catch (err) {} return require(nodeModule); }');
+		fs.writeFileSync(scriptFilePath, adjusted.text);
+
+		// Adjust the mapping file, as we added requireWithFallback on a new line at the start of the file.
+		if (fs.existsSync(mapFilePath)) {
+			let data = JSON.parse(fs.readFileSync(mapFilePath, 'utf8'));
 			data.mappings = ';' + data.mappings;
 			fs.writeFileSync(mapFilePath, JSON.stringify(data));
 		}

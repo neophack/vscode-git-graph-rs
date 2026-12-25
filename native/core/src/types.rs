@@ -319,6 +319,47 @@ pub struct GitActivityCell {
     pub count: usize,
 }
 
+/// Both Statistics view series computed in one history walk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRepoStatistics {
+    pub authors: Vec<GitAuthorStat>,
+    pub activity: Vec<GitActivityCell>,
+}
+
+/// One entry of a reference's reflog, matching `DataSource.getReflog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitReflogEntry {
+    pub hash: String,
+    pub abbrev_hash: String,
+    pub selector: String,
+    pub date: i64,
+    pub message: String,
+    pub dangling: bool,
+}
+
+/// One page of a reference's reflog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitReflogData {
+    pub entries: Vec<GitReflogEntry>,
+    pub more_available: bool,
+}
+
+/// One worktree of a repository, matching `git worktree list --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorktree {
+    pub path: String,
+    pub hash: String,
+    pub branch: Option<String>,
+    pub is_main: bool,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+}
+
 /// One hit of a commit-message search, as the Find dialogue lists them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -16,7 +16,7 @@
 	"homepage": "https://github.com/neophack/vscode-git-graph-rs#readme",
 	"engines": {
 		"vscode": "^1.42.0",
-		"node": ">=18"
+		"node": ">=22"
 	},
 	"extensionKind": [
 		"workspace"
@@ -72,22 +72,25 @@
 			"**/*.d.ts"
 		]
 	},
-	"dependencies": {
-		"iconv-lite": "0.5.0"
+	"overrides": {
+		"@azure/msal-node": "^7.2.5",
+		"cross-spawn": "^7.0.6",
+		"glob": "^15.0.10",
+		"minimatch": "^11.0.22",
+		"qs": "^6.17.2"
 	},
 	"devDependencies": {
-		"@napi-rs/cli": "^3.8.6",
-		"@types/iconv-lite": "^0.0.1",
+		"@napi-rs/cli": "^3.13.0",
 		"@types/node": "^22.0.0",
-		"@types/vscode": "1.38.0",
-		"@vscode/vsce": "^2.19.0",
+		"@types/vscode": "^1.42.0",
+		"@vscode/vsce": "^4.1.1",
 		"c8": "^12.0.0",
-		"esbuild": "^0.25.12",
-		"highlight.js": "^11.12.0",
-		"jsdom": "^29.1.1",
-		"markdown-it": "^12.3.2",
-		"sharp": "^0.35.3",
-		"typescript": "^5.4.0"
+		"esbuild": "^0.28.2",
+		"highlight.js": "^11.13.0",
+		"jsdom": "^31.3.0",
+		"markdown-it": "^15.2.1",
+		"sharp": "^0.35.6",
+		"typescript": "^5.9.3"
 	},
 	"contributes": {
 		"commands": [
@@ -354,6 +357,14 @@
 								"reset": {
 									"type": "boolean",
 									"title": "%config.git-graph-rs.contextMenuActionsVisibility.commit.reset.title%"
+								},
+								"undo": {
+									"type": "boolean",
+									"title": "%config.git-graph-rs.contextMenuActionsVisibility.commit.undo.title%"
+								},
+								"editMessage": {
+									"type": "boolean",
+									"title": "%config.git-graph-rs.contextMenuActionsVisibility.commit.editMessage.title%"
 								},
 								"fixup": {
 									"type": "boolean",
@@ -623,6 +634,7 @@
 				"git-graph-rs.avatars.gitlabToken": {
 					"type": "string",
 					"default": "",
+					"scope": "application",
 					"description": "%config.git-graph-rs.avatars.gitlabToken.description%"
 				},
 				"git-graph-rs.commitAuthors": {
@@ -899,7 +911,7 @@
 					"items": {
 						"type": "string",
 						"description": "%config.git-graph-rs.graph.colours.items.description%",
-						"pattern": "^\\s*(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8}|rgb[a]?\\s*\\(\\d{1,3},\\s*\\d{1,3},\\s*\\d{1,3}\\))\\s*$"
+						"pattern": "^\\s*(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8}|rgb\\s*\\(\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*\\)|rgba\\s*\\(\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*,\\s*(?:0|1|0?\\.\\d+)\\s*\\))\\s*$"
 					},
 					"default": [
 						"#0085d9",
@@ -1196,6 +1208,7 @@
 						"type": "string"
 					},
 					"default": [],
+					"scope": "machine",
 					"description": "%config.git-graph-rs.repository.extDiffToolArgs.description%"
 				},
 				"git-graph-rs.repository.commits.fetchAvatars": {
@@ -1406,6 +1419,7 @@
 				"git-graph-rs.gerrit.remote": {
 					"type": "string",
 					"default": "origin",
+					"scope": "machine",
 					"description": "%config.git-graph-rs.gerrit.remote.description%"
 				},
 				"git-graph-rs.gerrit.fetchLimit": {

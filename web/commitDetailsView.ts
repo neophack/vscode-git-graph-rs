@@ -58,6 +58,15 @@ function closeCommitDetails(view: GitGraphView, saveAndRender: boolean) {
 
 	closeCdvContextMenuIfOpen(expandedCommit);
 
+	if (expandedCommit.lineCounts.scrollTimer !== 0) {
+		window.clearTimeout(expandedCommit.lineCounts.scrollTimer);
+		expandedCommit.lineCounts.scrollTimer = 0;
+	}
+	if (expandedCommit.lineCounts.chunkTimer !== 0) {
+		window.clearTimeout(expandedCommit.lineCounts.chunkTimer);
+		expandedCommit.lineCounts.chunkTimer = 0;
+	}
+
 	view.expandedCommit = null;
 
 	if (saveAndRender) {
@@ -79,7 +88,7 @@ function showCommitDetails(view: GitGraphView, commitDetails: GG.GitCommitDetail
 
 	const expandedCommit = view.expandedCommit;
 
-	if (expandedCommit === null || expandedCommit.commitElem === null || expandedCommit.commitHash !== commitDetails.hash || expandedCommit.compareWithHash !== null) return;
+	if (expandedCommit === null || (!isCdvDocked(view) && expandedCommit.commitElem === null) || expandedCommit.commitHash !== commitDetails.hash || expandedCommit.compareWithHash !== null) return;
 
 
 
@@ -109,7 +118,7 @@ function showCommitDetails(view: GitGraphView, commitDetails: GG.GitCommitDetail
 
 	}
 
-	expandedCommit.commitElem.classList.add(CLASS_COMMIT_DETAILS_OPEN);
+	if (expandedCommit.commitElem !== null) expandedCommit.commitElem.classList.add(CLASS_COMMIT_DETAILS_OPEN);
 
 	expandedCommit.loading = false;
 
@@ -132,7 +141,7 @@ const FILE_TREE_EAGER_MAX = 200;
 
 function createFileTree(view: GitGraphView, gitFiles: ReadonlyArray<GG.GitFileChange>, codeReview: GG.CodeReview | null) {
 
-	let contents: FileTreeFolderContents = {}, i, j, path, absPath, cur: FileTreeFolder;
+	let contents: FileTreeFolderContents = Object.create(null), i, j, path, absPath, cur: FileTreeFolder;
 
 	let files: FileTreeFolder = { type: 'folder', name: '', folderPath: '', contents: contents, open: true, reviewed: true };
 
@@ -155,7 +164,7 @@ function createFileTree(view: GitGraphView, gitFiles: ReadonlyArray<GG.GitFileCh
 
 			absPath += '/' + path[j];
 
-			if (typeof view.gitRepos[absPath] !== 'undefined') {
+			if (Object.prototype.hasOwnProperty.call(view.gitRepos, absPath)) {
 
 				if (typeof cur.contents[path[j]] === 'undefined') {
 
@@ -169,15 +178,22 @@ function createFileTree(view: GitGraphView, gitFiles: ReadonlyArray<GG.GitFileCh
 
 				if (typeof cur.contents[path[j]] === 'undefined') {
 
-					contents = {};
+					contents = Object.create(null);
 
 					cur.contents[path[j]] = { type: 'folder', name: path[j], folderPath: absPath.substring(view.currentRepo.length + 1), contents: contents, open: expandedFolders, reviewed: true };
 
+				} else if (cur.contents[path[j]].type !== 'folder') {
+					// Guard against file-vs-folder path collisions in malformed or history-rewritten diffs.
+					break;
 				}
 
 				cur = <FileTreeFolder>cur.contents[path[j]];
 
 			} else if (path[j] !== '') {
+
+				if (typeof cur.contents[path[j]] !== 'undefined' && cur.contents[path[j]].type === 'folder') {
+					continue;
+				}
 
 				cur.contents[path[j]] = { type: 'file', name: path[j], index: i, reviewed: remainingFiles === null || !remainingFiles.has(gitFiles[i].newFilePath) };
 
@@ -276,7 +292,7 @@ function showCommitComparison(view: GitGraphView, commitHash: string, compareWit
 
 	const expandedCommit = view.expandedCommit;
 
-	if (expandedCommit === null || expandedCommit.commitElem === null || expandedCommit.compareWithElem === null || expandedCommit.commitHash !== commitHash || expandedCommit.compareWithHash !== compareWithHash) return;
+	if (expandedCommit === null || (!isCdvDocked(view) && (expandedCommit.commitElem === null || expandedCommit.compareWithElem === null)) || expandedCommit.commitHash !== commitHash || expandedCommit.compareWithHash !== compareWithHash) return;
 
 
 
@@ -302,9 +318,9 @@ function showCommitComparison(view: GitGraphView, commitHash: string, compareWit
 
 	}
 
-	expandedCommit.commitElem.classList.add(CLASS_COMMIT_DETAILS_OPEN);
+	if (expandedCommit.commitElem !== null) expandedCommit.commitElem.classList.add(CLASS_COMMIT_DETAILS_OPEN);
 
-	expandedCommit.compareWithElem.classList.add(CLASS_COMMIT_DETAILS_OPEN);
+	if (expandedCommit.compareWithElem !== null) expandedCommit.compareWithElem.classList.add(CLASS_COMMIT_DETAILS_OPEN);
 
 	expandedCommit.loading = false;
 
@@ -357,6 +373,7 @@ function initialiseLineCounts(view: GitGraphView) {
 	state.byPath = new Map<string, number>();
 
 	state.chunkInFlight = false;
+	state.chunkFirstPath = null;
 
 	if (commitOrder.to === UNCOMMITTED) {
 
@@ -397,9 +414,17 @@ function initialiseLineCounts(view: GitGraphView) {
 
 	state.queue = queue;
 
+	if (state.chunkTimer !== 0) {
+		window.clearTimeout(state.chunkTimer);
+		state.chunkTimer = 0;
+	}
+
 	scheduleVisibleLineCounts(view);
 
-	window.setTimeout(() => pumpLineCountsChunk(view), LINE_COUNTS_CHUNK_DELAY);
+	state.chunkTimer = window.setTimeout(() => {
+		if (view.expandedCommit !== null) view.expandedCommit.lineCounts.chunkTimer = 0;
+		pumpLineCountsChunk(view);
+	}, LINE_COUNTS_CHUNK_DELAY);
 
 }
 
@@ -531,9 +556,12 @@ function pumpLineCountsChunk(view: GitGraphView) {
 
 	if (queue.length === 0) return;
 
-	expandedCommit.lineCounts.chunkInFlight = true;
+	const batch = queue.splice(0, LINE_COUNTS_CHUNK_SIZE);
 
-	requestLineCounts(view, queue.splice(0, LINE_COUNTS_CHUNK_SIZE));
+	expandedCommit.lineCounts.chunkInFlight = true;
+	expandedCommit.lineCounts.chunkFirstPath = batch[0];
+
+	requestLineCounts(view, batch);
 
 }
 
@@ -548,9 +576,12 @@ function applyLineCounts(view: GitGraphView, msg: GG.ResponseCommitFileCounts) {
 
 	if (expandedCommit === null || expandedCommit.fileChanges === null || expandedCommit.lineCounts.pending === null) return;
 
-	if (expandedCommit.commitHash !== msg.commitHash || expandedCommit.compareWithHash !== msg.compareWithHash) return; // a stale reply for a view that is no longer open
+	if ((msg.repo !== undefined && msg.repo !== view.currentRepo) || expandedCommit.commitHash !== msg.commitHash || expandedCommit.compareWithHash !== msg.compareWithHash) return; // a stale reply for a view that is no longer open
 
-	expandedCommit.lineCounts.chunkInFlight = false;
+	if (msg.error !== null || !Array.isArray(msg.paths) || msg.paths.length === 0 || msg.paths[0] === expandedCommit.lineCounts.chunkFirstPath) {
+		expandedCommit.lineCounts.chunkInFlight = false;
+		expandedCommit.lineCounts.chunkFirstPath = null;
+	}
 
 	const filesElem = document.getElementById('cdvFiles');
 
@@ -635,7 +666,7 @@ function renderCommitDetailsView(view: GitGraphView, refresh: boolean) {
 
 	const expandedCommit = view.expandedCommit;
 
-	if (expandedCommit === null || expandedCommit.commitElem === null) return;
+	if (expandedCommit === null || (!isCdvDocked(view) && expandedCommit.commitElem === null)) return;
 
 
 
@@ -675,13 +706,13 @@ function renderCommitDetailsView(view: GitGraphView, refresh: boolean) {
 
 			document.body.appendChild(elem);
 
-		} else {
+		} else if (expandedCommit.commitElem !== null) {
 
 			insertAfter(elem, expandedCommit.commitElem);
 
 		}
 
-	} else if (!isDocked && elem.previousElementSibling !== expandedCommit.commitElem) {
+	} else if (!isDocked && expandedCommit.commitElem !== null && elem.previousElementSibling !== expandedCommit.commitElem) {
 
 		// The row identity changed under it (e.g. a table rebuild elsewhere) - move the EXISTING
 		// element to sit after the (possibly new) commit row instead of destroying and recreating
@@ -759,7 +790,8 @@ function renderCommitDetailsView(view: GitGraphView, refresh: boolean) {
 
 						: strings.noneValue;
 
-					html += '<span class="cdvSummaryTop' + (expandedCommit.avatar !== null ? ' withAvatar' : '') + '"><span class="cdvSummaryTopRow"><span class="cdvSummaryKeyValues">'
+					const safeAvatar = expandedCommit.avatar !== null && isSafeAvatarSrc(expandedCommit.avatar) ? expandedCommit.avatar : null;
+					html += '<span class="cdvSummaryTop' + (safeAvatar !== null ? ' withAvatar' : '') + '"><span class="cdvSummaryTopRow"><span class="cdvSummaryKeyValues">'
 
 						+ strings.cdvCommitLabel + escapeHtml(commitDetails.hash) + '<br>'
 
@@ -775,7 +807,7 @@ function renderCommitDetailsView(view: GitGraphView, refresh: boolean) {
 
 						+ '</span>'
 
-						+ (expandedCommit.avatar !== null ? '<span class="cdvSummaryAvatar"><img src="' + expandedCommit.avatar + '"></span>' : '')
+						+ (safeAvatar !== null ? '<span class="cdvSummaryAvatar"><img src="' + escapeHtml(safeAvatar) + '"></span>' : '')
 
 						+ '</span></span><br><br>' + renderCommitMessageBody(view, expandedCommit, commitDetails.body, textFormatter);
 
@@ -829,7 +861,7 @@ function renderCommitDetailsView(view: GitGraphView, refresh: boolean) {
 
 	if (!refresh) {
 
-		if (isDocked) {
+		if (isDocked && expandedCommit.commitElem !== null) {
 
 			let elemTop = view.getHeaderHeight() + expandedCommit.commitElem.offsetTop;
 
@@ -1470,7 +1502,7 @@ function renderMobileCommitSummary(view: GitGraphView, expandedCommit: ExpandedC
 
 /** A round avatar: the fetched one, else the author's initials on a colour derived from the name. */
 function getMobileAvatarHtml(name: string, avatar: string | null) {
-	if (avatar !== null) return '<span class="cdvmAvatar"><img src="' + avatar + '"></span>';
+	if (avatar !== null && isSafeAvatarSrc(avatar)) return '<span class="cdvmAvatar"><img src="' + escapeHtml(avatar) + '"></span>';
 	const words = name.trim().split(/\s+/).filter((w) => w !== '');
 	// A CJK name is written without spaces: its first character stands for it. (Code point ranges
 	// rather than a regex: the minifier would turn a regex's escapes into literal characters,
@@ -1666,7 +1698,7 @@ function applyCdvFileListFilter(view: GitGraphView) {
 
 		const folder = getChildByPathSegment(expandedCommit.fileTree, decodeURIComponent(folders[i].dataset.folderpath!));
 
-		li.style.display = folder !== undefined && folder.type === 'folder' && folderContainsMatch(folder, query, expandedCommit.fileChanges) ? '' : 'none';
+		li.style.display = folder !== null && folder.type === 'folder' && folderContainsMatch(folder, query, expandedCommit.fileChanges) ? '' : 'none';
 
 	}
 
@@ -1977,7 +2009,7 @@ function makeCdvFileViewInteractive(view: GitGraphView) {
 			// the folder header span; a rebuilt row must also respect an active filter query.
 			const folder = getChildByPathSegment(expandedCommit.fileTree, decodeURIComponent(sourceElem.dataset.folderpath!));
 
-			if (folder !== undefined && folder.type === 'folder') {
+			if (folder !== null && folder.type === 'folder') {
 
 				const commitOrder = getCommitOrder(view, expandedCommit.commitHash, expandedCommit.compareWithHash === null ? expandedCommit.commitHash : expandedCommit.compareWithHash);
 
@@ -2000,7 +2032,7 @@ function makeCdvFileViewInteractive(view: GitGraphView) {
 
 
 
-	addListenerToClass('fileTreeRepo', 'click', (e) => {
+	addCdvDelegatedListener('click', 'fileTreeRepo', (e) => {
 
 		if (e.target === null) return;
 

@@ -38,6 +38,7 @@ export class BufferedQueue<T> extends Disposable {
 	 * @param item The item to enqueue.
 	 */
 	public enqueue(item: T) {
+		if (this.isDisposed()) return;
 		const itemIndex = this.queue.indexOf(item);
 		if (itemIndex > -1) {
 			this.queue.splice(itemIndex, 1);
@@ -50,7 +51,9 @@ export class BufferedQueue<T> extends Disposable {
 			}
 			this.timeout = setTimeout(() => {
 				this.timeout = null;
-				this.run();
+				if (!this.isDisposed()) {
+					void this.run();
+				}
 			}, this.bufferDuration);
 		}
 	}
@@ -64,7 +67,7 @@ export class BufferedQueue<T> extends Disposable {
 		try {
 			// Process every queued item: the loop is guarded by the queue length (rather than the
 			// truthiness of the shifted item) so that falsy items (e.g. empty strings) aren't skipped
-			while (this.queue.length > 0) {
+			while (!this.isDisposed() && this.queue.length > 0) {
 				const item = this.queue.shift()!;
 				// A rejected onItem counts as "no change": letting it escape would leave `processing`
 				// set forever, silently dropping every future enqueue
@@ -77,6 +80,10 @@ export class BufferedQueue<T> extends Disposable {
 		} finally {
 			this.processing = false;
 		}
-		if (changes) this.onChanges();
+		if (changes && !this.isDisposed()) {
+			try {
+				this.onChanges();
+			} catch (_) { }
+		}
 	}
 }

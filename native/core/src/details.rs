@@ -21,47 +21,53 @@ pub fn commit_details(repo: &Repo, hash: &str) -> Result<GitCommitDetails> {
     // A replaced commit's parents and tree are the replacement's in git; see
     // `Repo::uses_replace_refs` for why the engine cannot show them.
     repo.reject_replace_refs()?;
-    let mut details = commit_details_base(repo, hash)?;
-    details.file_changes = diff::diff_commit(repo, hash)?;
+    let git = repo.borrow();
+    let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
+    let (mut details, first_parent) = commit_details_from_commit(&git, &commit)?;
+    details.file_changes = diff::diff_commits_in(&git, first_parent, commit.id)?;
     Ok(details)
 }
 
 /// Read the commit's own fields, without touching its diff.
 pub fn commit_details_base(repo: &Repo, hash: &str) -> Result<GitCommitDetails> {
-    let id = repo.resolve_commit(hash)?;
     let git = repo.borrow();
-    let commit = git.find_commit(id).git_ctx("Could not read the commit")?;
+    let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
+    Ok(commit_details_from_commit(&git, &commit)?.0)
+}
 
-    let author = commit
+fn commit_details_from_commit(
+    git: &gix::Repository,
+    commit: &gix::Commit<'_>,
+) -> Result<(GitCommitDetails, Option<gix::ObjectId>)> {
+    let decoded = commit.decode().git_ctx("Could not decode the commit")?;
+    let author = decoded
         .author()
         .git_ctx("Could not decode the commit author")?;
-    let committer = commit
+    let committer = decoded
         .committer()
         .git_ctx("Could not decode the commit committer")?;
-    let body = commit
-        .message_raw()
-        .git_ctx("Could not decode the commit message")?;
-    let encoding = CommitEncoding::of(&commit);
+    let encoding = CommitEncoding::from_decoded(&decoded);
+    let parent_ids = crate::repository::Shallow::of(git).parents_from_decoded(&commit.id, &decoded);
+    let first_parent = parent_ids.first().copied();
 
-    Ok(GitCommitDetails {
-        hash: commit.id().detach().to_string(),
-        parents: crate::repository::Shallow::of(&git)
-            .parents(&commit)
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-        author: encoding.decode(author.name),
-        author_email: encoding.decode(author.email),
-        author_date: author.time().map(|time| time.seconds).unwrap_or(0),
-        committer: encoding.decode(committer.name),
-        committer_email: encoding.decode(committer.email),
-        committer_date: committer.time().map(|time| time.seconds).unwrap_or(0),
-        signature: read_signature(&commit),
-        // Trimmed as the CLI backend trims `%B`, so the trailing newline every message carries
-        // does not reach the view from one backend only.
-        body: encoding.decode(body).trim().to_string(),
-        file_changes: Vec::new(),
-    })
+    Ok((
+        GitCommitDetails {
+            hash: commit.id.to_string(),
+            parents: parent_ids.iter().map(ToString::to_string).collect(),
+            author: encoding.decode(author.name),
+            author_email: encoding.decode(author.email),
+            author_date: author.time().map(|time| time.seconds).unwrap_or(0),
+            committer: encoding.decode(committer.name),
+            committer_email: encoding.decode(committer.email),
+            committer_date: committer.time().map(|time| time.seconds).unwrap_or(0),
+            signature: read_signature(commit),
+            // Trimmed as the CLI backend trims `%B`, so the trailing newline every message carries
+            // does not reach the view from one backend only.
+            body: encoding.decode(decoded.message).trim().to_string(),
+            file_changes: Vec::new(),
+        },
+        first_parent,
+    ))
 }
 
 /// The details of a stash entry.
@@ -71,17 +77,19 @@ pub fn commit_details_base(repo: &Repo, hash: &str) -> Result<GitCommitDetails> 
 /// parent are appended as untracked rather than as added. As with a plain commit, the line counts
 /// are left for [`crate::diff::line_counts`], called with the stash's base as `from`.
 pub fn stash_details(repo: &Repo, hash: &str, stash: &GitCommitStash) -> Result<GitCommitDetails> {
-    let mut details = commit_details_base(repo, hash)?;
+    repo.reject_replace_refs()?;
+    let git = repo.borrow();
+    let stash_commit = crate::repository::resolve_commit_object_in(&git, hash)?;
+    let (mut details, _) = commit_details_from_commit(&git, &stash_commit)?;
 
-    let base = repo.resolve_commit(&stash.base_hash)?;
-    let stash_id = repo.resolve_commit(hash)?;
-    details.file_changes = diff::diff_commits(repo, Some(base), stash_id)?;
+    let base = crate::repository::resolve_commit_in(&git, &stash.base_hash)?;
+    details.file_changes = diff::diff_commits_in(&git, Some(base), stash_commit.id)?;
 
     if let Some(untracked) = &stash.untracked_files_hash {
         // The untracked-files commit holds them as a tree of its own, so they appear as additions
         // against the empty tree.
-        if let Ok(untracked_id) = repo.resolve_commit(untracked) {
-            for mut change in diff::diff_commits(repo, None, untracked_id)? {
+        if let Ok(untracked_id) = crate::repository::resolve_commit_in(&git, untracked) {
+            for mut change in diff::diff_commits_in(&git, None, untracked_id)? {
                 if change.kind == GitFileStatus::Added {
                     change.kind = GitFileStatus::Untracked;
                     details.file_changes.push(change);
@@ -152,16 +160,12 @@ pub fn commit_bodies(repo: &Repo, hashes: &[String]) -> Result<BTreeMap<String, 
     let git = repo.borrow();
     let mut bodies = BTreeMap::new();
     for hash in hashes {
-        let id = crate::repository::resolve_commit_in(&git, hash)?;
-        let commit = git.find_commit(id).git_ctx("Could not read the commit")?;
+        let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
+        let decoded = commit.decode().git_ctx("Could not decode the commit")?;
         // git's `%B` ends with the message's trailing newline, which the caller strips; strip it
         // here so the two spellings of "the body" agree byte for byte.
-        let body = CommitEncoding::of(&commit).decode(
-            commit
-                .message_raw()
-                .git_ctx("Could not decode the commit message")?,
-        );
-        bodies.insert(commit.id().detach().to_string(), strip_one_newline(body));
+        let body = CommitEncoding::from_decoded(&decoded).decode(decoded.message);
+        bodies.insert(commit.id.to_string(), strip_one_newline(body));
     }
     Ok(bodies)
 }
@@ -172,11 +176,12 @@ pub fn commit_subject(repo: &Repo, hash: &str) -> Result<String> {
     // The same replacement-objects refusal as [`commit_details`], whose subject this serves.
     repo.reject_replace_refs()?;
     let git = repo.borrow();
-    let id = crate::repository::resolve_commit_in(&git, hash)?;
-    let commit = git.find_commit(id).git_ctx("Could not read the commit")?;
-    let encoding = CommitEncoding::of(&commit);
-    Ok(collapse_whitespace(crate::text::commit_subject(
-        &commit, &encoding,
+    let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
+    let decoded = commit.decode().git_ctx("Could not decode the commit")?;
+    let encoding = CommitEncoding::from_decoded(&decoded);
+    Ok(collapse_whitespace(crate::text::commit_subject_from_bytes(
+        decoded.message,
+        &encoding,
     )))
 }
 
@@ -191,26 +196,23 @@ pub fn commit_summaries(
     let git = repo.borrow();
     let mut summaries = BTreeMap::new();
     for hash in hashes {
-        let id = crate::repository::resolve_commit_in(&git, hash)?;
-        let commit = git.find_commit(id).git_ctx("Could not read the commit")?;
-        let author = commit
+        let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
+        let decoded = commit.decode().git_ctx("Could not decode the commit")?;
+        let author = decoded
             .author()
             .git_ctx("Could not decode the commit author")?;
-        let encoding = CommitEncoding::of(&commit);
-        let message = encoding.decode(
-            commit
-                .message_raw()
-                .git_ctx("Could not decode the commit message")?,
-        );
+        let encoding = CommitEncoding::from_decoded(&decoded);
+        let message = encoding.decode_cow(decoded.message);
+        let hash_str = commit.id.to_string();
         let summary = GitCommitSummary {
-            hash: commit.id().detach().to_string(),
+            hash: hash_str.clone(),
             author: encoding.decode(author.name),
             email: encoding.decode(author.email),
             date: author.time().map(|time| time.seconds).unwrap_or(0),
             // `git show --format=%B` output is trimmed before use.
             message: message.trim().to_string(),
         };
-        summaries.insert(summary.hash.clone(), summary);
+        summaries.insert(hash_str, summary);
     }
     Ok(summaries)
 }
@@ -228,6 +230,7 @@ pub fn commit_summaries(
 /// As with commit signatures, a tag signature is reported as present but unverified (`E`) rather
 /// than verified.
 pub fn tag_details(repo: &Repo, tag_name: &str) -> Result<GitTagDetails> {
+    repo.reject_replace_refs()?;
     if !is_safe_tag_name(tag_name) {
         return Err(Error::invalid_argument(format!(
             "Invalid tag name was provided: {tag_name}"

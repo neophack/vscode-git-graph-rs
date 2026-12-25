@@ -23,7 +23,8 @@ const LOG_FILE_MAX_BYTES = 10 * 1024 * 1024;
  */
 export class Logger extends Disposable {
 	private readonly channel: vscode.OutputChannel;
-	private logFile: string | null;
+	private readonly logFile: string | null;
+	private logFileAvailable: boolean = false;
 	private logFileBytes: number = 0;
 	private enabled: boolean = false;
 
@@ -41,7 +42,8 @@ export class Logger extends Disposable {
 
 	/**
 	 * Enable or disable logging. Enabling starts a fresh log file; disabling stops all recording
-	 * (what was logged so far stays in the file, and can still be opened).
+	 * (what was logged so far stays in the file, and can still be opened). Transient filesystem
+	 * errors are retried the next time logging is enabled.
 	 */
 	public setEnabled(enabled: boolean): void {
 		if (enabled === this.enabled) return;
@@ -54,10 +56,14 @@ export class Logger extends Disposable {
 				if (!fs.existsSync(directory)) fs.mkdirSync(directory, { recursive: true });
 				fs.writeFileSync(this.logFile, '');
 				this.logFileBytes = 0;
+				this.logFileAvailable = true;
 			} catch {
-				// A read-only or missing storage location: the Output Channel still works.
-				this.logFile = null;
+				// A read-only or missing storage location: the Output Channel still works,
+				// and re-enabling will retry creating the file.
+				this.logFileAvailable = false;
 			}
+		} else if (!enabled) {
+			this.logFileAvailable = false;
 		}
 	}
 
@@ -72,7 +78,7 @@ export class Logger extends Disposable {
 	 * The file the log is mirrored to while enabled, or null when there is none.
 	 */
 	public getLogFile(): string | null {
-		return this.enabled ? this.logFile : null;
+		return this.enabled && this.logFileAvailable ? this.logFile : null;
 	}
 
 	/**
@@ -85,7 +91,7 @@ export class Logger extends Disposable {
 		const timestamp = date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()) + ' ' + pad2(date.getHours()) + ':' + pad2(date.getMinutes()) + ':' + pad2(date.getSeconds()) + '.' + pad3(date.getMilliseconds());
 		const line = '[' + timestamp + '] ' + message;
 		this.channel.appendLine(line);
-		if (this.logFile !== null) {
+		if (this.logFile !== null && this.logFileAvailable) {
 			try {
 				if (this.logFileBytes >= LOG_FILE_MAX_BYTES) {
 					fs.writeFileSync(this.logFile, '');
@@ -105,14 +111,14 @@ export class Logger extends Disposable {
 	 * analysis is built around (see `scripts/analyze-log.mjs`).
 	 */
 	public logCmd(cmd: string, args: string[], durationMs?: number) {
-		this.log('> ' + cmd + ' ' + args.map((arg) => arg === ''
-			? '""'
-			: arg.startsWith('--format=')
-				? '--format=...'
-				: arg.includes(' ')
-					? '"' + arg.replace(DOUBLE_QUOTE_REGEXP, '\\"') + '"'
-					: arg
-		).join(' ') + (typeof durationMs === 'number' ? ' (' + durationMs + ' ms)' : ''));
+		this.log('> ' + cmd + ' ' + args.map((arg) => {
+			if (arg === '') return '""';
+			if (arg.startsWith('--format=')) return '--format=...';
+			const redacted = redactUrlCredentials(arg);
+			return redacted.includes(' ')
+				? '"' + redacted.replace(DOUBLE_QUOTE_REGEXP, '\\"') + '"'
+				: redacted;
+		}).join(' ') + (typeof durationMs === 'number' ? ' (' + durationMs + ' ms)' : ''));
 	}
 
 	/**
@@ -138,6 +144,10 @@ function pad2(n: number) {
  * @param n The number to be padded.
  * @returns The padded number.
  */
+function redactUrlCredentials(arg: string): string {
+	return arg.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/@\s]+)@/g, '$1***@');
+}
+
 function pad3(n: number) {
 	return (n > 99 ? '' : n > 9 ? '0' : '00') + n;
 }

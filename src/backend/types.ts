@@ -332,6 +332,39 @@ export interface GitActivityCell {
 	readonly count: number;
 }
 
+/** Both Statistics view series computed in one history walk. */
+export interface GitRepoStatistics {
+	readonly authors: ReadonlyArray<GitAuthorStat>;
+	readonly activity: ReadonlyArray<GitActivityCell>;
+}
+
+/** One entry of a reference's reflog. */
+export interface GitReflogEntry {
+	readonly hash: string;
+	readonly abbrevHash: string;
+	readonly selector: string;
+	readonly date: number;
+	readonly message: string;
+	readonly dangling: boolean;
+}
+
+/** One page of a reference's reflog. */
+export interface GitReflogPage {
+	readonly entries: ReadonlyArray<GitReflogEntry>;
+	readonly moreAvailable: boolean;
+}
+
+/** One worktree of a repository (main or linked). */
+export interface GitWorktree {
+	readonly path: string;
+	readonly hash: string;
+	readonly branch: string | null;
+	readonly isMain: boolean;
+	readonly detached: boolean;
+	readonly locked: boolean;
+	readonly prunable: boolean;
+}
+
 /* ---------- Tag details ---------- */
 
 /**

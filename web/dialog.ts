@@ -626,6 +626,7 @@ class CustomSelect {
 				this.render(false);
 				handledEvent(e);
 			} else if (this.data.multiple) {
+				if (this.data.options.length === 0) return;
 				if (e.key === ' ' && this.focussed > -1) {
 					this.setItemSelectedState(this.focussed, !this.selected[this.focussed]);
 					handledEvent(e);
@@ -645,6 +646,7 @@ class CustomSelect {
 					handledEvent(e);
 				}
 			} else {
+				if (this.data.options.length === 0) return;
 				if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
 					this.setItemSelectedState(this.lastSelected > 0 ? this.lastSelected - 1 : this.data.options.length - 1, true);
 					this.scrollOptionIntoView(this.lastSelected);
@@ -663,7 +665,7 @@ class CustomSelect {
 					this.setItemSelectedState(i, true);
 				}
 			}
-		} else {
+		} else if (data.options.length > 0) {
 			const defaultIndex = data.options.findIndex((option) => option.value === data.default);
 			this.setItemSelectedState(defaultIndex > -1 ? defaultIndex : 0, true);
 		}

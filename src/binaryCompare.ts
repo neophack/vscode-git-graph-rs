@@ -226,12 +226,12 @@ export function binaryCompareScript(): string {
 	const HEX_ROW_H = 19;
 	const HEXDIGITS = [];
 	for (let i = 0; i < 256; i++) HEXDIGITS.push(((i < 16 ? '0' : '') + i.toString(16)).toUpperCase());
-	const HEXDIFF_TPL = '${t('compareHexDiffStatus', '{0}', '{1}')}';
-	const IMGSTATS_TPL = '${t('compareImageStatsTpl', '{0}', '{1}', '{2}', '{3}', '{4}', '{5}')}';
-	const HEXCOPY_DONE_TPL = '${t('compareHexCopyDone', '{0}')}';
-	const HEXCOPY_TOOLARGE_TPL = '${t('compareHexCopyTooLarge', '{0}')}';
-	const HEX_OLD_LABEL = '${t('compareImageCaptionOld')}';
-	const HEX_NEW_LABEL = '${t('compareImageCaptionNew')}';
+	const HEXDIFF_TPL = ${JSON.stringify(t('compareHexDiffStatus', '{0}', '{1}'))};
+	const IMGSTATS_TPL = ${JSON.stringify(t('compareImageStatsTpl', '{0}', '{1}', '{2}', '{3}', '{4}', '{5}'))};
+	const HEXCOPY_DONE_TPL = ${JSON.stringify(t('compareHexCopyDone', '{0}'))};
+	const HEXCOPY_TOOLARGE_TPL = ${JSON.stringify(t('compareHexCopyTooLarge', '{0}'))};
+	const HEX_OLD_LABEL = ${JSON.stringify(t('compareImageCaptionOld'))};
+	const HEX_NEW_LABEL = ${JSON.stringify(t('compareImageCaptionNew'))};
 	/* The row cache keeps at most this many rows (see the eviction in the hexRows handler).
 	   Copy reads through that same cache, so a selection is only guaranteed copyable while
 	   every one of its rows fits in it beside the viewport's own rows: the Copy limit derives
@@ -544,14 +544,14 @@ export function binaryCompareScript(): string {
 			return { label: label + ' \\u2014 ' + sideLabel, disabled: !selected, run: function () { void hexCopySelection(format, side, pane); } };
 		};
 		hexShowMenu(event.clientX, event.clientY, [
-			copyItem('${t('compareHexMenuCopy')}', 'smart'),
-			copyItem('${t('compareHexMenuCopyHex')}', 'hex'),
-			copyItem('${t('compareHexMenuCopyText')}', 'text'),
-			copyItem('${t('compareHexMenuCopyC')}', 'c'),
-			copyItem('${t('compareHexMenuCopyBase64')}', 'base64'),
-			{ label: '${t('compareHexMenuCopyAddress')}', disabled: !selected && cell === null, run: function () { hexCopyAddress(cell); } },
+			copyItem(${JSON.stringify(t('compareHexMenuCopy'))}, 'smart'),
+			copyItem(${JSON.stringify(t('compareHexMenuCopyHex'))}, 'hex'),
+			copyItem(${JSON.stringify(t('compareHexMenuCopyText'))}, 'text'),
+			copyItem(${JSON.stringify(t('compareHexMenuCopyC'))}, 'c'),
+			copyItem(${JSON.stringify(t('compareHexMenuCopyBase64'))}, 'base64'),
+			{ label: ${JSON.stringify(t('compareHexMenuCopyAddress'))}, disabled: !selected && cell === null, run: function () { hexCopyAddress(cell); } },
 			'sep',
-			{ label: '${t('compareHexMenuClearSelection')}', disabled: !selected, run: function () { hexClearSelection(); renderHexViewport(); } }
+			{ label: ${JSON.stringify(t('compareHexMenuClearSelection'))}, disabled: !selected, run: function () { hexClearSelection(); renderHexViewport(); } }
 		]);
 	}
 
@@ -671,12 +671,12 @@ export function binaryCompareScript(): string {
 		// may have changed, while the fetch was in flight.
 		if (!hexActive || !hexHasSelection() || hexSelStart() !== start || hexSelEnd() !== end) return;
 		if (!ok) {
-			hexSetCopyStatus('${t('compareHexCopyReadFailed')}');
+			hexSetCopyStatus(${JSON.stringify(t('compareHexCopyReadFailed'))});
 			return;
 		}
 		const bytes = hexReadSideBytes(side, rowFirst, rowLast, start, end);
 		if (bytes === null) {
-			hexSetCopyStatus('${t('compareHexCopyReadFailed')}');
+			hexSetCopyStatus(${JSON.stringify(t('compareHexCopyReadFailed'))});
 			return;
 		}
 		const text = hexFormatBytes(bytes, format, pane);
@@ -722,7 +722,7 @@ export function binaryCompareScript(): string {
 		}
 		if (text === null) return;
 		vscode.postMessage({ command: 'copyToClipboard', type: 'Address', data: text });
-		hexSetCopyStatus('${t('compareHexCopyDoneAddress')}');
+		hexSetCopyStatus(${JSON.stringify(t('compareHexCopyDoneAddress'))});
 	}
 
 	/* The ASCII pane's glyph for a byte: printable ASCII and Latin-1 as themselves, a 0x00 as a
@@ -895,7 +895,7 @@ export function binaryCompareScript(): string {
 		hexEls.prev.disabled = count === 0;
 		hexEls.next.disabled = count === 0;
 		if (count === 0) {
-			hexEls.status.innerHTML = hexSections === null ? '${t('compareHexAnalysing')}' : '${t('compareHexNoDifferences')}';
+			hexEls.status.innerHTML = hexSections === null ? ${JSON.stringify(t('compareHexAnalysing'))} : ${JSON.stringify(t('compareHexNoDifferences'))};
 		} else {
 			hexEls.status.innerHTML = HEXDIFF_TPL.replace('{0}', String(hexDiffPos < 0 ? 1 : hexDiffPos + 1)).replace('{1}', String(count));
 		}
@@ -1073,12 +1073,18 @@ export function binaryCompareScript(): string {
 	 * statistic is derived from these, so moving the tolerance or amplification sliders never
 	 * re-decodes the images.
 	 */
+	const MAX_IMAGE_PIXELS = 25000000;
+	let imgOldPixels = null, imgNewPixels = null;
 	function computeImageDiff() {
 		const oldSize = paneSize(imgOld), newSize = paneSize(imgNew);
 		const width = Math.max(oldSize.w, newSize.w), height = Math.max(oldSize.h, newSize.h);
-		if (width === 0 || height === 0 || imgOld === 'error' || imgNew === 'error') return null;
+		imgOldPixels = null;
+		imgNewPixels = null;
+		if (width === 0 || height === 0 || imgOld === 'error' || imgNew === 'error' || width * height > MAX_IMAGE_PIXELS) return null;
 		const a = readSidePixels(imgOld, width, height);
 		const b = readSidePixels(imgNew, width, height);
+		imgOldPixels = a;
+		imgNewPixels = b;
 		const map = new Uint8Array(width * height);
 		let sumSquares = 0;
 		for (let y = 0; y < height; y++) {
@@ -1159,10 +1165,9 @@ export function binaryCompareScript(): string {
 		}
 		const ctx = canvas.getContext('2d');
 		if (imgMode === 'blend' || imgMode === 'highlight') {
-			// The picture-based modes need the decoded pixels again; re-read from the images.
 			const oldSize = paneSize(imgOld), newSize = paneSize(imgNew);
-			const a = readSidePixels(imgOld, width, height);
-			const b = imgMode === 'blend' ? readSidePixels(imgNew, width, height) : null;
+			const a = imgOldPixels || readSidePixels(imgOld, width, height);
+			const b = imgMode === 'blend' ? (imgNewPixels || readSidePixels(imgNew, width, height)) : null;
 			const out = ctx.createImageData(width, height);
 			for (let y = 0; y < height; y++) {
 				const rowOld = y < oldSize.h, rowNew = y < newSize.h;
@@ -1223,7 +1228,7 @@ export function binaryCompareScript(): string {
 	function updateImageStats() {
 		if (imgEls === null) return;
 		if (imgDiff === null) {
-			imgEls.stats.innerHTML = '${t('compareImageDecodeError')}';
+			imgEls.stats.innerHTML = ${JSON.stringify(t('compareImageDecodeError'))};
 			imgEls.stats.title = '';
 			return;
 		}
@@ -1237,7 +1242,7 @@ export function binaryCompareScript(): string {
 			}
 		}
 		if (count === 0) {
-			imgEls.stats.innerHTML = '${t('compareImageNoDifferences')}';
+			imgEls.stats.innerHTML = ${JSON.stringify(t('compareImageNoDifferences'))};
 			imgEls.stats.title = '';
 			return;
 		}
@@ -1265,15 +1270,15 @@ export function binaryCompareScript(): string {
 		const dim = function (size, bytes) {
 			return (size.w > 0 ? size.w + ' \\u00D7 ' + size.h : '\\u2014') + (bytes >= 0 ? ' \\u00B7 ' + hexBytesLabel(bytes) : '');
 		};
-		imgEls.oldCaption.innerHTML = '${t('compareImageCaptionOld')}' + ' \\u00B7 ' + dim(paneSize(imgOld), imgOldBytes);
-		imgEls.newCaption.innerHTML = '${t('compareImageCaptionNew')}' + ' \\u00B7 ' + dim(paneSize(imgNew), imgNewBytes);
+		imgEls.oldCaption.innerHTML = ${JSON.stringify(t('compareImageCaptionOld'))} + ' \\u00B7 ' + dim(paneSize(imgOld), imgOldBytes);
+		imgEls.newCaption.innerHTML = ${JSON.stringify(t('compareImageCaptionNew'))} + ' \\u00B7 ' + dim(paneSize(imgNew), imgNewBytes);
 		imgDiff = computeImageDiff();
 		if (imgDiff !== null) {
 			renderDiffPane(); // creates and sizes the difference canvas in every mode
 			if (imgMode === 'blink') startImageBlink();
 			updateImageStats();
 		} else {
-			imgEls.stats.innerHTML = '${t('compareImageDecodeError')}';
+			imgEls.stats.innerHTML = ${JSON.stringify(t('compareImageDecodeError'))};
 		}
 		applyImageZoom();
 	}
@@ -1298,7 +1303,7 @@ export function binaryCompareScript(): string {
 			const naturalWidth = element.tagName === 'IMG' ? element.naturalWidth : element.width;
 			element.style.width = Math.max(1, Math.round(naturalWidth * imgScale)) + 'px';
 		}
-		imgEls.zoomLabel.textContent = imgZoomMode < 0 ? '${t('compareImageZoomFit')}' : Math.round(imgScale * 100) + '%';
+		imgEls.zoomLabel.textContent = imgZoomMode < 0 ? ${JSON.stringify(t('compareImageZoomFit'))} : Math.round(imgScale * 100) + '%';
 	}
 
 	function zoomImageBy(factor) {

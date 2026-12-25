@@ -1,6 +1,7 @@
 // Presentation helpers: safe inline-script encoding, text truncation, relative
 // time formatting, the webview nonce, and the extension's own version.
 
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -98,7 +99,7 @@ export function getNonce() {
 	let text = '';
 	const possible = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 	for (let i = 0; i < 32; i++) {
-		text += possible.charAt(Math.floor(Math.random() * possible.length));
+		text += possible.charAt(crypto.randomInt(0, possible.length));
 	}
 	return text;
 }

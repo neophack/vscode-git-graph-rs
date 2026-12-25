@@ -51,6 +51,11 @@ interface NativeAddon {
 	authors(path: string): Promise<string>;
 	authorStats(path: string): Promise<string>;
 	activityHeatmap(path: string): Promise<string>;
+	repoStatistics?(path: string): Promise<string>;
+	loadReflog?(path: string, refName: string, limit: number): Promise<string>;
+	listWorktrees?(path: string): Promise<string>;
+	blobSize?(path: string, revision: string, filePath: string): Promise<number | null>;
+	blobBytes?(path: string, revision: string, filePath: string): Promise<Buffer | null>;
 	configList(path: string, local: boolean): Promise<string>;
 	currentBranchName(path: string): Promise<string | null>;
 	parseGerritMetas(path: string, remote: string, changes: number[], urlBase: string | null): Promise<string>;
@@ -169,40 +174,48 @@ function libraryName(): string {
 	}
 }
 
-let cached: NativeAddon | null = null;
-let loadFailure: Error | null = null;
+const addonCache = new Map<string, NativeAddon>();
+const loadFailureCache = new Map<string, Error>();
 
 /**
  * Load the addon, or report why it could not be loaded.
  *
- * The failure is remembered: a missing binary will not start working on a retry, and the caller
+ * Results are cached per `root`: a missing binary will not start working on a retry, and the caller
  * (which falls back to the `git` CLI) would otherwise pay the filesystem probe on every request.
+ * If one candidate fails to load (e.g. stale ABI or corrupt binary), try the remaining candidates.
  */
 export function loadAddon(root: string = path.join(__dirname, '..', '..')): NativeAddon {
-	if (cached !== null) return cached;
-	if (loadFailure !== null) throw loadFailure;
+	const cacheKey = path.resolve(root);
+	const cached = addonCache.get(cacheKey);
+	if (cached !== undefined) return cached;
+	const cachedFailure = loadFailureCache.get(cacheKey);
+	if (cachedFailure !== undefined) throw cachedFailure;
 
 	const candidates = candidatePaths(root);
+	const errors: string[] = [];
 	for (const candidate of candidates) {
 		if (!fs.existsSync(candidate)) continue;
 		try {
 			// eslint-disable-next-line @typescript-eslint/no-var-requires
-			cached = require(candidate) as NativeAddon;
-			return cached;
+			const addon = require(candidate) as NativeAddon;
+			addonCache.set(cacheKey, addon);
+			return addon;
 		} catch (error) {
-			loadFailure = new GitBackendError(
-				'Unsupported',
-				`The native engine at ${candidate} could not be loaded: ${errorMessage(error)}`
-			);
-			throw loadFailure;
+			errors.push(`${candidate}: ${errorMessage(error)}`);
 		}
 	}
 
-	loadFailure = new GitBackendError(
-		'Unsupported',
-		`No native engine was found for ${process.platform}-${process.arch}. Looked in:\n  ${candidates.join('\n  ')}`
-	);
-	throw loadFailure;
+	const failure = errors.length > 0
+		? new GitBackendError(
+			'Unsupported',
+			`The native engine could not be loaded:\n  ${errors.join('\n  ')}`
+		)
+		: new GitBackendError(
+			'Unsupported',
+			`No native engine was found for ${process.platform}-${process.arch}. Looked in:\n  ${candidates.join('\n  ')}`
+		);
+	loadFailureCache.set(cacheKey, failure);
+	throw failure;
 }
 
 /** Is the native engine available at all? Used to decide which backend to build. */
@@ -217,8 +230,8 @@ export function isAddonAvailable(root?: string): boolean {
 
 /** Forget the cached addon. Only useful in tests. */
 export function resetAddonCache(): void {
-	cached = null;
-	loadFailure = null;
+	addonCache.clear();
+	loadFailureCache.clear();
 }
 
 /**
@@ -305,7 +318,9 @@ export async function engineRequest<T = unknown>(
 	if (
 		typeof answer === 'object' &&
 		answer !== null &&
-		'error' in answer &&
+		!Array.isArray(answer) &&
+		Object.keys(answer).length === 1 &&
+		Object.prototype.hasOwnProperty.call(answer, 'error') &&
 		typeof (answer as { error: unknown }).error === 'string'
 	) {
 		throw toBackendError((answer as { error: string }).error);

@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gix = { version = "0.91", default-features = false, features = [
+gix = { workspace = true, features = [
     "revision",
     "blob-diff",
     "status",
@@ -26,7 +26,7 @@ serde.workspace = true
 serde_json.workspace = true
 # The single dispatch surface's raw-byte read (`fileBytes`) answers base64, so binary content
 # crosses the JSON boundary without an encoding step on either side.
-base64 = "0.22"
+base64 = "0.23"
 
 [dev-dependencies]
 tempfile = "3"

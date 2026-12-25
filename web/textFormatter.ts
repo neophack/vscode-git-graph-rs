@@ -299,7 +299,7 @@ class TextFormatter {
 			// Emoji Shortcode
 			TextFormatter.EMOJI_REGEXP.lastIndex = 0;
 			while (match = TextFormatter.EMOJI_REGEXP.exec(input)) {
-				if (typeof TextFormatter.EMOJI_MAPPINGS[match[1]] === 'string') {
+				if (Object.prototype.hasOwnProperty.call(TextFormatter.EMOJI_MAPPINGS, match[1]) && typeof TextFormatter.EMOJI_MAPPINGS[match[1]] === 'string') {
 					TextFormatter.insertIntoTreeIfNoOverlap(tree, {
 						type: TF.NodeType.Emoji,
 						start: match.index,
@@ -432,7 +432,11 @@ class TextFormatter {
 					html.push('<span class="', CLASS_INTERNAL_URL, '" data-type="commit" data-value="', escapeHtml(node.commit), '" tabindex="-1">', escapeHtml(input.substring(node.start, node.end + 1)), '</span>');
 					break;
 				case TF.NodeType.Url:
-					html.push('<a class="', CLASS_EXTERNAL_URL, '" href="', escapeHtml(node.url), '" tabindex="-1">', escapeHtml(node.displayText), '</a>');
+					if (isSafeHttpUrl(node.url)) {
+						html.push('<a class="', CLASS_EXTERNAL_URL, '" href="', escapeHtml(node.url), '" tabindex="-1">', escapeHtml(node.displayText), '</a>');
+					} else {
+						html.push(escapeHtml(node.displayText));
+					}
 					break;
 				case TF.NodeType.Emoji:
 					html.push(escapeHtml(node.emoji));

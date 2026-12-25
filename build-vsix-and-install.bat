@@ -112,10 +112,10 @@ if defined WIN_MODE goto :skip-platforms
 echo.
 echo [5/5] Packaging per-platform vsix files (only the engines currently built)...
 call node scripts\package-platforms.mjs
-:skip-platforms
 if errorlevel 1 (
     echo   WARNING: per-platform packaging failed - the installed universal vsix above is unaffected.
 )
+:skip-platforms
 
 endlocal
 exit /b 0

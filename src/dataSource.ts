@@ -31,7 +31,17 @@ import { GgEvent } from './utils/event';
 
 const EOL_REGEX = /\r\n|\r|\n/g;
 const INVALID_BRANCH_REGEXP = /^\(.* .*\)$/;
-const DRIVE_LETTER_PATH_REGEX = /^[a-z]:\//;
+const DRIVE_LETTER_PATH_REGEX = /^[a-zA-Z]:\//;
+
+const ALLOWED_OPERATION_TYPES: ReadonlyArray<string> = [GitOperationType.Merge, GitOperationType.Rebase, GitOperationType.CherryPick, GitOperationType.Revert];
+const ALLOWED_PUSH_MODES: ReadonlyArray<string> = [GitPushBranchMode.Normal, GitPushBranchMode.Force, GitPushBranchMode.ForceWithLease];
+const ALLOWED_RESET_MODES: ReadonlyArray<string> = [GitResetMode.Soft, GitResetMode.Mixed, GitResetMode.Hard];
+const ALLOWED_CONFIG_KEYS: ReadonlyArray<string> = [GitConfigKey.DiffGuiTool, GitConfigKey.DiffTool, GitConfigKey.RemotePushDefault, GitConfigKey.UseConfigOnly, GitConfigKey.UserEmail, GitConfigKey.UserName];
+const ALLOWED_CONFIG_LOCATIONS: ReadonlyArray<string> = [GitConfigLocation.Local, GitConfigLocation.Global];
+
+function toErrorInfo(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
 
 export const enum GitConfigKey {
 	DiffGuiTool = 'diff.guitool',
@@ -55,6 +65,8 @@ export class DataSource extends Disposable {
 	private gitExecutable!: GitExecutable | null;
 	/** Cache of Git config data per repository, to avoid repeated Git spawns on every view load. */
 	private readonly configCache = new Map<string, { remotesSignature: string, promise: Promise<GitRepoConfigData> }>();
+	/** Cache of resolved `.git` directory per repository, avoiding spawning `git rev-parse --git-dir` on every load. */
+	private readonly gitDirCache = new Map<string, string>();
 	/** The Gerrit integration (change ref fetching + NoteDb meta parsing), run over this DataSource's Git runner. */
 	public readonly gerrit: GerritDataSource = new GerritDataSource(this);
 
@@ -121,6 +133,7 @@ export class DataSource extends Disposable {
 			toDisposable(() => {
 				this.backend.closeAllRepositories();
 				this.configCache.clear();
+				this.gitDirCache.clear();
 			})
 		);
 	}
@@ -197,6 +210,7 @@ export class DataSource extends Disposable {
 	public closeRepository(repo: string) {
 		this.backend.closeRepository(repo);
 		this.invalidateConfigCache(repo);
+		this.gitDirCache.delete(repo);
 	}
 
 	/* Get Data Methods - Core */
@@ -251,7 +265,7 @@ export class DataSource extends Disposable {
 			stashes: info.stashes,
 			tags: info.tags,
 			error: info.error
-		}, (errorMessage) => <GitRepoInfo>{ branches: [], head: null, remotes: [], stashes: [], tags: [], error: errorMessage });
+		}, (error) => <GitRepoInfo>{ branches: [], head: null, remotes: [], stashes: [], tags: [], error: toErrorInfo(error) });
 	}
 
 	/**
@@ -272,6 +286,52 @@ export class DataSource extends Disposable {
 	}
 
 	/**
+	 * Resolve a repository's `.git` directory without spawning `git rev-parse --git-dir` on the
+	 * common paths (standard `.git` directory, linked worktree/submodule `.git` file with
+	 * `gitdir:`, or bare repository). Cached per repository and verified to exist on reuse.
+	 */
+	private async resolveGitDir(repo: string): Promise<string | null> {
+		const cached = this.gitDirCache.get(repo);
+		if (cached !== undefined && fs.existsSync(cached)) {
+			return cached;
+		}
+		const dotGit = path.join(repo, '.git');
+		try {
+			const stat = await statPath(dotGit);
+			if (stat.isDirectory()) {
+				this.gitDirCache.set(repo, dotGit);
+				return dotGit;
+			}
+			if (stat.isFile()) {
+				const content = await readTextFile(dotGit);
+				const match = content.match(/^gitdir:\s*(.+)$/m);
+				if (match !== null) {
+					const target = match[1].trim();
+					const resolved = path.isAbsolute(target) ? target : path.resolve(repo, target);
+					if (fs.existsSync(resolved)) {
+						this.gitDirCache.set(repo, resolved);
+						return resolved;
+					}
+				}
+			}
+		} catch (_) {
+			// Fall through to bare-repo check / git CLI fallback.
+		}
+		if (fs.existsSync(path.join(repo, 'HEAD')) && fs.existsSync(path.join(repo, 'objects'))) {
+			this.gitDirCache.set(repo, repo);
+			return repo;
+		}
+		try {
+			const gitDirOutput = await this.gitOutput(['rev-parse', '--git-dir'], repo, (stdout) => stdout.trim());
+			const gitDir = path.isAbsolute(gitDirOutput) ? gitDirOutput : path.join(repo, gitDirOutput);
+			this.gitDirCache.set(repo, gitDir);
+			return gitDir;
+		} catch (_) {
+			return null;
+		}
+	}
+
+	/**
 	 * Detect whether a merge, rebase, cherry-pick or revert is currently in progress, and (if so)
 	 * which files are still unresolved. Rides along with `getRepoInfo` so the conflict banner is
 	 * refreshed on every view load and after every action, without a separate poll. Never rejects:
@@ -280,10 +340,11 @@ export class DataSource extends Disposable {
 	 * @param repo The path of the repository.
 	 * @returns The current Git operation state.
 	 */
-	public getOperationState(repo: string): Promise<GitOperationState> {
+	public async getOperationState(repo: string): Promise<GitOperationState> {
 		const none: GitOperationState = { type: null, conflictedFiles: [], progress: null };
-		return this.gitOutput(['rev-parse', '--git-dir'], repo, (stdout) => stdout.trim()).then(async (gitDirOutput) => {
-			const gitDir = path.isAbsolute(gitDirOutput) ? gitDirOutput : path.join(repo, gitDirOutput);
+		try {
+			const gitDir = await this.resolveGitDir(repo);
+			if (gitDir === null) return none;
 			let type: GitOperationType | null = null;
 			let progress: { step: number, total: number } | null = null;
 
@@ -313,7 +374,9 @@ export class DataSource extends Disposable {
 				.catch(() => [] as string[]);
 
 			return { type, conflictedFiles, progress };
-		}).catch(() => none);
+		} catch (_) {
+			return none;
+		}
 	}
 
 	/**
@@ -329,6 +392,7 @@ export class DataSource extends Disposable {
 	 * @returns The ErrorInfo from the executed command.
 	 */
 	public async continueOperation(repo: string, type: GitOperationType) {
+		if (!ALLOWED_OPERATION_TYPES.includes(type)) return 'Invalid operation type.';
 		// `git am` shares `rebase-apply` with the rebase's apply backend but takes its own
 		// subcommand: `rebase --continue` neither resumes nor cleans up an in-progress am.
 		const resolvedType = type === GitOperationType.Rebase && await this.isAmInProgress(repo) ? 'am' : type;
@@ -343,9 +407,8 @@ export class DataSource extends Disposable {
 	 */
 	private async isAmInProgress(repo: string): Promise<boolean> {
 		try {
-			const gitDirOutput = await this.gitOutput(['rev-parse', '--git-dir'], repo, (stdout) => stdout.trim());
-			const gitDir = path.isAbsolute(gitDirOutput) ? gitDirOutput : path.join(repo, gitDirOutput);
-			return fs.existsSync(path.join(gitDir, 'rebase-apply', 'applying'));
+			const gitDir = await this.resolveGitDir(repo);
+			return gitDir !== null && fs.existsSync(path.join(gitDir, 'rebase-apply', 'applying'));
 		} catch (_) {
 			return false;
 		}
@@ -358,6 +421,7 @@ export class DataSource extends Disposable {
 	 * @returns The ErrorInfo from the executed command.
 	 */
 	public async abortOperation(repo: string, type: GitOperationType) {
+		if (!ALLOWED_OPERATION_TYPES.includes(type)) return 'Invalid operation type.';
 		// See continueOperation: an in-progress am takes `git am --abort`, not `git rebase --abort`.
 		const resolvedType = type === GitOperationType.Rebase && await this.isAmInProgress(repo) ? 'am' : type;
 		return this.runGitCommand([resolvedType, '--abort'], repo);
@@ -370,6 +434,7 @@ export class DataSource extends Disposable {
 	 * @returns The ErrorInfo from the executed command.
 	 */
 	public async skipOperation(repo: string, type: GitOperationType) {
+		if (!ALLOWED_OPERATION_TYPES.includes(type)) return 'Invalid operation type.';
 		if (type === GitOperationType.Merge) {
 			return 'Skip is not supported for merge operations.';
 		}
@@ -428,6 +493,19 @@ export class DataSource extends Disposable {
 	public async getReflog(repo: string, ref: string, limit: number): Promise<GitReflogData> {
 		const unsafeArgs = DataSource.checkUnsafeGitArgs(['ref', ref, 'ref']);
 		if (unsafeArgs !== null) return { entries: [], moreAvailable: false, error: unsafeArgs };
+
+		if (this.gerritEngine !== null && this.backend.name !== 'git-cli') {
+			try {
+				const page = await this.gerritEngine.getReflog(repo, ref, limit);
+				return {
+					entries: page.entries.map((entry) => ({ ...entry })),
+					moreAvailable: page.moreAvailable,
+					error: null
+				};
+			} catch (_) {
+				// Fall through to the git CLI for non-ref revisions or engine-unsupported layouts.
+			}
+		}
 
 		let lines: string[];
 		try {
@@ -491,6 +569,14 @@ export class DataSource extends Disposable {
 	 * own working directory).
 	 */
 	public async getWorktrees(repo: string): Promise<GitWorktree[]> {
+		if (this.gerritEngine !== null && this.backend.name !== 'git-cli') {
+			try {
+				const nativeWorktrees = await this.gerritEngine.getWorktrees(repo);
+				return nativeWorktrees.map((w) => ({ ...w }));
+			} catch (_) {
+				// Fall through to `git worktree list --porcelain`.
+			}
+		}
 		let lines: string[];
 		try {
 			lines = await this.gitOutput(['worktree', 'list', '--porcelain'], repo, (stdout) => stdout.split(EOL_REGEX));
@@ -719,13 +805,15 @@ export class DataSource extends Disposable {
 
 		// Clean up the cached gitdir under `<git-dir>/modules/<name>` so re-adding at the same path works cleanly.
 		try {
-			const gitDirOutput = await this.gitOutput(['rev-parse', '--git-dir'], targetRepo, (stdout) => stdout.trim());
-			const gitDir = path.isAbsolute(gitDirOutput) ? gitDirOutput : path.join(targetRepo, gitDirOutput);
-			const modulesRoot = path.resolve(gitDir, 'modules');
-			for (const candidate of new Set([moduleName, submodulePath])) {
-				const target = path.resolve(modulesRoot, candidate);
-				if (target.startsWith(modulesRoot + path.sep) && fs.existsSync(target)) {
-					fs.rmSync(target, { recursive: true, force: true });
+			const gitDir = await this.resolveGitDir(targetRepo);
+			if (gitDir !== null) {
+				const modulesRoot = path.resolve(gitDir, 'modules');
+				for (const candidate of new Set([moduleName, submodulePath])) {
+					const target = path.resolve(modulesRoot, candidate);
+					if (target.startsWith(modulesRoot + path.sep) && fs.existsSync(target)) {
+						this.closeRepository(path.resolve(targetRepo, submodulePath));
+						fs.rmSync(target, { recursive: true, force: true });
+					}
 				}
 			}
 		} catch (_) {
@@ -762,6 +850,17 @@ export class DataSource extends Disposable {
 	}
 
 	/**
+	 * Compute both Statistics view series (author table + activity heatmap) in a single history
+	 * walk when served by the native engine.
+	 */
+	public getRepoStatistics(repo: string): Promise<{ authors: GitAuthorStat[], activity: GitActivityCell[] }> {
+		return this.backend.getRepoStatistics(repo).then(
+			(stats) => ({ authors: [...stats.authors], activity: [...stats.activity] }),
+			() => ({ authors: [], activity: [] })
+		);
+	}
+
+	/**
 	 * Get the commits in a repository.
 	 */
 	public getCommits(repo: string, branches: ReadonlyArray<string> | null, authors: ReadonlyArray<string> | null, maxCommits: number, showTags: boolean, showRemoteBranches: boolean, includeCommitsMentionedByReflogs: boolean, onlyFollowFirstParent: boolean, commitOrdering: CommitOrdering, remotes: ReadonlyArray<string>, hideRemotes: ReadonlyArray<string>, _stashes: ReadonlyArray<GitStash>, gerritRefs: ReadonlyArray<string> | null = null, gerritShowChangeRefs: boolean = false, filterPath: string | null = null, deferUncommittedChanges: boolean = false, deferRemoteRefs: boolean = false, showStashes?: boolean): Promise<GitCommitData> {
@@ -772,6 +871,9 @@ export class DataSource extends Disposable {
 		// (see Config.customBranchGlobPatterns), a single argv token that git can't reinterpret as a
 		// different option, so they're allowed through even though they start with `-`.
 		const refs = branches === null ? null : branches.filter((branch) => isSafeRefName(branch) || isValidCommitHash(branch) || branch.startsWith('--glob='));
+		const safeCommitOrdering = commitOrdering === CommitOrdering.AuthorDate || commitOrdering === CommitOrdering.Topological
+			? commitOrdering
+			: CommitOrdering.Date;
 		return this.backend.getCommits(repo, {
 			branches: refs !== null ? refs : undefined,
 			authors: authors,
@@ -781,7 +883,7 @@ export class DataSource extends Disposable {
 			showRemoteHeads: config.showRemoteHeads,
 			includeCommitsMentionedByReflogs: includeCommitsMentionedByReflogs,
 			onlyFollowFirstParent: onlyFollowFirstParent,
-			commitOrdering: commitOrdering,
+			commitOrdering: safeCommitOrdering,
 			remotes: remotes,
 			hideRemotes: hideRemotes,
 			hideBranches: config.hideBranches,
@@ -799,7 +901,7 @@ export class DataSource extends Disposable {
 			showCommitsOnlyReferencedByTags: config.showCommitsOnlyReferencedByTags,
 			showStashes: showStashes !== undefined ? showStashes : config.showStashes,
 			useMailmap: config.useMailmap
-		}).then((data) => data as unknown as GitCommitData, (errorMessage) => <GitCommitData>{ commits: [], head: null, tags: [], moreCommitsAvailable: false, error: errorMessage });
+		}).then((data) => data as unknown as GitCommitData, (error) => <GitCommitData>{ commits: [], head: null, tags: [], moreCommitsAvailable: false, error: toErrorInfo(error) });
 	}
 
 	/**
@@ -914,7 +1016,7 @@ export class DataSource extends Disposable {
 		]).then((results) => {
 			const snapshot = results[0], localConfigs = results[1], globalConfigs = results[2], authors = results[3];
 
-			const branches: GitRepoConfigBranches = {};
+			const branches: GitRepoConfigBranches = Object.create(null);
 			Object.keys(localConfigs).forEach((key) => {
 				if (key.startsWith('branch.')) {
 					if (key.endsWith('.remote')) {
@@ -957,8 +1059,8 @@ export class DataSource extends Disposable {
 				},
 				error: null
 			};
-		}).catch((errorMessage) => {
-			return { config: null, error: errorMessage };
+		}).catch((error) => {
+			return { config: null, error: toErrorInfo(error) };
 		});
 	}
 
@@ -980,12 +1082,14 @@ export class DataSource extends Disposable {
 	 * @returns The commit details.
 	 */
 	public getCommitDetails(repo: string, commitHash: string, _hasParents: boolean): Promise<GitCommitDetailsData> {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['commitHash', commitHash, 'hash']);
+		if (unsafeArgs !== null) return Promise.resolve({ commitDetails: null, error: unsafeArgs });
 		return this.backend.getCommitDetails(repo, commitHash).then(async (details) => ({
 			commitDetails: await this.verifyCommitSignature(repo, details as unknown as GitCommitDetails),
 			error: null
-		}), (errorMessage) => ({
+		}), (error) => ({
 			commitDetails: null,
-			error: errorMessage
+			error: toErrorInfo(error)
 		}));
 	}
 
@@ -997,13 +1101,19 @@ export class DataSource extends Disposable {
 	 * @returns The stash details.
 	 */
 	public getStashDetails(repo: string, commitHash: string, stash: GitCommitStash): Promise<GitCommitDetailsData> {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(
+			['commitHash', commitHash, 'hash'],
+			['baseHash', stash?.baseHash, 'hash'],
+			['untrackedFilesHash', stash?.untrackedFilesHash, 'hash']
+		);
+		if (unsafeArgs !== null) return Promise.resolve({ commitDetails: null, error: unsafeArgs });
 		return this.backend.getStashDetails(repo, commitHash, { selector: stash.selector, baseHash: stash.baseHash, untrackedFilesHash: stash.untrackedFilesHash }).then(async (details) => {
 			// A signed stash (`git stash push -S`) reports "Cannot be checked" from the engine:
 			// verify it through the CLI exactly like getCommitDetails does, instead of showing
 			// the placeholder status forever.
 			return { commitDetails: await this.verifyCommitSignature(repo, details as unknown as GitCommitDetails), error: null };
-		}, (errorMessage) => {
-			return { commitDetails: null, error: errorMessage };
+		}, (error) => {
+			return { commitDetails: null, error: toErrorInfo(error) };
 		});
 	}
 
@@ -1015,8 +1125,8 @@ export class DataSource extends Disposable {
 	public getUncommittedDetails(repo: string): Promise<GitCommitDetailsData> {
 		return this.backend.getUncommittedDetails(repo).then((details) => {
 			return { commitDetails: details as unknown as GitCommitDetails, error: null };
-		}, (errorMessage) => {
-			return { commitDetails: null, error: errorMessage };
+		}, (error) => {
+			return { commitDetails: null, error: toErrorInfo(error) };
 		});
 	}
 
@@ -1035,8 +1145,8 @@ export class DataSource extends Disposable {
 		if (unsafeArgs !== null) return Promise.resolve({ fileChanges: [], error: unsafeArgs });
 		return this.backend.compareCommits(repo, fromHash, toHash === UNCOMMITTED ? '' : toHash).then((fileChanges) => {
 			return { fileChanges: fileChanges as unknown as GitFileChange[], error: null };
-		}, (errorMessage) => {
-			return { fileChanges: [], error: errorMessage };
+		}, (error) => {
+			return { fileChanges: [], error: toErrorInfo(error) };
 		});
 	}
 
@@ -1060,8 +1170,8 @@ export class DataSource extends Disposable {
 		if (unsafeArgs !== null) return Promise.resolve({ counts: {}, error: unsafeArgs });
 		return this.backend.getLineCounts(repo, from, to, paths).then((counts) => {
 			return { counts: counts as { [path: string]: GitLineCounts }, error: null };
-		}, (errorMessage) => {
-			return { counts: {}, error: errorMessage };
+		}, (error) => {
+			return { counts: {}, error: toErrorInfo(error) };
 		});
 	}
 
@@ -1073,6 +1183,8 @@ export class DataSource extends Disposable {
 	 * @returns The file contents (empty for binary files).
 	 */
 	public getCommitFile(repo: string, commitHash: string, filePath: string): Promise<string> {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['commitHash', commitHash, 'hash']);
+		if (unsafeArgs !== null) return Promise.reject(unsafeArgs);
 		return this.backend.getCommitFile(repo, commitHash, filePath).then((file) => file.contents !== null ? file.contents : '');
 	}
 
@@ -1136,6 +1248,7 @@ export class DataSource extends Disposable {
 	 * @returns The subject string, or NULL if an error occurred.
 	 */
 	public getCommitSubject(repo: string, commitHash: string): Promise<string | null> {
+		if (DataSource.checkUnsafeGitArgs(['commitHash', commitHash, 'hash']) !== null) return Promise.resolve(null);
 		return this.backend.getCommitSubject(repo, commitHash).catch(() => null);
 	}
 
@@ -1146,6 +1259,7 @@ export class DataSource extends Disposable {
 	 * @returns The URL, or NULL if an error occurred.
 	 */
 	public getRemoteUrl(repo: string, remote: string): Promise<string | null> {
+		if (DataSource.checkUnsafeGitArgs(['remote', remote, 'ref']) !== null) return Promise.resolve(null);
 		return this.backend.getRemoteUrl(repo, remote).catch(() => null);
 	}
 
@@ -1157,6 +1271,7 @@ export class DataSource extends Disposable {
 	 * @returns The new renamed file path, or NULL if either: the file wasn't renamed or the Git command failed to execute.
 	 */
 	public getNewPathOfRenamedFile(repo: string, commitHash: string, oldFilePath: string) {
+		if (DataSource.checkUnsafeGitArgs(['commitHash', commitHash, 'hash']) !== null) return Promise.resolve(null);
 		return this.backend.getNewPathOfRenamedFile(repo, commitHash, oldFilePath).catch(() => null);
 	}
 
@@ -1167,6 +1282,8 @@ export class DataSource extends Disposable {
 	 * @returns The tag details.
 	 */
 	public getTagDetails(repo: string, tagName: string): Promise<GitTagDetailsData> {
+		const unsafeArgs = DataSource.checkUnsafeGitArgs(['tagName', tagName, 'ref']);
+		if (unsafeArgs !== null) return Promise.resolve({ details: null, error: unsafeArgs });
 		if (this.gitExecutable !== null && !doesVersionMeetRequirement(this.gitExecutable.version, GitVersionRequirement.TagDetails)) {
 			return Promise.resolve({ details: null, error: constructIncompatibleGitVersionMessage(this.gitExecutable, GitVersionRequirement.TagDetails, 'retrieving Tag Details') });
 		}
@@ -1174,9 +1291,9 @@ export class DataSource extends Disposable {
 		return this.backend.getTagDetails(repo, tagName).then(async (details) => ({
 			details: await this.verifyTagSignature(repo, tagName, details as unknown as GitTagDetails),
 			error: null
-		}), (errorMessage) => ({
+		}), (error) => ({
 			details: null,
-			error: errorMessage
+			error: toErrorInfo(error)
 		}));
 	}
 
@@ -1288,18 +1405,25 @@ export class DataSource extends Disposable {
 				let driveLetterPathMatch: RegExpMatchArray | null;
 				if ((driveLetterPathMatch = pathOfPotentialRepo.match(DRIVE_LETTER_PATH_REGEX)) && !pathReturnedByGit.match(DRIVE_LETTER_PATH_REGEX)) {
 					const realPathForDriveLetter = pathWithTrailingSlash(await realpath(driveLetterPathMatch[0], true));
-					if (realPathForDriveLetter !== driveLetterPathMatch[0] && pathReturnedByGit.startsWith(realPathForDriveLetter)) {
+					const lowerReal = realPathForDriveLetter.toLowerCase();
+					const lowerReturned = pathReturnedByGit.toLowerCase();
+					if (lowerReal !== driveLetterPathMatch[0].toLowerCase() && lowerReturned.startsWith(lowerReal)) {
 						pathReturnedByGit = driveLetterPathMatch[0] + pathReturnedByGit.substring(realPathForDriveLetter.length);
 					}
 				}
 			}
-			let path = pathOfPotentialRepo;
-			let first = path.indexOf('/');
+			const normCmp = (p: string) => process.platform === 'win32' ? p.toLowerCase() : p;
+			const targetNorm = normCmp(pathReturnedByGit);
+			let candidate = pathOfPotentialRepo;
+			const isUnc = candidate.startsWith('//');
+			const minSlashCount = isUnc ? 4 : 1;
+			const first = candidate.indexOf('/');
 			while (true) {
-				if (pathReturnedByGit === path || pathReturnedByGit === await realpath(path)) return path;
-				let next = path.lastIndexOf('/');
+				if (targetNorm === normCmp(candidate) || targetNorm === normCmp(await realpath(candidate))) return candidate;
+				if (isUnc && candidate.split('/').length <= minSlashCount) return pathReturnedByGit;
+				const next = candidate.lastIndexOf('/');
 				if (first !== next && next > -1) {
-					path = path.substring(0, next);
+					candidate = candidate.substring(0, next);
 				} else {
 					return pathReturnedByGit;
 				}
@@ -1516,6 +1640,7 @@ export class DataSource extends Disposable {
 	 * @returns The ErrorInfo from the executed command.
 	 */
 	public async pushBranch(repo: string, branchName: string, remote: string, setUpstream: boolean, mode: GitPushBranchMode, confirmed: boolean = false): Promise<ErrorInfo | LossWarning> {
+		if (!ALLOWED_PUSH_MODES.includes(mode)) return 'Invalid push mode.';
 		const unsafeArgs = DataSource.checkUnsafeGitArgs(['branchName', branchName, 'ref'], ['remote', remote, 'ref']);
 		if (unsafeArgs !== null) return unsafeArgs;
 		// A force push rewrites the remote's history: what the remote has that the push does not
@@ -2108,12 +2233,12 @@ export class DataSource extends Disposable {
 		const unsafeArgs = DataSource.checkUnsafeGitArgs(['commitHash', commitHash, 'hash']);
 		if (unsafeArgs !== null) return Promise.resolve(unsafeArgs);
 
-		const args = ['rebase'];
+		const args = ['-c', 'core.editor=true', 'rebase'];
 		if (getConfig().signCommits) {
 			args.push('-S');
 		}
 		args.push('--onto', commitHash + '^', commitHash);
-		return this.runGitCommand(args, repo);
+		return this.runGitCommand(args, repo, { GIT_EDITOR: 'true' });
 	}
 
 	/**
@@ -2124,6 +2249,7 @@ export class DataSource extends Disposable {
 	 * @returns The ErrorInfo from the executed command.
 	 */
 	public async resetToCommit(repo: string, commit: string, resetMode: GitResetMode, confirmed: boolean = false): Promise<ErrorInfo | LossWarning> {
+		if (!ALLOWED_RESET_MODES.includes(resetMode)) return 'Invalid reset mode.';
 		if (commit !== 'HEAD') {
 			// 'HEAD' is the sentinel used to reset uncommitted changes, and isn't a commit hash
 			const unsafeArgs = DataSource.checkUnsafeGitArgs(['commit', commit, 'hash']);
@@ -2168,9 +2294,14 @@ export class DataSource extends Disposable {
 	public async undoLastCommit(repo: string) {
 		// A root (initial) commit has no parent `HEAD^`: `git update-ref -d HEAD` undoes it while
 		// leaving all its files staged in the index, matching `git reset --soft HEAD^` semantics.
+		// Refuse to delete a detached HEAD directly (there is no branch ref to unwind).
 		const parents = await this.gitOutput(['rev-list', '--parents', '-n', '1', 'HEAD'], repo, (stdout) => stdout.trim().split(/\s+/).filter(Boolean)).catch(() => [] as string[]);
 		if (parents.length === 1) {
-			return this.runGitCommand(['update-ref', '-d', 'HEAD'], repo);
+			const headRef = await this.gitOutput(['symbolic-ref', '-q', 'HEAD'], repo, (stdout) => stdout.trim()).catch(() => '');
+			if (headRef === '') {
+				return 'Cannot undo the initial commit while HEAD is detached.';
+			}
+			return this.runGitCommand(['update-ref', '-d', headRef], repo);
 		}
 		return this.runGitCommand(['reset', '--soft', 'HEAD^'], repo);
 	}
@@ -2230,23 +2361,24 @@ export class DataSource extends Disposable {
 			: null;
 
 		try {
+			const fullCommitHash = await this.spawnGit(['rev-parse', '--verify', commitHash + '^{commit}'], repo, (stdout) => stdout.trim());
 			const headCommit = await this.spawnGit(['rev-parse', 'HEAD'], repo, (stdout) => stdout.trim());
-			const isHead = headCommit === commitHash;
+			const isHead = headCommit === fullCommitHash;
 
 			if (!isHead) {
 				// The commit must be part of the current branch's history for the rebase to reach it
-				const isAncestor = await this._spawnGit(['merge-base', '--is-ancestor', commitHash, 'HEAD'], repo, () => true).then(() => true, () => false);
+				const isAncestor = await this._spawnGit(['merge-base', '--is-ancestor', fullCommitHash, 'HEAD'], repo, () => true).then(() => true, () => false);
 				if (!isAncestor) return t('amendNotAncestor');
 			}
 
 			// The view only offers Edit Message for non-merge, local-only commits; the host
 			// re-validates both requirements for HEAD and ancestor commits alike.
-			const parents = await this.spawnGit(['rev-list', '--parents', '-n', '1', commitHash], repo, (stdout) => stdout.trim().split(/\s+/));
+			const parents = await this.spawnGit(['rev-list', '--parents', '-n', '1', fullCommitHash], repo, (stdout) => stdout.trim().split(/\s+/));
 			if (parents.length > 2) return t('amendMergeCommit');
 
 			// Editing a commit any remote already contains would rewrite published history
 			const knownRemotes = await this.getRemotes(repo);
-			const containingRemotes = await this.getRemotesContainingCommit(repo, commitHash, knownRemotes);
+			const containingRemotes = await this.getRemotesContainingCommit(repo, fullCommitHash, knownRemotes);
 			if (containingRemotes.length > 0) return t('amendPushedCommit', containingRemotes.join(', '));
 
 			if (isHead) {
@@ -2264,81 +2396,86 @@ export class DataSource extends Disposable {
 
 			// `commit.cleanup=verbatim` prevents `reword` from stripping `#`-prefixed lines (such as
 			// `#123` issue references or Markdown headings) when applying the user's new message.
-			// `--rebase-merges` (Git >= 2.22) preserves merge commits between `commitHash` and HEAD.
+			// `--rebase-merges` (Git >= 2.22) preserves merge commits between `fullCommitHash` and HEAD.
 			const supportsRebaseMerges = this.gitExecutable === null || doesVersionMeetRequirement(this.gitExecutable.version, '2.22.0' as GitVersionRequirement);
 			const rebaseArgs = parents.length === 1
 				? ['-c', 'rebase.abbreviateCommands=false', '-c', 'commit.cleanup=verbatim', 'rebase', '-i', '--autostash', ...(supportsRebaseMerges ? ['--rebase-merges'] : []), '--root']
-				: ['-c', 'rebase.abbreviateCommands=false', '-c', 'commit.cleanup=verbatim', 'rebase', '-i', '--autostash', ...(supportsRebaseMerges ? ['--rebase-merges'] : []), commitHash + '^'];
+				: ['-c', 'rebase.abbreviateCommands=false', '-c', 'commit.cleanup=verbatim', 'rebase', '-i', '--autostash', ...(supportsRebaseMerges ? ['--rebase-merges'] : []), fullCommitHash + '^'];
 			// Recreated commits are only signed when asked for explicitly: the rebase itself and
 			// the exec'd amend must both carry the sign flag, or a signature-bearing branch loses
 			// its signatures after a reword.
-			if (getConfig().signCommits) {
+			const signCommits = getConfig().signCommits;
+			if (signCommits) {
 				rebaseArgs.push('-S');
 			}
 
 			// An interactive rebase must never resume or clobber one that is already in progress:
 			// detect a live rebase-merge/rebase-apply directory first, and only run `rebase
-			// --abort` in the failure path below when it was our rebase that actually started.
+			// --abort` in the failure path below when our rebase actually created one.
 			const gitDirOutput = await this.spawnGit(['rev-parse', '--git-dir'], repo, (stdout) => stdout.trim());
 			const gitDir = path.isAbsolute(gitDirOutput) ? gitDirOutput : path.join(repo, gitDirOutput);
-			if (fs.existsSync(path.join(gitDir, 'rebase-merge')) || fs.existsSync(path.join(gitDir, 'rebase-apply'))) {
+			const rebaseMergeDir = path.join(gitDir, 'rebase-merge');
+			const rebaseApplyDir = path.join(gitDir, 'rebase-apply');
+			if (fs.existsSync(rebaseMergeDir) || fs.existsSync(rebaseApplyDir)) {
 				return t('amendRebaseInProgress');
 			}
 
-			// Editor scripts git invokes with the todo / commit-message file path appended as the last argument.
-			// For a message-only edit the todo marks the commit `reword` and GIT_EDITOR copies the new message
-			// over git's message file; when the author changes too, the todo instead gains an `exec` line after
-			// the commit's `pick`, amending it with the new author and message in one step. The author and the
-			// message file path reach that exec line through environment variables only - embedding them in the
-			// todo text would let a name containing `$` or a backtick be interpreted by the exec shell. The
-			// author takes the same file route as the message (a `"` in it would break out of the exec line's
-			// quoting) and is read through a command substitution, whose result is never re-parsed for quotes.
-			const uniqueSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-			const seqEditorFile = path.join(os.tmpdir(), `gg-amend-seq-${uniqueSuffix}.js`);
-			const msgEditorFile = path.join(os.tmpdir(), `gg-amend-msg-${uniqueSuffix}.js`);
-			const messageFile = path.join(os.tmpdir(), `gg-amend-message-${uniqueSuffix}.txt`);
-			const authorFile = path.join(os.tmpdir(), `gg-amend-author-${uniqueSuffix}.txt`);
-			const node = `"${process.execPath}"`;
+			// Use a private 0700 temp directory and pass all dynamic paths/values via environment
+			// variables so spaces, quotes, `$`, or backticks cannot escape shell quoting.
+			const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-amend-'));
+			if (process.platform !== 'win32') fs.chmodSync(tempDir, 0o700);
+			const seqEditorFile = path.join(tempDir, 'seq.js');
+			const msgEditorFile = path.join(tempDir, 'msg.js');
+			const amendHelperFile = path.join(tempDir, 'amend.js');
+			const startedMarkerFile = path.join(tempDir, 'started');
+			const messageFile = path.join(tempDir, 'message.txt');
+			const authorFile = path.join(tempDir, 'author.txt');
 			const extraEnv: { [key: string]: string } = {
-				GIT_SEQUENCE_EDITOR: `${node} "${seqEditorFile}" ${commitHash}`,
-				GIT_EDITOR: `${node} "${msgEditorFile}" "${messageFile}"`,
+				GIT_SEQUENCE_EDITOR: '"$GG_AMEND_NODE" "$GG_AMEND_SEQ_SCRIPT"',
+				GIT_EDITOR: '"$GG_AMEND_NODE" "$GG_AMEND_MSG_SCRIPT"',
+				GG_AMEND_NODE: process.execPath,
+				GG_AMEND_GIT: this.gitExecutable?.path ?? 'git',
+				GG_AMEND_SEQ_SCRIPT: seqEditorFile,
+				GG_AMEND_MSG_SCRIPT: msgEditorFile,
+				GG_AMEND_AMEND_SCRIPT: amendHelperFile,
+				GG_AMEND_STARTED_MARKER: startedMarkerFile,
+				GG_AMEND_COMMIT_HASH: fullCommitHash,
+				GG_AMEND_MESSAGE: messageFile,
+				GG_AMEND_SIGN: signCommits ? '1' : '0',
 				// The extension host may run inside the Electron binary; without this an
 				// Electron process.execPath would launch a window instead of the editor script
 				ELECTRON_RUN_AS_NODE: '1'
 			};
 			if (author !== null) {
 				extraEnv.GG_AMEND_AUTHOR_FILE = authorFile;
-				extraEnv.GG_AMEND_MESSAGE = messageFile;
 			}
 
-			// True from the moment `git rebase -i` is invoked: a rebase that starts and then fails
-			// (e.g. on a conflict) leaves the repository mid-rebase, which the abort below must
-			// undo — but a pre-existing rebase (raced past the check above, or spawn failing
-			// outright) must never be aborted by this feature.
 			let rebaseStarted = false;
 			try {
-				// The editor scripts and the message file are written here, inside the try whose
-				// finally unlinks them: a failed write (disk full, EPERM) must not leave the files
-				// already written behind in the temp directory.
 				fs.writeFileSync(seqEditorFile, author === null
-					? 'const fs=require("fs");const hash=process.argv[2];const todo=process.argv[process.argv.length-1];const text=fs.readFileSync(todo,"utf8").replace(/^pick ([0-9a-f]+)/gm,(line,abbrev)=>hash.startsWith(abbrev)?line.replace(/^pick/,"reword"):line);fs.writeFileSync(todo,text);'
-					: 'const fs=require("fs");const hash=process.argv[2];const todo=process.argv[process.argv.length-1];const amend="exec git commit --amend --only --allow-empty'
-						+ (getConfig().signCommits ? ' -S' : '')
-						+ ' --no-edit --author=\\"$(cat \\"$GG_AMEND_AUTHOR_FILE\\")\\" -F \\"$GG_AMEND_MESSAGE\\"";const text=fs.readFileSync(todo,"utf8").replace(/^pick ([0-9a-f]+)[^\\r\\n]*/gm,(line,abbrev)=>hash.startsWith(abbrev)?line+"\\n"+amend:line);fs.writeFileSync(todo,text);');
-				fs.writeFileSync(msgEditorFile, 'const fs=require("fs");fs.writeFileSync(process.argv[process.argv.length-1],fs.readFileSync(process.argv[2],"utf8"));');
+					? 'const fs=require("fs");const hash=process.env.GG_AMEND_COMMIT_HASH;const todo=process.argv[process.argv.length-1];fs.writeFileSync(process.env.GG_AMEND_STARTED_MARKER,"1");const text=fs.readFileSync(todo,"utf8").replace(/^pick ([0-9a-f]+)/gm,(line,abbrev)=>hash.startsWith(abbrev)?line.replace(/^pick/,"reword"):line);fs.writeFileSync(todo,text);'
+					: 'const fs=require("fs");const hash=process.env.GG_AMEND_COMMIT_HASH;const todo=process.argv[process.argv.length-1];fs.writeFileSync(process.env.GG_AMEND_STARTED_MARKER,"1");const amend=\'exec "$GG_AMEND_NODE" "$GG_AMEND_AMEND_SCRIPT"\';const text=fs.readFileSync(todo,"utf8").replace(/^pick ([0-9a-f]+)[^\\r\\n]*/gm,(line,abbrev)=>hash.startsWith(abbrev)?line+"\\n"+amend:line);fs.writeFileSync(todo,text);');
+				fs.writeFileSync(msgEditorFile, 'const fs=require("fs");fs.writeFileSync(process.argv[process.argv.length-1],fs.readFileSync(process.env.GG_AMEND_MESSAGE,"utf8"));');
+				if (author !== null) {
+					fs.writeFileSync(amendHelperFile, 'const cp=require("child_process"),fs=require("fs");const args=["commit","--amend","--only","--allow-empty","--no-edit","--author="+fs.readFileSync(process.env.GG_AMEND_AUTHOR_FILE,"utf8"),"-F",process.env.GG_AMEND_MESSAGE];if(process.env.GG_AMEND_SIGN==="1")args.push("-S");const res=cp.spawnSync(process.env.GG_AMEND_GIT||"git",args,{stdio:"inherit"});process.exit(res.status===null?1:res.status);');
+					fs.writeFileSync(authorFile, author);
+				}
 				fs.writeFileSync(messageFile, message);
-				if (author !== null) fs.writeFileSync(authorFile, author);
 				rebaseStarted = true;
 				return await this._spawnGit(rebaseArgs, repo, () => null, false, extraEnv);
 			} catch (errorMessage) {
-				// Restore the repository to the pre-rebase state (and the autostashed working tree)
-				if (rebaseStarted) await this._spawnGit(['rebase', '--abort'], repo, () => null, true);
+				// Only abort if our sequence editor actually ran and git left a live rebase state dir.
+				if (rebaseStarted && fs.existsSync(startedMarkerFile) && (fs.existsSync(rebaseMergeDir) || fs.existsSync(rebaseApplyDir))) {
+					await this._spawnGit(['rebase', '--abort'], repo, () => null, true);
+				}
 				return errorMessage as ErrorInfo;
 			} finally {
-				for (const file of [seqEditorFile, msgEditorFile, messageFile, authorFile]) fs.unlink(file, () => null);
+				try {
+					fs.rmSync(tempDir, { recursive: true, force: true });
+				} catch (_) { }
 			}
 		} catch (error) {
-			return error as ErrorInfo;
+			return toErrorInfo(error);
 		}
 	}
 
@@ -2354,11 +2491,17 @@ export class DataSource extends Disposable {
 	 * @returns The ErrorInfo from the executed command.
 	 */
 	public async setConfigValue(repo: string, key: GitConfigKey, value: string, location: GitConfigLocation) {
+		if (!ALLOWED_CONFIG_KEYS.includes(key) || !ALLOWED_CONFIG_LOCATIONS.includes(location)) {
+			return 'Invalid Git configuration key or location.';
+		}
 		const status = await this.runGitCommand(['config', '--' + location, key, value], repo);
 		if (status !== null) return status;
-		// The engine's warm repository handle froze .git/config at open time: drop it, or reads
-		// keep serving the pre-write config for the rest of the session (see addRemote).
-		this.closeRepository(repo);
+		if (location === GitConfigLocation.Global) {
+			this.backend.closeAllRepositories();
+			this.invalidateConfigCache(null);
+		} else {
+			this.closeRepository(repo);
+		}
 		return null;
 	}
 
@@ -2370,10 +2513,17 @@ export class DataSource extends Disposable {
 	 * @returns The ErrorInfo from the executed command.
 	 */
 	public async unsetConfigValue(repo: string, key: GitConfigKey, location: GitConfigLocation) {
+		if (!ALLOWED_CONFIG_KEYS.includes(key) || !ALLOWED_CONFIG_LOCATIONS.includes(location)) {
+			return 'Invalid Git configuration key or location.';
+		}
 		const status = await this.runGitCommand(['config', '--' + location, '--unset-all', key], repo);
 		if (status !== null) return status;
-		// See setConfigValue: the engine's cached config snapshot must not outlive the change.
-		this.closeRepository(repo);
+		if (location === GitConfigLocation.Global) {
+			this.backend.closeAllRepositories();
+			this.invalidateConfigCache(null);
+		} else {
+			this.closeRepository(repo);
+		}
 		return null;
 	}
 
@@ -2568,7 +2718,14 @@ export class DataSource extends Disposable {
 				}
 			});
 		} else {
-			openGitTerminal(repo, this.gitExecutable.path, args.join(' '), t('openExternalDirDiffTerminalName'));
+			const shellKind = detectTerminalShellKind();
+			const quotedArgs: string[] = [];
+			for (const arg of args) {
+				const quoted = /^[A-Za-z0-9_.^~:=/-]+$/.test(arg) ? arg : quoteForShell(arg, shellKind);
+				if (quoted === null) return t('unsafeForTerminal', arg);
+				quotedArgs.push(quoted);
+			}
+			openGitTerminal(repo, this.gitExecutable.path, quotedArgs.join(' '), t('openExternalDirDiffTerminalName'));
 		}
 		return new Promise<ErrorInfo>((resolve) => setTimeout(() => resolve(null), 1500));
 	}
@@ -2632,6 +2789,7 @@ export class DataSource extends Disposable {
 	 * @returns The number of commits before the hash, or NULL if the hash is unknown to Git.
 	 */
 	public countCommitsBefore(repo: string, branches: ReadonlyArray<string> | null, hash: string, showRemoteBranches: boolean, includeCommitsMentionedByReflogs: boolean): Promise<number | null> {
+		if (DataSource.checkUnsafeGitArgs(['hash', hash, 'hash']) !== null) return Promise.resolve(null);
 		const refs = branches === null ? null : branches.filter((branch) => isSafeRefName(branch) || isValidCommitHash(branch) || branch.startsWith('--glob='));
 		return this.backend.countCommitsBefore(repo, refs, hash, showRemoteBranches, includeCommitsMentionedByReflogs).catch(() => <number | null>null);
 	}
@@ -2749,6 +2907,7 @@ export class DataSource extends Disposable {
 
 			const cmd = cp.spawn(this.gitExecutable.path, args, {
 				cwd: repo,
+				stdio: ['pipe', 'ignore', 'pipe'],
 				env: Object.assign({}, process.env, this.askpassManager.getEnv())
 			});
 			// stderr is concatenated from raw chunks: joining strings per-chunk can split a
@@ -2845,6 +3004,30 @@ export class DataSource extends Disposable {
 	}
 
 	/**
+	 * Read one blob's byte size in-process via the Rust engine (used by HexDiff / ImageCompare
+	 * to avoid spawning `git cat-file -s`). Rejects when the engine cannot answer so the caller
+	 * falls back to `spawnGitStream`.
+	 */
+	public getBlobSize(repo: string, revision: string, filePath: string): Promise<number | null> {
+		if (this.gerritEngine === null || this.backend.name === 'git-cli') {
+			return Promise.reject(new GitBackendError('Unsupported', 'Native blob size lookup is unavailable'));
+		}
+		return this.gerritEngine.getBlobSize(repo, revision, filePath);
+	}
+
+	/**
+	 * Read one blob's raw bytes in-process via the Rust engine (used by HexDiff / ImageCompare
+	 * to avoid spawning `git cat-file blob` for blobs up to 32 MiB). Rejects when the engine
+	 * cannot answer so the caller falls back to `spawnGitStream`.
+	 */
+	public getBlobBytes(repo: string, revision: string, filePath: string): Promise<Buffer | null> {
+		if (this.gerritEngine === null || this.backend.name === 'git-cli') {
+			return Promise.reject(new GitBackendError('Unsupported', 'Native blob read is unavailable'));
+		}
+		return this.gerritEngine.getBlobBytes(repo, revision, filePath);
+	}
+
+	/**
 	 * Spawn Git, with the return value resolved from `stdout` as a string.
 	 * @param args The arguments to pass to Git.
 	 * @param repo The repository to run the command in.
@@ -2887,7 +3070,11 @@ export class DataSource extends Disposable {
 			let onAbort: (() => void) | null = null;
 			if (signal !== undefined) {
 				onAbort = () => {
-					child.kill();
+					if (process.platform === 'win32' && typeof child.pid === 'number') {
+						cp.spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => { });
+					} else {
+						child.kill();
+					}
 					reject('The operation was cancelled.');
 				};
 				signal.addEventListener('abort', onAbort);
@@ -2897,10 +3084,17 @@ export class DataSource extends Disposable {
 				this.logger.logCmd('git', args, Date.now() - started);
 				const status = values[0], stdout = values[1], stderr = values[2];
 				if (status.code === 0 || ignoreExitCode) {
-					resolve(resolveValue(stdout, stderr));
+					try {
+						resolve(resolveValue(stdout, stderr));
+					} catch (error) {
+						reject(toErrorInfo(error));
+					}
 				} else {
 					reject(getErrorMessage(status.error, stdout, stderr));
 				}
+			}, (error) => {
+				if (signal !== undefined && onAbort !== null) signal.removeEventListener('abort', onAbort);
+				reject(toErrorInfo(error));
 			});
 		});
 	}
@@ -2936,6 +3130,24 @@ function readIntFile(file: string): number | null {
 	} catch (_) {
 		return null;
 	}
+}
+
+function statPath(filePath: string): Promise<fs.Stats> {
+	return new Promise((resolve, reject) => {
+		fs.stat(filePath, (err, stats) => {
+			if (err !== null && err !== undefined) reject(err);
+			else resolve(stats);
+		});
+	});
+}
+
+function readTextFile(filePath: string): Promise<string> {
+	return new Promise((resolve, reject) => {
+		fs.readFile(filePath, 'utf8', (err, data) => {
+			if (err !== null && err !== undefined) reject(err);
+			else resolve(data);
+		});
+	});
 }
 
 /**

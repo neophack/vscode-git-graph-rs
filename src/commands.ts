@@ -90,7 +90,7 @@ export class CommandManager extends Disposable {
 
 		// Register Extension Commands
 		this.registerCommand('git-graph-rs.view', (arg) => this.view(arg));
-		this.registerCommand('git-graph-rs.filterByFile', (arg) => this.filterByFile(arg));
+		this.registerCommand('git-graph-rs.filterByFile', (arg, selectedArgs) => this.filterByFile(arg, selectedArgs));
 		this.registerCommand('git-graph-rs.addGitRepository', () => this.addGitRepository());
 		this.registerCommand('git-graph-rs.removeGitRepository', () => this.removeGitRepository());
 		this.registerCommand('git-graph-rs.clearAvatarCache', () => this.clearAvatarCache());
@@ -479,6 +479,15 @@ export class CommandManager extends Disposable {
 				// workspace scan and the submodule scan skip paths inside a known repository).
 				registerRepo: async (repo) => {
 					if (!this.repoManager.isKnownRepo(repo)) await this.repoManager.registerRepo(repo, false);
+				},
+				confirmEmptyRepoSeed: async (repo) => {
+					const confirmSeed = 'Generate Fixture & Run Write Suite';
+					const choice = await vscode.window.showWarningMessage(
+						`Repository "${repo}" has no commits and is not marked as a fixture clone. Generate 2000+ fixture commits into it and run the write suite?`,
+						{ modal: true },
+						confirmSeed
+					);
+					return choice === confirmSeed;
 				}
 			}));
 			modules.showAutomationReport(report);
@@ -487,8 +496,8 @@ export class CommandManager extends Disposable {
 		}
 	}
 
-	private async filterByFile(arg: any) {
-		const uris = this.getUrisFromCommandArg(arg);
+	private async filterByFile(arg: any, selectedArgs?: any) {
+		const uris = this.getUrisFromCommandArg(Array.isArray(selectedArgs) && selectedArgs.length > 0 ? selectedArgs : arg);
 		if (uris.length === 0) {
 			showErrorMessage(t('filterByFileUndetermined'));
 			return;
@@ -539,19 +548,19 @@ export class CommandManager extends Disposable {
 	 * The method run when the `git-graph-rs.addGitRepository` command is invoked.
 	 */
 	private addGitRepository() {
-		vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false }).then(uris => {
+		return vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false }).then(uris => {
 			if (uris && uris.length > 0) {
 				let path = getPathFromUri(uris[0]);
 				if (isPathInWorkspace(path)) {
-					this.repoManager.registerRepo(path, false).then(status => {
+					return this.repoManager.registerRepo(path, false).then(status => {
 						if (status.error === null) {
-							showInformationMessage(t('repoAdded', status.root!));
+							return showInformationMessage(t('repoAdded', status.root!));
 						} else {
-							showErrorMessage(t('repoAddFailed', status.error));
+							return showErrorMessage(t('repoAddFailed', status.error));
 						}
 					});
 				} else {
-					showErrorMessage(t('folderNotInWorkspace', path));
+					return showErrorMessage(t('folderNotInWorkspace', path));
 				}
 			}
 		}, () => { });
@@ -568,15 +577,15 @@ export class CommandManager extends Disposable {
 			description: path
 		}));
 
-		vscode.window.showQuickPick(items, {
+		return vscode.window.showQuickPick(items, {
 			placeHolder: t('selectRepoToRemove'),
 			canPickMany: false
 		}).then((item) => {
 			if (item && item.description !== undefined) {
 				if (this.repoManager.ignoreRepo(item.description)) {
-					showInformationMessage(t('repoRemoved', item.label));
+					return showInformationMessage(t('repoRemoved', item.label));
 				} else {
-					showErrorMessage(t('repoNotKnown', item.label));
+					return showErrorMessage(t('repoNotKnown', item.label));
 				}
 			}
 		}, () => { });
@@ -586,14 +595,14 @@ export class CommandManager extends Disposable {
 	 * The method run when the `git-graph-rs.clearAvatarCache` command is invoked.
 	 */
 	private clearAvatarCache() {
-		this.avatarManager.clearCache().then((errorInfo) => {
+		return this.avatarManager.clearCache().then((errorInfo) => {
 			if (errorInfo === null) {
-				showInformationMessage(t('avatarCacheCleared'));
+				return showInformationMessage(t('avatarCacheCleared'));
 			} else {
-				showErrorMessage(errorInfo);
+				return showErrorMessage(errorInfo);
 			}
 		}, () => {
-			showErrorMessage(t('unexpectedErrorInCommand', 'Clear Avatar Cache'));
+			return showErrorMessage(t('unexpectedErrorInCommand', 'Clear Avatar Cache'));
 		});
 	}
 
@@ -619,7 +628,7 @@ export class CommandManager extends Disposable {
 				}
 			}
 
-			vscode.window.showQuickPick(items, {
+			return vscode.window.showQuickPick(items, {
 				placeHolder: t('selectRepoToFetch'),
 				canPickMany: false
 			}).then((item) => {
@@ -630,7 +639,7 @@ export class CommandManager extends Disposable {
 					});
 				}
 			}, () => {
-				showErrorMessage(t('unexpectedErrorInCommand', 'Fetch from Remote(s)'));
+				return showErrorMessage(t('unexpectedErrorInCommand', 'Fetch from Remote(s)'));
 			});
 		} else if (repoPaths.length === 1) {
 			GitGraphView.createOrShow(this.context.extensionPath, this.dataSource, this.extensionState, this.avatarManager, this.repoManager, this.logger, {
@@ -671,21 +680,21 @@ export class CommandManager extends Disposable {
 			return;
 		}
 
-		vscode.window.showQuickPick(this.getCodeReviewQuickPickItems(codeReviews), {
+		return vscode.window.showQuickPick(this.getCodeReviewQuickPickItems(codeReviews), {
 			placeHolder: t('selectCodeReviewToEnd'),
 			canPickMany: false
 		}).then((item) => {
 			if (item) {
-				this.extensionState.endCodeReview(item.codeReviewRepo, item.codeReviewId).then((errorInfo) => {
+				return this.extensionState.endCodeReview(item.codeReviewRepo, item.codeReviewId).then((errorInfo) => {
 					if (errorInfo === null) {
-						showInformationMessage(t('endedCodeReview', item.label));
+						return showInformationMessage(t('endedCodeReview', item.label));
 					} else {
-						showErrorMessage(errorInfo);
+						return showErrorMessage(errorInfo);
 					}
 				}, () => { });
 			}
 		}, () => {
-			showErrorMessage(t('unexpectedErrorInCommand', 'End a specific Code Review in Workspace...'));
+			return showErrorMessage(t('unexpectedErrorInCommand', 'End a specific Code Review in Workspace...'));
 		});
 	}
 
@@ -699,7 +708,7 @@ export class CommandManager extends Disposable {
 			return;
 		}
 
-		vscode.window.showQuickPick(this.getCodeReviewQuickPickItems(codeReviews), {
+		return vscode.window.showQuickPick(this.getCodeReviewQuickPickItems(codeReviews), {
 			placeHolder: t('selectCodeReviewToResume'),
 			canPickMany: false
 		}).then((item) => {
@@ -714,7 +723,7 @@ export class CommandManager extends Disposable {
 				});
 			}
 		}, () => {
-			showErrorMessage(t('unexpectedErrorInCommand', 'Resume a specific Code Review in Workspace...'));
+			return showErrorMessage(t('unexpectedErrorInCommand', 'Resume a specific Code Review in Workspace...'));
 		});
 	}
 
@@ -773,11 +782,11 @@ export class CommandManager extends Disposable {
 		try {
 			const gitGraphVersion = await getExtensionVersion(this.context);
 			const information = t('versionInfo', gitGraphVersion, vscode.version, os.type() + ' ' + os.arch() + ' ' + os.release(), this.gitExecutable !== null ? this.gitExecutable.version : '(none)');
-			vscode.window.showInformationMessage(information, { modal: true }, t('copyButton')).then((selectedItem) => {
+			await vscode.window.showInformationMessage(information, { modal: true }, t('copyButton')).then((selectedItem) => {
 				if (selectedItem === t('copyButton')) {
-					copyToClipboard(information).then((result) => {
+					return copyToClipboard(information).then((result) => {
 						if (result !== null) {
-							showErrorMessage(result);
+							return showErrorMessage(result);
 						}
 					});
 				}
@@ -796,7 +805,12 @@ export class CommandManager extends Disposable {
 		const uri = arg || vscode.window.activeTextEditor?.document.uri;
 		if (typeof uri === 'object' && uri && uri.scheme === DiffDocProvider.scheme) {
 			// A Git Graph URI has been provided
-			const request = decodeDiffDocUri(uri);
+			let request;
+			try {
+				request = decodeDiffDocUri(uri);
+			} catch (err) {
+				return showErrorMessage(t('unableToOpenFile', err instanceof Error ? err.message : String(err)));
+			}
 			return openFile(request.repo, request.filePath, request.commit, this.dataSource, vscode.ViewColumn.Active).then((errorInfo) => {
 				if (errorInfo !== null) {
 					return showErrorMessage(t('unableToOpenFile', errorInfo));

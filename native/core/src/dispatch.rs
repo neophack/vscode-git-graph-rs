@@ -51,45 +51,45 @@ pub fn request(repo_path: &str, request: &str) -> String {
         _ => json!({}),
     };
     match answer(repo_path, method, params) {
-        Ok(value) => value.to_string(),
+        Ok(text) => text,
         Err(error) => answer_error(&error),
     }
 }
 
 /// Route one request to the engine. The whole single-interface surface is the arms of this
 /// match, in the module groups the typed boundaries use.
-fn answer(repo_path: &str, method: &str, params: Value) -> Result<Value> {
+fn answer(repo_path: &str, method: &str, params: Value) -> Result<String> {
     /* The methods that answer before — or without — opening a handle. */
     match method {
-        "engineVersion" => return Ok(json!(crate::VERSION)),
-        "openCount" => return Ok(json!(RepoManager::global().open_count())),
+        "engineVersion" => return respond(Ok(crate::VERSION)),
+        "openCount" => return respond(Ok(RepoManager::global().open_count())),
         "closeAll" => {
             RepoManager::global().close_all();
-            return Ok(Value::Null);
+            return Ok("null".to_string());
         }
         "close" => {
             RepoManager::global().close(repo_path);
-            return Ok(Value::Null);
+            return Ok("null".to_string());
         }
-        "repoRoot" => return Ok(json!(crate::repository::repo_root(repo_path)?)),
+        "repoRoot" => return respond(crate::repository::repo_root(repo_path)),
         _ => {}
     }
     let repo = RepoManager::global().get(repo_path)?;
     match method {
-        "open" => Ok(json!({ "root": repo.root().display().to_string() })),
+        "open" => respond(Ok(json!({ "root": repo.root().display().to_string() }))),
 
         /* ---------- The graph and its refs ---------- */
         "graph" => {
             let options: GraphOptions = decode(method, params)?;
-            respond(Engine::open(repo_path)?.graph(&options))
+            respond(Engine::from_repo(repo).graph(&options))
         }
         "info" => {
             let options: GraphOptions = decode(method, params)?;
-            respond(Engine::open(repo_path)?.info(&options))
+            respond(Engine::from_repo(repo).info(&options))
         }
         "refs" => {
             let options: GraphOptions = decode(method, params)?;
-            respond(Engine::open(repo_path)?.refs(&options))
+            respond(Engine::from_repo(repo).refs(&options))
         }
         "status" => respond(crate::status::scm_changes(&repo)),
         "loadRepoInfo" => {
@@ -244,6 +244,25 @@ fn answer(repo_path: &str, method: &str, params: Value) -> Result<Value> {
         "authors" => respond(crate::log::authors(&repo)),
         "authorStats" => respond(crate::stats::author_stats(&repo)),
         "activityHeatmap" => respond(crate::stats::activity_heatmap(&repo)),
+        "repoStatistics" => respond(crate::stats::repo_statistics(&repo)),
+        "loadReflog" => {
+            let request: ReflogParams = decode(method, params)?;
+            respond(crate::reflog::read_reflog(
+                &repo,
+                &request.ref_name,
+                request.limit as usize,
+            ))
+        }
+        "listWorktrees" => respond(crate::worktree::list_worktrees(&repo)),
+        "fileSize" => {
+            let request: FileBytesParams = decode(method, params)?;
+            let size = if request.revision == ":index" {
+                crate::blob::index_file_size(&repo, &request.path)
+            } else {
+                crate::blob::commit_file_size(&repo, &request.revision, &request.path)
+            };
+            respond(size)
+        }
         "countCommitsBefore" => {
             let request: CountBeforeParams = decode(method, params)?;
             respond(crate::log::count_commits_before(
@@ -284,10 +303,9 @@ fn decode<T: DeserializeOwned>(method: &str, value: Value) -> Result<T> {
     })
 }
 
-/// Serialise an engine answer. The engine's own types cannot fail to serialise, but a failure
-/// would mean the host silently rendered nothing, so it is reported rather than swallowed.
-fn respond<T: Serialize>(answer: crate::error::Result<T>) -> Result<Value> {
-    serde_json::to_value(answer?)
+/// Serialise an engine answer directly to JSON text without an intermediate DOM.
+fn respond<T: Serialize>(answer: crate::error::Result<T>) -> Result<String> {
+    serde_json::to_string(&answer?)
         .map_err(|error| Error::git(format!("could not encode the response: {error}")))
 }
 
@@ -442,4 +460,12 @@ struct GerritMetasParams {
     remote: String,
     changes: Vec<i64>,
     url_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReflogParams {
+    #[serde(rename = "ref")]
+    ref_name: String,
+    limit: u32,
 }

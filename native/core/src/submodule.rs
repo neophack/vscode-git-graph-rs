@@ -125,9 +125,10 @@ impl Walk {
             };
             // Claimed before it is read, so a submodule that contains its own ancestor is read
             // once and the tree ends.
-            let recurse = level <= MAX_DEPTH && !self.entered.contains(&worktree);
+            let canon_worktree = canonical(&worktree);
+            let recurse = level < MAX_DEPTH && !self.entered.contains(&canon_worktree);
             if recurse {
-                self.entered.insert(worktree);
+                self.entered.insert(canon_worktree);
             }
             queued.push(Descend {
                 node: node_index,
@@ -258,14 +259,19 @@ fn children(repo: &Repo, prefix: &str, display: &str) -> Result<Vec<Child>> {
             return Ok(Vec::new());
         };
         let worktree = repo.root().join(&path);
-        let repo = open_submodule(&worktree)?;
+        let active = is_active(&config, module);
+        let repo = if !active {
+            None
+        } else {
+            open_submodule(&worktree)?
+        };
         let recorded = head.id;
         let (status, hash) = if conflicted {
             (
                 GitSubmoduleStatus::Conflict,
                 gix::ObjectId::null(index.object_hash()),
             )
-        } else if !is_active(&config, module) {
+        } else if !active {
             // Not activated by `git submodule init`: git lists it with its recorded commit,
             // whatever is checked out below its path.
             (GitSubmoduleStatus::Uninitialized, recorded)

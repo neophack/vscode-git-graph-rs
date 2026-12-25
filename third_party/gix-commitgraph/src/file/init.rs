@@ -231,7 +231,15 @@ impl TryFrom<&Path> for File {
                 unsafe {
                     // PATCHED (issue #19): map_copy_read_only is a PAGE_WRITECOPY mapping on Windows, which
                     // charges the whole file size to the system commit limit. A plain read-only mapping does not.
-                    memmap2::MmapOptions::new().map(&file)
+                    // Keep MAP_PRIVATE (map_copy_read_only) on Unix to mirror upstream gix-pack 0.78.
+                    #[cfg(windows)]
+                    {
+                        memmap2::MmapOptions::new().map(&file)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        memmap2::MmapOptions::new().map_copy_read_only(&file)
+                    }
                 }
             })
             .or_raise(|| message!("Could not open commit-graph file at \"{path}\"", path = path.display()))?;

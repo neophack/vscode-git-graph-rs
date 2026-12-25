@@ -328,6 +328,23 @@ function unescapeHtml(str: string) {
 	return str.replace(HTML_UNESCAPER_REGEX, (match) => HTML_UNESCAPES[match]);
 }
 
+const SAFE_HTTP_URL_REGEX = /^https?:\/\//i;
+const SAFE_AVATAR_DATA_URL_REGEX = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|svg\+xml);base64,[A-Za-z0-9+/=]+$/;
+
+/**
+ * Returns true if the URL uses an http:// or https:// scheme.
+ */
+function isSafeHttpUrl(url: string): boolean {
+	return typeof url === 'string' && SAFE_HTTP_URL_REGEX.test(url);
+}
+
+/**
+ * Returns true if the string is a validated base64 image data URI suitable for avatar `<img src>`.
+ */
+function isSafeAvatarSrc(url: string): boolean {
+	return typeof url === 'string' && SAFE_AVATAR_DATA_URL_REGEX.test(url);
+}
+
 
 /* Formatters */
 

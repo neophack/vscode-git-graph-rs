@@ -63,7 +63,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       # The packaged artifact (out/, native/*/git-graph.node, package.json) is laid over the
       # checkout, so the VSIX is assembled from exactly the binaries this run built and tested.
@@ -81,7 +81,7 @@ jobs:
           chmod 755 out/askpass/askpass.sh out/askpass/askpass-empty.sh
 
       - name: Install packaging dependencies
-        run: npm ci || npm install
+        run: npm ci
 
       - name: Resolve the release tag
         env:

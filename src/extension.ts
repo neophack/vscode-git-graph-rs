@@ -1,8 +1,10 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { AvatarManager } from './avatarManager';
-import { hasEngineForPlatform, platformKey } from './backend/addon';
+import { isAddonAvailable, platformKey } from './backend/addon';
+import { BinaryCompareView } from './binaryCompareView';
 import { CommandManager } from './commands';
+import { CommitComparisonView } from './comparisonView';
 import { getConfig } from './config';
 import { DataSource } from './dataSource';
 import { DiffDocProvider } from './diffDocProvider';
@@ -19,6 +21,7 @@ import {
 	unableToFindGitMsg,
 } from './utils/findGit';
 import { showErrorMessage, showInformationMessage } from './utils/actions';
+import { toDisposable } from './utils/disposable';
 import { EventEmitter } from './utils/event';
 
 /**
@@ -47,7 +50,8 @@ export async function activate(context: vscode.ExtensionContext) {
 	// No engine binary for this platform is not an error: everything runs over the `git` CLI
 	// backend instead, with the full feature set. Say so once, quietly — the Settings widget's
 	// backend section is where the per-capability split is shown.
-	if (!hasEngineForPlatform(context.extensionPath)) {
+	const engineAvailable = isAddonAvailable(context.extensionPath);
+	if (!engineAvailable) {
 		const msg = t('noEngineForPlatform', platformKey());
 		showInformationMessage(msg);
 		logger.log(msg);
@@ -65,7 +69,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		logger.log('Using ' + gitExecutable.path + ' (version: ' + gitExecutable.version + ')');
 	} catch (_) {
 		gitExecutable = null;
-		if (hasEngineForPlatform(context.extensionPath)) {
+		if (engineAvailable) {
 			// No Git executable, but the engine can serve the whole read path in-process: the
 			// extension is usable as-is, and write operations report that they need Git.
 			const msg = t('noGitRunsOnEngine');
@@ -87,6 +91,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	const commandManager = new CommandManager(context, avatarManager, dataSource, extensionState, repoManager, gitExecutable, onDidChangeGitExecutable, onDidChangeConfiguration, logger);
 	const diffDocProvider = new DiffDocProvider(dataSource);
 
+	let gitPathUpdateSeq = 0;
 	context.subscriptions.push(
 		vscode.workspace.registerTextDocumentContentProvider(DiffDocProvider.scheme, diffDocProvider),
 		vscode.window.registerWebviewPanelSerializer('git-graph-rs', {
@@ -99,22 +104,30 @@ export async function activate(context: vscode.ExtensionContext) {
 			if (event.affectsConfiguration('git-graph-rs')) {
 				logger.setEnabled(getConfig().enableLog);
 				configurationEmitter.emit(event);
-			} else if (event.affectsConfiguration('git.path')) {
+			}
+			if (event.affectsConfiguration('git.path')) {
 				const paths = getConfig().gitPaths;
 				if (paths.length === 0) return;
 
+				const seq = ++gitPathUpdateSeq;
 				getGitExecutableFromPaths(paths).then((gitExecutable) => {
+					if (seq !== gitPathUpdateSeq) return;
 					gitExecutableEmitter.emit(gitExecutable);
 					const msg = t('nowUsingGit', gitExecutable.path, gitExecutable.version);
 					showInformationMessage(msg);
 					logger.log(msg);
 					repoManager.searchWorkspaceForRepos();
 				}, () => {
+					if (seq !== gitPathUpdateSeq) return;
 					const msg = t('gitPathInvalid', paths.join('", "'), paths.length > 1 ? t('gitPathInvalidContain') : t('gitPathInvalidMatch'));
 					showErrorMessage(msg);
 					logger.logError(msg);
 				});
 			}
+		}),
+		toDisposable(() => {
+			CommitComparisonView.disposeAll();
+			BinaryCompareView.disposeAll();
 		}),
 		diffDocProvider,
 		commandManager,

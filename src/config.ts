@@ -312,7 +312,11 @@ class Config {
 	 */
 	get graph(): GraphConfig {
 		const colours = this.config.get<string[]>('graph.colours', []);
-		const validColours = Array.isArray(colours) ? colours.filter((v) => v.match(/^\s*(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8}|rgb[a]?\s*\(\d{1,3},\s*\d{1,3},\s*\d{1,3}\))\s*$/) !== null) : [];
+		const validColours = Array.isArray(colours) ? colours.filter((v) => typeof v === 'string' && v.match(/^\s*(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8}|rgb\s*\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|rgba\s*\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0|1|0?\.\d+)\s*\))\s*$/) !== null) : [];
+		const rawFontSize = this.config.get<number>('graph.fontSize', 13);
+		const fontSize = typeof rawFontSize === 'number' && Number.isFinite(rawFontSize) ? Math.min(Math.max(Math.round(rawFontSize), 8), 36) : 13;
+		const rawRowHeight = this.config.get<number>('graph.rowHeight', 24);
+		const rowHeight = typeof rawRowHeight === 'number' && Number.isFinite(rawRowHeight) ? Math.min(Math.max(Math.round(rawRowHeight), 12), 80) : 24;
 		return {
 			// An array whose every entry is invalid must fall back to the defaults too: an empty
 			// palette would leave the webview computing `colours[n % 0]` — every graph line
@@ -323,9 +327,9 @@ class Config {
 			style: this.config.get<string>('graph.style', 'rounded') === 'angular'
 				? GraphStyle.Angular
 				: GraphStyle.Rounded,
-			fontSize: this.config.get<number>('graph.fontSize', 13),
-			rowHeight: this.config.get<number>('graph.rowHeight', 24),
-			grid: { x: 16, y: this.config.get<number>('graph.rowHeight', 24), offsetX: 16, offsetY: this.config.get<number>('graph.rowHeight', 24) / 2, expandY: 250 },
+			fontSize: fontSize,
+			rowHeight: rowHeight,
+			grid: { x: 16, y: rowHeight, offsetX: 16, offsetY: rowHeight / 2, expandY: 250 },
 			uncommittedChanges: this.config.get<string>('graph.uncommittedChanges', 'Open Circle at the Uncommitted Changes') === 'Open Circle at the Checked Out Commit'
 				? GraphUncommittedChangesStyle.OpenCircleAtTheCheckedOutCommit
 				: GraphUncommittedChangesStyle.OpenCircleAtTheUncommittedChanges
@@ -423,7 +427,7 @@ class Config {
 	 */
 	get openNewTabEditorGroup(): vscode.ViewColumn {
 		const location = this.config.get<string>('openNewTabEditorGroup', 'Active');
-		return typeof location === 'string' && typeof VIEW_COLUMN_MAPPING[location] !== 'undefined'
+		return typeof location === 'string' && Object.prototype.hasOwnProperty.call(VIEW_COLUMN_MAPPING, location)
 			? VIEW_COLUMN_MAPPING[location]
 			: vscode.ViewColumn.Active;
 	}
@@ -470,7 +474,8 @@ class Config {
 	 * Get the value of the `git-graph-rs.repository.commits.initialLoad` Extension Setting.
 	 */
 	get initialLoadCommits() {
-		return this.config.get('repository.commits.initialLoad', 300);
+		const value = this.config.get<number>('repository.commits.initialLoad', 300);
+		return typeof value === 'number' && Number.isFinite(value) ? Math.min(Math.max(Math.floor(value), 1), 100000) : 300;
 	}
 
 
@@ -478,7 +483,8 @@ class Config {
 	 * Get the value of the `git-graph-rs.repository.commits.loadMore` Extension Setting.
 	 */
 	get loadMoreCommits() {
-		return this.config.get('repository.commits.loadMore', 100);
+		const value = this.config.get<number>('repository.commits.loadMore', 100);
+		return typeof value === 'number' && Number.isFinite(value) ? Math.min(Math.max(Math.floor(value), 1), 100000) : 100;
 	}
 
 	/**
@@ -665,7 +671,8 @@ class Config {
 	 * Get the value of the `git-graph-rs.repository.extDiffToolArgs` Extension Setting.
 	 */
 	get extDiffToolArgs(): string[] {
-		return this.config.get<string[]>('repository.extDiffToolArgs', []);
+		const args = this.config.get<string[]>('repository.extDiffToolArgs', []);
+		return Array.isArray(args) ? args.filter((arg) => typeof arg === 'string') : [];
 	}
 
 	/**

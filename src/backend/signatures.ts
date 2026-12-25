@@ -43,7 +43,9 @@ export function parseGitSignatureOutput(output: string): GitSignature | null {
 			const statusCode = fields.shift();
 			if (statusCode === undefined) continue;
 
-			const parsingDetails = GPG_STATUS_CODE_PARSING_DETAILS[statusCode];
+			const parsingDetails = Object.prototype.hasOwnProperty.call(GPG_STATUS_CODE_PARSING_DETAILS, statusCode)
+				? GPG_STATUS_CODE_PARSING_DETAILS[statusCode]
+				: undefined;
 			if (parsingDetails !== undefined) {
 				// Git currently exposes one signature per commit/tag. Keep the first record if a
 				// future Git/GPG combination emits more than one, rather than hiding the details.

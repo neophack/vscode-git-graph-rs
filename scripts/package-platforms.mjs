@@ -105,22 +105,20 @@ async function main() {
 	if (enginesMatch === null) {
 		throw new Error('Could not find engines.vscode in package.json');
 	}
-	// vsce's own gate is `semver.satisfies(engineVersion, '>=1.61')`; VS Code versions are 1.x, so
-	// comparing the minor of the range's version covers every form package.json realistically
-	// uses. An unparseable engine (`latest`) satisfies vsce too, so it defaults to no bump.
-	const engineMinor = Number(/\d+\.(\d+)/.exec(enginesMatch[2])?.[1] ?? 61);
+	// vsce's own gate is `semver.satisfies(engineVersion, '>=1.61')`. Check both major and minor
+	// so a future `^2.0.0` is never downgraded to `^1.61.0`.
+	const engineVersionMatch = /(\d+)\.(\d+)/.exec(enginesMatch[2]);
+	const needsBump = engineVersionMatch !== null && (Number(engineVersionMatch[1]) < 1 || (Number(engineVersionMatch[1]) === 1 && Number(engineVersionMatch[2]) < 61));
 	let enginesPatched = false;
-	if (engineMinor < 61) {
+	if (needsBump) {
 		fs.writeFileSync(packageJsonPath, packageJsonOriginal.replace(enginesMatch[0], `${enginesMatch[1]}^1.61.0${enginesMatch[3]}`));
 		enginesPatched = true;
 		console.log(`  temporarily raising engines.vscode ${enginesMatch[2]} -> ^1.61.0 for --target packaging`);
 	}
 
-	// Stash every engine aside (copy + delete, never rename: `os.tmpdir()` can live on another
-	// volume than the repository — TEMP on C: and the repo on D: is common on Windows — and
-	// renaming across volumes fails with EXDEV), then restore one at a time so each package
-	// carries exactly one. restore() skips platforms with no stashed copy, so it copes with an
-	// abort mid-stash: what was stashed goes back, what was not yet stashed never left.
+	// Stash EVERY built engine aside (not just requested `platforms`, so passing a subset on the
+	// command line never leaks other built binaries into a per-platform VSIX). Copy + delete, never
+	// rename: `os.tmpdir()` can live on another volume than the repository (EXDEV).
 	const stash = fs.mkdtempSync(path.join(os.tmpdir(), 'git-graph-rs-platform-vsix-'));
 	let restored = false;
 	const restore = () => {
@@ -133,7 +131,7 @@ async function main() {
 		}
 		// Put every engine back, whether or not packaging succeeded for all of them
 		// (copyFileSync overwrites, so a dest left behind by a failed packaging run is fine).
-		for (const platform of platforms) {
+		for (const platform of built) {
 			const stashedFile = path.join(stash, `${platform}.node`);
 			if (fs.existsSync(stashedFile)) {
 				fs.copyFileSync(stashedFile, path.join(nativeDir, platform, binaryName));
@@ -142,19 +140,22 @@ async function main() {
 		}
 		fs.rmSync(stash, { recursive: true, force: true });
 	};
-	// The `finally` below only covers the script's own exceptions; without this handler a Ctrl+C
-	// kills the process outright and strands every engine in the temp stash. Registering it keeps
-	// the process alive long enough for the cleanup to run (a Ctrl+C during `vsce package` also
-	// kills that child, so `execFileSync` throws and unwinds through the `finally`). It is in
-	// place before the first engine leaves native/, not just before the packaging loop.
-	process.on('SIGINT', () => {
+	// The `finally` below only covers the script's own exceptions; without these handlers a Ctrl+C
+	// or SIGTERM kills the process outright and strands every engine in the temp stash.
+	const onSigInt = () => {
 		restore();
 		process.exit(130);
-	});
+	};
+	const onSigTerm = () => {
+		restore();
+		process.exit(143);
+	};
+	process.on('SIGINT', onSigInt);
+	process.on('SIGTERM', onSigTerm);
 
 	const produced = [];
 	try {
-		for (const platform of platforms) {
+		for (const platform of built) {
 			const src = path.join(nativeDir, platform, binaryName);
 			fs.copyFileSync(src, path.join(stash, `${platform}.node`));
 			fs.unlinkSync(src);
@@ -171,7 +172,8 @@ async function main() {
 				// detection is dead weight that fails packaging on an untidy npm tree.
 				execFileSync(process.execPath, [
 					vsceEntry, 'package', '--no-dependencies', '--target', target,
-					'--baseContentUrl', 'https://example.invalid', '--baseImagesUrl', 'https://example.invalid',
+					'--baseContentUrl', 'https://github.com/neophack/vscode-git-graph-rs/blob/main',
+					'--baseImagesUrl', 'https://raw.githubusercontent.com/neophack/vscode-git-graph-rs/main',
 					'--out', outFile
 				], { cwd: root, stdio: 'inherit' });
 				produced.push(outFile);
@@ -179,6 +181,8 @@ async function main() {
 			}
 		});
 	} finally {
+		process.off('SIGINT', onSigInt);
+		process.off('SIGTERM', onSigTerm);
 		restore();
 	}
 

@@ -84,6 +84,24 @@ function moveDir(source, target) {
 export async function withAutomationExcluded(task, root = rootDir) {
 	const stashRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-automation-stash-'));
 	const stashed = [];
+	let restored = false;
+	const restore = () => {
+		if (restored) return;
+		restored = true;
+		for (const { abs, aside } of stashed.reverse()) {
+			if (fs.existsSync(abs)) {
+				fs.rmSync(abs, { recursive: true, force: true });
+			}
+			if (fs.existsSync(aside)) {
+				moveDir(aside, abs);
+			}
+		}
+		fs.rmSync(stashRoot, { recursive: true, force: true });
+	};
+	const onSigInt = () => { restore(); process.exit(130); };
+	const onSigTerm = () => { restore(); process.exit(143); };
+	process.on('SIGINT', onSigInt);
+	process.on('SIGTERM', onSigTerm);
 	try {
 		for (const dir of AUTOMATION_DIRS) {
 			const abs = path.join(root, dir);
@@ -95,13 +113,9 @@ export async function withAutomationExcluded(task, root = rootDir) {
 		}
 		return await task();
 	} finally {
-		for (const { abs, aside } of stashed.reverse()) {
-			if (fs.existsSync(abs)) {
-				fs.rmSync(abs, { recursive: true, force: true });
-			}
-			moveDir(aside, abs);
-		}
-		fs.rmSync(stashRoot, { recursive: true, force: true });
+		process.off('SIGINT', onSigInt);
+		process.off('SIGTERM', onSigTerm);
+		restore();
 	}
 }
 
@@ -124,6 +138,16 @@ function applyContributions(root) {
 /** Run `task` with the automation contributions present in package.json / nls (restored after). */
 export async function withAutomationContributions(task, root = rootDir) {
 	restoreLeftoverBackups(root);
+	let restored = false;
+	const restore = () => {
+		if (restored) return;
+		restored = true;
+		restoreLeftoverBackups(root);
+	};
+	const onSigInt = () => { restore(); process.exit(130); };
+	const onSigTerm = () => { restore(); process.exit(143); };
+	process.on('SIGINT', onSigInt);
+	process.on('SIGTERM', onSigTerm);
 	for (const file of CONTRIBUTION_FILES) {
 		fs.copyFileSync(path.join(root, file), backupPath(root, file));
 	}
@@ -131,7 +155,9 @@ export async function withAutomationContributions(task, root = rootDir) {
 		applyContributions(root);
 		return await task();
 	} finally {
-		restoreLeftoverBackups(root);
+		process.off('SIGINT', onSigInt);
+		process.off('SIGTERM', onSigTerm);
+		restore();
 	}
 }
 

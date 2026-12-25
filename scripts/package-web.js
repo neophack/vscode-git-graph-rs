@@ -16,22 +16,34 @@ const OUTPUT_TMP_JS_FILE = 'out.tmp.js';
 const DEBUG = process.argv.length > 2 && process.argv[2] === 'debug';
 
 
-// Determine the JS files to be packaged. The order is: utils.ts, *.ts, and then main.ts
+// Determine the JS files to be packaged. The order is: utils.ts, sorted *.ts, and then main.ts
 let packageJsFiles = [path.join(MEDIA_DIRECTORY, UTILS_JS_FILE)];
-fs.readdirSync(MEDIA_DIRECTORY).forEach((fileName) => {
-	if (fileName.endsWith('.js') && fileName !== OUTPUT_MIN_JS_FILE && fileName !== UTILS_JS_FILE && fileName !== MAIN_JS_FILE) {
+fs.readdirSync(MEDIA_DIRECTORY).sort().forEach((fileName) => {
+	if (
+		fileName.endsWith('.js') &&
+		fileName !== OUTPUT_MIN_JS_FILE &&
+		fileName !== OUTPUT_TMP_JS_FILE &&
+		fileName !== UTILS_JS_FILE &&
+		fileName !== MAIN_JS_FILE
+	) {
 		packageJsFiles.push(path.join(MEDIA_DIRECTORY, fileName));
 	}
 });
 packageJsFiles.push(path.join(MEDIA_DIRECTORY, MAIN_JS_FILE));
 
-// Determine the CSS files to be packaged. The order is: main.css, and then *.css
+// Determine the CSS files to be packaged. The order is: main.css, sorted *.css, and mobile.css
+// last so responsive overrides always win regardless of filesystem directory order.
+const MOBILE_CSS_FILE = 'mobile.css';
 let packageCssFiles = [path.join(STYLES_DIRECTORY, MAIN_CSS_FILE)];
-fs.readdirSync(STYLES_DIRECTORY).forEach((fileName) => {
-	if (fileName.endsWith('.css') && fileName !== MAIN_CSS_FILE) {
-		packageCssFiles.push(path.join(STYLES_DIRECTORY, fileName));
-	}
+const otherCssFiles = fs.readdirSync(STYLES_DIRECTORY).sort().filter((fileName) => {
+	return fileName.endsWith('.css') && fileName !== MAIN_CSS_FILE && fileName !== MOBILE_CSS_FILE;
 });
+otherCssFiles.forEach((fileName) => {
+	packageCssFiles.push(path.join(STYLES_DIRECTORY, fileName));
+});
+if (fs.existsSync(path.join(STYLES_DIRECTORY, MOBILE_CSS_FILE))) {
+	packageCssFiles.push(path.join(STYLES_DIRECTORY, MOBILE_CSS_FILE));
+}
 
 // Log packaging information
 console.log('Packaging Mode = ' + (DEBUG ? "DEBUG" : "PRODUCTION"));
@@ -46,13 +58,13 @@ console.log('Packaging JS files: ' + packageJsFiles.join(', '));
 // the others together at the bottom).
 let jsFileContents = '';
 packageJsFiles.forEach((fileName) => {
-	jsFileContents += fs.readFileSync(fileName).toString().replace('"use strict";\r\n', '') + '\r\n';
+	jsFileContents += fs.readFileSync(fileName, 'utf8').replace(/^"use strict";\r?\n/, '') + '\n';
 	fs.unlinkSync(fileName);
 });
 const tmpJsFile = path.join(MEDIA_DIRECTORY, OUTPUT_TMP_JS_FILE);
 const minJsFile = path.join(MEDIA_DIRECTORY, OUTPUT_MIN_JS_FILE);
 const minJsMapFile = minJsFile + '.map';
-fs.writeFileSync(tmpJsFile, '"use strict";\r\n(function(document, window){\r\n' + jsFileContents + '})(document, window);\r\n');
+fs.writeFileSync(tmpJsFile, '"use strict";\n(function(document, window){\n' + jsFileContents + '})(document, window);\n');
 
 // A DEBUG build produces no map (the output is already readable); remove one left behind by an
 // earlier production build in the same `media/` directory so a stale map never ships.
@@ -70,7 +82,7 @@ try {
 		entryPoints: [tmpJsFile],
 		outfile: minJsFile,
 		bundle: false,
-		target: ['es2018', 'chrome78'],
+		target: ['es2018', 'chrome84'],
 		minify: !DEBUG,
 		sourcemap: DEBUG ? false : 'linked',
 		sourcesContent: true,
@@ -81,29 +93,27 @@ try {
 	console.log('ERROR:');
 	console.log(err);
 	process.exit(1);
+} finally {
+	if (fs.existsSync(tmpJsFile)) fs.unlinkSync(tmpJsFile);
 }
-fs.unlinkSync(tmpJsFile);
 
-// Combine the CSS files
+// Combine and minify the CSS files using esbuild (strips multi-line comments and preserves valid
+// token boundaries, unlike a naive line-joining regex).
 let cssFileContents = '';
 packageCssFiles.forEach((fileName) => {
-	let contents = fs.readFileSync(fileName).toString();
-	if (DEBUG) {
-		cssFileContents += contents + '\r\n';
-	} else {
-		let lines = contents.split(/\r\n|\r|\n/g);
-		for (let j = 0; j < lines.length; j++) {
-			if (lines[j].startsWith('\t')) lines[j] = lines[j].substring(1);
-		}
-		let j = 0;
-		while (j < lines.length) {
-			if (lines[j].startsWith('/*') && lines[j].endsWith('*/')) {
-				lines.splice(j, 1);
-			} else {
-				j++;
-			}
-		}
-		cssFileContents += lines.join('');
-	}
+	cssFileContents += fs.readFileSync(fileName, 'utf8') + '\n';
 });
-fs.writeFileSync(path.join(MEDIA_DIRECTORY, OUTPUT_MIN_CSS_FILE), cssFileContents);
+try {
+	const cssResult = esbuild.transformSync(cssFileContents, {
+		loader: 'css',
+		minify: !DEBUG,
+		target: ['chrome84'],
+		legalComments: 'none',
+		logLevel: 'warning'
+	});
+	fs.writeFileSync(path.join(MEDIA_DIRECTORY, OUTPUT_MIN_CSS_FILE), cssResult.code);
+} catch (err) {
+	console.log('ERROR:');
+	console.log(err);
+	process.exit(1);
+}

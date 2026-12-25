@@ -24,11 +24,14 @@ import {
 	GitHistoryMatch,
 	GitLineCounts,
 	GitRefData,
+	GitReflogPage,
 	GitRepoInfo,
+	GitRepoStatistics,
 	GitSignature,
 	GitStash,
 	GitSubmoduleNode,
 	GitTagDetails,
+	GitWorktree,
 	LogOptions,
 	RefReadOptions
 } from './types';
@@ -173,6 +176,9 @@ export interface GitBackend {
 
 	/** The commit-activity heatmap (author-local weekday/hour) across all refs, merge commits excluded. */
 	getActivityHeatmap(repo: string): Promise<ReadonlyArray<GitActivityCell>>;
+
+	/** Both Statistics view series computed in one history walk when supported. */
+	getRepoStatistics(repo: string): Promise<GitRepoStatistics>;
 
 	/** The config entries of one location, last value per key (`git config --list -z --includes`). */
 	getConfigList(repo: string, location: 'local' | 'global'): Promise<{ [key: string]: string }>;
@@ -392,6 +398,43 @@ export class NativeBackend implements GitBackend {
 
 	public getActivityHeatmap(repo: string): Promise<ReadonlyArray<GitActivityCell>> {
 		return callJson(() => this.addon.activityHeatmap(repo));
+	}
+
+	public getRepoStatistics(repo: string): Promise<GitRepoStatistics> {
+		if (typeof this.addon.repoStatistics === 'function') {
+			return callJson(() => this.addon.repoStatistics!(repo));
+		}
+		return Promise.all([this.getAuthorStatistics(repo), this.getActivityHeatmap(repo)]).then(
+			([authors, activity]) => ({ authors, activity })
+		);
+	}
+
+	public getReflog(repo: string, refName: string, limit: number): Promise<GitReflogPage> {
+		if (typeof this.addon.loadReflog !== 'function') {
+			return Promise.reject(new GitBackendError('Unsupported', 'Native reflog reading is unavailable'));
+		}
+		return callJson(() => this.addon.loadReflog!(repo, refName, limit));
+	}
+
+	public getWorktrees(repo: string): Promise<ReadonlyArray<GitWorktree>> {
+		if (typeof this.addon.listWorktrees !== 'function') {
+			return Promise.reject(new GitBackendError('Unsupported', 'Native worktree listing is unavailable'));
+		}
+		return callJson(() => this.addon.listWorktrees!(repo));
+	}
+
+	public getBlobSize(repo: string, revision: string, filePath: string): Promise<number | null> {
+		if (typeof this.addon.blobSize !== 'function') {
+			return Promise.reject(new GitBackendError('Unsupported', 'Native blob size lookup is unavailable'));
+		}
+		return call(() => this.addon.blobSize!(repo, revision, filePath));
+	}
+
+	public getBlobBytes(repo: string, revision: string, filePath: string): Promise<Buffer | null> {
+		if (typeof this.addon.blobBytes !== 'function') {
+			return Promise.reject(new GitBackendError('Unsupported', 'Native blob read is unavailable'));
+		}
+		return call(() => this.addon.blobBytes!(repo, revision, filePath));
 	}
 
 	public getConfigList(repo: string, location: 'local' | 'global'): Promise<{ [key: string]: string }> {

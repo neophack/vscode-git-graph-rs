@@ -76,17 +76,32 @@ pub fn commit_file(repo: &Repo, hash: &str, file_path: &str) -> Result<CommitFil
     // The file git shows for this request runs through the replacement objects the engine cannot
     // apply (see `Repo::uses_replace_refs`).
     repo.reject_replace_refs()?;
-    let id = repo.resolve_commit(hash)?;
     let git = repo.borrow();
-    let tree = git
-        .find_commit(id)
-        .git_ctx("Could not read the commit")?
-        .tree()
-        .git_ctx("Could not read the commit tree")?;
+    let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
+    let tree = commit.tree().git_ctx("Could not read the commit tree")?;
 
     let data = blob_at(&git, &tree, file_path)?
         .ok_or_else(|| Error::not_found(format!("'{file_path}' is not in commit {hash}")))?;
     Ok(text_or_binary(data))
+}
+
+/// Read the byte size of one file at a commit (or `None` when absent), without inflating the blob.
+pub fn commit_file_size(repo: &Repo, hash: &str, file_path: &str) -> Result<Option<u64>> {
+    repo.reject_replace_refs()?;
+    let git = repo.borrow();
+    let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
+    let tree = commit.tree().git_ctx("Could not read the commit tree")?;
+    let Some((mode, id)) = file_entry_at(&tree, file_path)? else {
+        return Ok(None);
+    };
+    if mode.is_commit() {
+        return Ok(Some(format!("Subproject commit {id}\n").len() as u64));
+    }
+    let size = git
+        .find_header(id)
+        .git_ctx("Could not read the blob header")?
+        .size();
+    Ok(Some(size))
 }
 
 /// Read one file's raw bytes at a commit, whatever they are — unlike [`commit_file`], a binary
@@ -98,24 +113,40 @@ pub fn commit_file(repo: &Repo, hash: &str, file_path: &str) -> Result<CommitFil
 pub fn commit_file_bytes(repo: &Repo, hash: &str, file_path: &str) -> Result<Option<Vec<u8>>> {
     // The same replacement-objects refusal as [`commit_file`], which reads the same file.
     repo.reject_replace_refs()?;
-    let id = repo.resolve_commit(hash)?;
     let git = repo.borrow();
-    let tree = git
-        .find_commit(id)
-        .git_ctx("Could not read the commit")?
-        .tree()
-        .git_ctx("Could not read the commit tree")?;
+    let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
+    let tree = commit.tree().git_ctx("Could not read the commit tree")?;
     blob_at(&git, &tree, file_path)
 }
 
 /// Read one file from the working tree on disk, under the same binary/UTF-8 contract as
-/// [`commit_file`] and the same size cap (checked from the file's metadata, before a byte is
-/// read).
+/// [`commit_file`] and the same size cap (checked from the file's metadata AND bounded while
+/// reading to avoid TOCTOU growth). Symlinks are read as their link target rather than followed.
 pub fn working_tree_file(repo: &Repo, file_path: &str) -> Result<CommitFile> {
+    if repo.is_bare() {
+        return Err(Error::git(format!(
+            "'{file_path}' cannot be read from a bare repository"
+        )));
+    }
     let path = working_tree_path(repo, file_path)?;
-    let size = std::fs::metadata(&path)
-        .map_err(|e| Error::git(format!("{file_path}: {e}")))?
-        .len();
+    let meta =
+        std::fs::symlink_metadata(&path).map_err(|e| Error::git(format!("{file_path}: {e}")))?;
+    if meta.file_type().is_symlink() {
+        let target =
+            std::fs::read_link(&path).map_err(|e| Error::git(format!("{file_path}: {e}")))?;
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            target.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let bytes = target.to_string_lossy().into_owned().into_bytes();
+        return Ok(text_or_binary(bytes));
+    }
+    if !meta.is_file() {
+        return Err(Error::git(format!("'{file_path}' is not a regular file")));
+    }
+    let size = meta.len();
     if size > MAX_READ_BYTES {
         return Err(Error::git(format!(
             "'{file_path}' is {} bytes, above the {} MiB limit of a single file read",
@@ -123,33 +154,74 @@ pub fn working_tree_file(repo: &Repo, file_path: &str) -> Result<CommitFile> {
             MAX_READ_BYTES / (1024 * 1024)
         )));
     }
-    let data = std::fs::read(path).map_err(|e| Error::git(format!("{file_path}: {e}")))?;
+    use std::io::Read;
+    let file = std::fs::File::open(&path).map_err(|e| Error::git(format!("{file_path}: {e}")))?;
+    let mut data = Vec::with_capacity((size as usize).min(1024 * 1024));
+    file.take(MAX_READ_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| Error::git(format!("{file_path}: {e}")))?;
+    if data.len() as u64 > MAX_READ_BYTES {
+        return Err(Error::git(format!(
+            "'{file_path}' grew above the {} MiB limit of a single file read",
+            MAX_READ_BYTES / (1024 * 1024)
+        )));
+    }
     Ok(text_or_binary(data))
 }
 
-/// The on-disk path of a file path, kept inside the repository's working tree.
+/// The on-disk path of a file path, kept inside the repository's working tree and outside `.git`.
 ///
 /// The path names a file of a change the engine itself reported, but it still crosses the
 /// engine boundary, so the read is constrained to the working tree: `Path::join` follows an
 /// absolute argument out of the root wholesale (and a Windows drive-relative `C:file` replaces
-/// the joined path entirely), and `..` components climb out — all three spellings are refused
-/// instead of read.
+/// the joined path entirely), `..` components climb out, `.git` holds repository internals, and
+/// symlinked parent directories could redirect outside the working tree.
 fn working_tree_path(repo: &Repo, file_path: &str) -> Result<std::path::PathBuf> {
     let root = repo.root();
     let rel = std::path::Path::new(file_path);
-    let has_unsafe_component = rel.components().any(|component| {
-        matches!(
-            component,
+    let mut first_normal = true;
+    for component in rel.components() {
+        match component {
             std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-        )
-    });
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(Error::git(format!(
+                    "'{file_path}' escapes the working tree"
+                )));
+            }
+            std::path::Component::Normal(name) => {
+                if first_normal {
+                    first_normal = false;
+                    if name.eq_ignore_ascii_case(".git") {
+                        return Err(Error::git(format!(
+                            "'{file_path}' points inside repository metadata"
+                        )));
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
+        }
+    }
     let joined = root.join(rel);
-    if has_unsafe_component || !joined.starts_with(root) {
+    if !joined.starts_with(root) {
         return Err(Error::git(format!(
             "'{file_path}' escapes the working tree"
         )));
+    }
+    // Check that the parent directory (or nearest existing ancestor) canonicalises inside the
+    // canonical working tree root so symlinked intermediate dirs cannot escape.
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut check = joined.parent();
+    while let Some(dir) = check {
+        if let Ok(canon_dir) = std::fs::canonicalize(dir) {
+            if !canon_dir.starts_with(&canon_root) {
+                return Err(Error::git(format!(
+                    "'{file_path}' escapes the working tree via symlink"
+                )));
+            }
+            break;
+        }
+        check = dir.parent();
     }
     Ok(joined)
 }
@@ -163,7 +235,8 @@ fn working_tree_path(repo: &Repo, file_path: &str) -> Result<std::path::PathBuf>
 /// The same text/binary contract as [`commit_file`]: a blob that is binary or not valid UTF-8
 /// comes back with `contents: None`.
 pub fn index_file(repo: &Repo, file_path: &str) -> Result<CommitFile> {
-    let git = repo.borrow();
+    repo.reject_replace_refs()?;
+    let git = repo.borrow_uncached();
     let index = git.index().git_ctx("Could not read the index")?;
     let entry = index
         .entry_by_path(file_path.as_bytes().into())
@@ -188,10 +261,31 @@ pub fn index_file(repo: &Repo, file_path: &str) -> Result<CommitFile> {
     Ok(text_or_binary(data))
 }
 
+/// The byte size of one file's staged copy (or `None` when not in the index).
+pub fn index_file_size(repo: &Repo, file_path: &str) -> Result<Option<u64>> {
+    repo.reject_replace_refs()?;
+    let git = repo.borrow_uncached();
+    let index = git.index().git_ctx("Could not read the index")?;
+    let Some(entry) = index.entry_by_path(file_path.as_bytes().into()) else {
+        return Ok(None);
+    };
+    if entry.mode.is_submodule() {
+        return Ok(Some(
+            format!("Subproject commit {}\n", entry.id).len() as u64
+        ));
+    }
+    let size = git
+        .find_header(entry.id)
+        .git_ctx("Could not read the blob header")?
+        .size();
+    Ok(Some(size))
+}
+
 /// The same as [`commit_file_bytes`], for the staged copy: `None` when the path is not in the
 /// index.
 pub fn index_file_bytes(repo: &Repo, file_path: &str) -> Result<Option<Vec<u8>>> {
-    let git = repo.borrow();
+    repo.reject_replace_refs()?;
+    let git = repo.borrow_uncached();
     let index = git.index().git_ctx("Could not read the index")?;
     let Some(entry) = index.entry_by_path(file_path.as_bytes().into()) else {
         return Ok(None);
@@ -218,35 +312,16 @@ pub fn index_file_bytes(repo: &Repo, file_path: &str) -> Result<Option<Vec<u8>>>
 /// rename (both the old and the new path match), a root commit is compared against the empty
 /// tree, and a file the commit did not touch yields empty output rather than an error.
 pub fn commit_file_diff(repo: &Repo, hash: &str, file_path: &str) -> Result<String> {
-    // `diff::diff_commit` enforces the replacement-objects refusal (`reject_replace_refs`).
-    // The tree diff already knows how the commit touched every path, including renames, so the
-    // change record for this file is looked up rather than re-derived. A path that was renamed
-    // *away* and recreated in the same commit matches two records — the rename (old side) and
-    // the recreation (new side) — and the one asked for is the recreation, which carries the
-    // path on its new side; the old-side match is the fallback for deletions only.
-    let changes = diff::diff_commit(repo, hash)?;
-    let change = changes
-        .iter()
-        .find(|change| change.new_file_path == file_path)
-        .or_else(|| {
-            changes
-                .iter()
-                .find(|change| change.old_file_path == file_path)
-        })
-        .cloned();
-    let Some(change) = change else {
-        return Ok(String::new());
-    };
-
-    let id = repo.resolve_commit(hash)?;
+    repo.reject_replace_refs()?;
     let git = repo.borrow();
-    let commit = git.find_commit(id).git_ctx("Could not read the commit")?;
+    let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
     let new_tree = commit.tree().git_ctx("Could not read the commit tree")?;
-    let old_tree = match crate::repository::Shallow::of(&git)
+    let parent_id = crate::repository::Shallow::of(&git)
         .parents(&commit)
         .first()
-    {
-        Some(&parent) => git
+        .copied();
+    let old_tree = match parent_id {
+        Some(parent) => git
             .find_commit(parent)
             .git_ctx("Could not read the parent commit")?
             .tree()
@@ -255,12 +330,60 @@ pub fn commit_file_diff(repo: &Repo, hash: &str, file_path: &str) -> Result<Stri
         None => git.empty_tree(),
     };
 
-    let old_path = change.old_file_path.as_str();
-    let new_path = change.new_file_path.as_str();
-    let old_entry = file_entry_at(&old_tree, old_path)?;
-    let new_entry = file_entry_at(&new_tree, new_path)?;
-    let old_data = entry_data(&git, old_entry)?;
-    let new_data = entry_data(&git, new_entry)?;
+    // Fast path: look up `file_path` directly in both trees. When both entries exist with the
+    // same object kind (neither side could be part of a rename across another path) — the common
+    // modification case — we skip the full-commit tree diff + rename detection completely.
+    // When both are identical (unchanged) or both absent, no diff exists either.
+    let direct_old = file_entry_at(&old_tree, file_path)?;
+    let direct_new = file_entry_at(&new_tree, file_path)?;
+    let (old_path_owned, new_path_owned, is_rename, old_entry, new_entry) =
+        match (direct_old, direct_new) {
+            (None, None) => return Ok(String::new()),
+            (Some(o), Some(n)) if o == n => return Ok(String::new()),
+            (Some((om, oid)), Some((nm, nid)))
+                if om.is_link() == nm.is_link() && om.is_commit() == nm.is_commit() =>
+            {
+                (
+                    file_path.to_string(),
+                    file_path.to_string(),
+                    false,
+                    Some((om, oid)),
+                    Some((nm, nid)),
+                )
+            }
+            // Root commit addition cannot be a rename because the parent tree is empty.
+            (None, Some(n)) if parent_id.is_none() => (
+                file_path.to_string(),
+                file_path.to_string(),
+                false,
+                None,
+                Some(n),
+            ),
+            _ => {
+                // One side is missing (addition/deletion/possible rename) or type changed: consult the
+                // rename-aware tree diff to resolve rename pairs and filter out type changes (`T`).
+                let changes = diff::diff_commits_in(&git, parent_id, commit.id)?;
+                let change = changes
+                    .iter()
+                    .find(|change| change.new_file_path == file_path)
+                    .or_else(|| {
+                        changes
+                            .iter()
+                            .find(|change| change.old_file_path == file_path)
+                    })
+                    .cloned();
+                let Some(change) = change else {
+                    return Ok(String::new());
+                };
+                let oe = file_entry_at(&old_tree, change.old_file_path.as_str())?;
+                let ne = file_entry_at(&new_tree, change.new_file_path.as_str())?;
+                let renamed = change.kind == crate::types::GitFileStatus::Renamed;
+                (change.old_file_path, change.new_file_path, renamed, oe, ne)
+            }
+        };
+
+    let old_path = old_path_owned.as_str();
+    let new_path = new_path_owned.as_str();
 
     // The same header git prints, with `/dev/null` standing in for a side that does not exist,
     // which is how additions and deletions are rendered.
@@ -278,8 +401,16 @@ pub fn commit_file_diff(repo: &Repo, hash: &str, file_path: &str) -> Result<Stri
         }
         _ => {}
     }
-    if change.kind == crate::types::GitFileStatus::Renamed {
+    if is_rename {
         out.push_str(&format!("rename from {old_path}\nrename to {new_path}\n"));
+    }
+
+    // A pure rename or mode change has identical object ids and no content difference; git prints
+    // no `---`/`+++` lines for it, and we avoid reading the blobs altogether.
+    if let (Some((_, old_id)), Some((_, new_id))) = (old_entry, new_entry) {
+        if old_id == new_id {
+            return Ok(out);
+        }
     }
 
     // git decides "binary" and the diff algorithm per path: `.gitattributes` can mark a text file
@@ -293,18 +424,24 @@ pub fn commit_file_diff(repo: &Repo, hash: &str, file_path: &str) -> Result<Stri
     };
     if binary {
         out.push_str(&format!(
-            "Binary files a/{old_path} and b/{new_path} differ\n"
+            "Binary files {} and {} differ\n",
+            side_path('a', old_path, old_entry.is_some()),
+            side_path('b', new_path, new_entry.is_some())
         ));
         return Ok(out);
     }
 
-    // A pure rename or mode change has no content difference, and git prints no `---`/`+++`
-    // lines for it: the header above is the whole diff.
+    let old_data = entry_data(&git, old_entry)?;
+    let new_data = entry_data(&git, new_entry)?;
     if old_data.is_some() && old_data == new_data {
         return Ok(out);
     }
-    let old = old_data.clone().unwrap_or_default();
-    let new = new_data.clone().unwrap_or_default();
+    let old = old_data.as_deref().unwrap_or(&[]);
+    let new = new_data.as_deref().unwrap_or(&[]);
+    // Git omits `---`/`+++` for an added or deleted empty file.
+    if old.is_empty() && new.is_empty() {
+        return Ok(out);
+    }
     out.push_str(&format!(
         "--- {}\n+++ {}\n",
         side_path('a', old_path, old_data.is_some()),
@@ -312,7 +449,7 @@ pub fn commit_file_diff(repo: &Repo, hash: &str, file_path: &str) -> Result<Stri
     ));
 
     // `InternedInput` borrows the blobs, so they must outlive the diff; both are owned above.
-    let input = InternedInput::new(old.as_slice(), new.as_slice());
+    let input = InternedInput::new(old, new);
     let computed = diff_with_slider_heuristics(algorithm, &input);
     UnifiedDiff::new(
         &computed,

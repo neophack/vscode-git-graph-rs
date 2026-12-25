@@ -435,7 +435,7 @@ export class GitGraphView extends Disposable {
 	private static readonly REPO_MUTATING_COMMANDS: ReadonlySet<string> = new Set([
 		'abortOperation', 'addRemote', 'addTag', 'applyStash', 'branchFromStash', 'checkoutBranch', 'checkoutCommit', 'cherrypickCommit',
 		'cleanUntrackedFiles', 'clearStashes', 'commitFixup', 'commitSquash', 'continueOperation', 'createBranch', 'createPullRequest', 'deleteBranch', 'deleteRemote', 'deleteRemoteBranch',
-		'deleteTag', 'deleteUserDetails', 'dropCommit', 'dropStash', 'editRemote', 'editUserDetails', 'fetch', 'fetchIntoLocalBranch', 'gerritSetFetchRefs', 'merge',
+		'deleteTag', 'deleteUserDetails', 'dropCommit', 'dropStash', 'editRemote', 'editUserDetails', 'fetch', 'fetchIntoLocalBranch', 'fetchPullRequest', 'gerritSetFetchRefs', 'merge',
 		'popStash', 'pruneRemote', 'pullBranch', 'pushAllTags', 'pushBranch', 'pushStash', 'pushTag', 'rebase', 'renameBranch',
 		'resetFileToRevision', 'resetToCommit', 'revertCommit', 'editCommitMessage', 'skipOperation', 'stageAndCommit', 'undoLastCommit', 'updateSubmodules',
 		'submoduleUpdate', 'submoduleSync', 'submoduleAdd', 'submoduleDeinit', 'submoduleRemove',
@@ -462,8 +462,8 @@ export class GitGraphView extends Disposable {
 				if (loadViewTo !== null) {
 					GitGraphView.currentPanel.respondLoadRepos(repoManager.getRepos(), loadViewTo);
 				}
-			} else {
-				// If the Git Graph panel is not visible
+			} else if (loadViewTo !== null) {
+				// If the Git Graph panel is not visible, preserve an existing loadViewTo if caller passed null
 				GitGraphView.currentPanel.loadViewTo = loadViewTo;
 			}
 			GitGraphView.currentPanel.panel.reveal(column);
@@ -518,51 +518,60 @@ export class GitGraphView extends Disposable {
 			&& (tab.input.viewType === 'git-graph-rs' || tab.input.viewType.endsWith('-git-graph-rs'));
 
 		let timer: NodeJS.Timeout | null = null;
+		let disposed = false;
+		let inFlight = false;
 		// The live view's own tab, remembered while its panel is shown: a hidden panel can still be its
 		// group's active tab (maximized panel, hidden editor area), so visibility alone can't tell it
 		// apart from a dead tab
 		let liveTab: any = null;
 		const check = async () => {
 			timer = null;
-			const groups = tabGroups.all as any[];
-			const current = GitGraphView.currentPanel;
-			if (current !== undefined && current.panel.visible) {
-				const liveGroup = groups.find((group) => group.viewColumn === current.panel.viewColumn);
-				if (liveGroup !== undefined && isGitGraphTab(liveGroup.activeTab)) liveTab = liveGroup.activeTab;
-			}
-			const numGitGraphTabs = groups.reduce((num, group) => num + (group.tabs as any[]).filter(isGitGraphTab).length, 0);
+			if (disposed || inFlight) return;
+			inFlight = true;
+			try {
+				const groups = tabGroups.all as any[];
+				const current = GitGraphView.currentPanel;
+				if (current !== undefined && current.panel.visible) {
+					const liveGroup = groups.find((group) => group.viewColumn === current.panel.viewColumn);
+					if (liveGroup !== undefined && isGitGraphTab(liveGroup.activeTab)) liveTab = liveGroup.activeTab;
+				}
+				const numGitGraphTabs = groups.reduce((num, group) => num + (group.tabs as any[]).filter(isGitGraphTab).length, 0);
 
-			for (const group of groups) {
-				const tab = group.activeTab;
-				if (!isGitGraphTab(tab)) continue;
-				const view = GitGraphView.currentPanel;
+				for (const group of groups) {
+					if (disposed) return;
+					const tab = group.activeTab;
+					if (!isGitGraphTab(tab)) continue;
+					const view = GitGraphView.currentPanel;
 
-				if (view !== undefined) {
-					// The live view's own tab, or the only Git Graph tab there is (which then must be it).
-					// If `liveTab` has not yet been captured (panel became hidden before the first check),
-					// also spare the active tab in the live panel's viewColumn so we never close the live view.
-					if (tab === liveTab || numGitGraphTabs <= 1 || (liveTab === null && group.viewColumn === view.panel.viewColumn)) continue;
-					// Another live view already exists elsewhere: the dead tab was only a duplicate.
-					// Close it — the live view stays where it is, nothing is reopened in its place.
-					logger.log('Closing a duplicate Git Graph tab left behind by an Extension Host restart');
+					if (view !== undefined) {
+						// The live view's own tab, or the only Git Graph tab there is (which then must be it).
+						// If `liveTab` has not yet been captured (panel became hidden before the first check),
+						// also spare the active tab in the live panel's viewColumn so we never close the live view.
+						if (tab === liveTab || numGitGraphTabs <= 1 || (liveTab === null && group.viewColumn === view.panel.viewColumn)) continue;
+						// Another live view already exists elsewhere: the dead tab was only a duplicate.
+						// Close it — the live view stays where it is, nothing is reopened in its place.
+						logger.log('Closing a duplicate Git Graph tab left behind by an Extension Host restart');
+						try {
+							await tabGroups.close(tab, true);
+						} catch (_) { /* the tab is already gone */ }
+						continue;
+					}
+
+					// The tab was left behind by an Extension Host restart. Open the replacement FIRST,
+					// while the dead tab still holds its place in the tab bar, and close the dead tab
+					// LAST: the new panel opens beside its group's active editor — the dead tab — and
+					// slides into its index as it closes, so the tab bar reads as one tab refreshing
+					// in place rather than a tab closing and a new one appearing elsewhere.
+					// Reopen where the old page was (repository, path filter, scroll position, widgets),
+					// with every bit of data loaded afresh from this Extension Host
+					logger.log('Refreshing a Git Graph tab left behind by an Extension Host restart in place');
+					GitGraphView.currentPanel = new GitGraphView(extensionPath, dataSource, extensionState, avatarManager, repoManager, logger, null, { viewColumn: group.viewColumn, preserveFocus: !group.isActive }, undefined, extensionState.getViewSnapshot());
 					try {
 						await tabGroups.close(tab, true);
-					} catch (_) { /* the tab is already gone */ }
-					continue;
+					} catch (_) { /* the dead tab is already gone: the replacement is up either way */ }
 				}
-
-				// The tab was left behind by an Extension Host restart. Open the replacement FIRST,
-				// while the dead tab still holds its place in the tab bar, and close the dead tab
-				// LAST: the new panel opens beside its group's active editor — the dead tab — and
-				// slides into its index as it closes, so the tab bar reads as one tab refreshing
-				// in place rather than a tab closing and a new one appearing elsewhere.
-				// Reopen where the old page was (repository, path filter, scroll position, widgets),
-				// with every bit of data loaded afresh from this Extension Host
-				logger.log('Refreshing a Git Graph tab left behind by an Extension Host restart in place');
-				GitGraphView.currentPanel = new GitGraphView(extensionPath, dataSource, extensionState, avatarManager, repoManager, logger, null, { viewColumn: group.viewColumn, preserveFocus: !group.isActive }, undefined, extensionState.getViewSnapshot());
-				try {
-					await tabGroups.close(tab, true);
-				} catch (_) { /* the dead tab is already gone: the replacement is up either way */ }
+			} finally {
+				inFlight = false;
 			}
 		};
 		// Debounced: a tab is only judged once it has been shown for a while, so a tab VS Code is
@@ -571,6 +580,7 @@ export class GitGraphView extends Disposable {
 		// cut the startup grace short.
 		const startupGraceEnd = Date.now() + GitGraphView.ORPHANED_TAB_STARTUP_GRACE_MS;
 		const schedule = () => {
+			if (disposed) return;
 			if (timer !== null) clearTimeout(timer);
 			timer = setTimeout(() => void check(), Math.max(GitGraphView.ORPHANED_TAB_GRACE_MS, startupGraceEnd - Date.now()));
 		};
@@ -578,8 +588,12 @@ export class GitGraphView extends Disposable {
 		const subscription = tabGroups.onDidChangeTabs(schedule);
 		return {
 			dispose: () => {
+				disposed = true;
 				subscription.dispose();
-				if (timer !== null) clearTimeout(timer);
+				if (timer !== null) {
+					clearTimeout(timer);
+					timer = null;
+				}
 			}
 		};
 	}
@@ -743,7 +757,7 @@ export class GitGraphView extends Disposable {
 							light: this.getResourcesUri('git-graph-rs-webview-icon-light.svg'),
 							dark: this.getResourcesUri('git-graph-rs-webview-icon-dark.svg')
 						};
-					if (config.interfaceLanguage !== this.lastSentInterfaceLanguage || !this.isGraphViewLoaded || !this.panel.visible) {
+					if (config.interfaceLanguage !== this.lastSentInterfaceLanguage || !this.isGraphViewLoaded || (!this.panel.visible && !config.retainContextWhenHidden)) {
 						// Regenerate the page: a language change replaces every rendered label
 						// (the one setting a live update cannot apply) - and when there is no
 						// live page to accept a runtime update (a hidden webview may have been
@@ -887,9 +901,37 @@ export class GitGraphView extends Disposable {
 	 * @param msg The message that was received.
 	 */
 	private async respondToMessage(msg: RequestMessage) {
+		if (!msg || typeof msg !== 'object' || typeof msg.command !== 'string') return;
+		const isKnownRepoPath = (p: string) => this.repoManager.isKnownRepo(p) || this.repoManager.isKnownRepo(getPathFromStr(p));
+		if ('repo' in msg && typeof (msg as { repo?: unknown }).repo === 'string' && !isKnownRepoPath((msg as { repo: string }).repo)) {
+			// Drop requests targeting repositories no longer registered with RepoManager
+			// (e.g. removed/ignored while the webview still held a stale reference).
+			this.logger.log('Dropped "' + msg.command + '" message for unknown repo: ' + (msg as { repo: string }).repo);
+			return;
+		}
+		if (typeof (msg as { targetRepo?: unknown }).targetRepo === 'string') {
+			const targetRepo = (msg as { targetRepo: string }).targetRepo;
+			const parentRepo = 'repo' in msg && typeof (msg as { repo?: unknown }).repo === 'string'
+				? (msg as { repo: string }).repo
+				: null;
+			const insideParent = parentRepo !== null && isKnownRepoPath(parentRepo) && (() => {
+				const resolvedParent = path.resolve(parentRepo);
+				const resolvedTarget = path.resolve(targetRepo);
+				const rel = path.relative(resolvedParent, resolvedTarget);
+				return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+			})();
+			if (!isKnownRepoPath(targetRepo) && !insideParent) {
+				this.logger.log('Dropped "' + msg.command + '" message for untrusted targetRepo: ' + targetRepo);
+				return;
+			}
+		}
 		const isMutating = GitGraphView.REPO_MUTATING_COMMANDS.has(msg.command);
-		const mutationRepo = isMutating && 'repo' in msg && typeof (msg as { repo?: unknown }).repo === 'string'
-			? (msg as { repo: string }).repo
+		const mutationRepo = isMutating
+			? (typeof (msg as { targetRepo?: unknown }).targetRepo === 'string'
+				? (msg as { targetRepo: string }).targetRepo
+				: ('repo' in msg && typeof (msg as { repo?: unknown }).repo === 'string'
+					? (msg as { repo: string }).repo
+					: null))
 			: null;
 
 		const execute = async () => {
@@ -1058,10 +1100,7 @@ export class GitGraphView extends Disposable {
 				});
 				break;
 			case 'repoStatistics': {
-				const [authors, activity] = await Promise.all([
-					this.dataSource.getAuthorStatistics(msg.repo),
-					this.dataSource.getActivityHeatmap(msg.repo)
-				]);
+				const { authors, activity } = await this.dataSource.getRepoStatistics(msg.repo);
 				this.sendMessage({ command: 'repoStatistics', repo: msg.repo, authors: authors, activity: activity });
 				break;
 			}
@@ -1198,6 +1237,7 @@ export class GitGraphView extends Disposable {
 					command: 'reflog',
 					repo: msg.repo,
 					ref: msg.ref,
+					requestId: msg.requestId,
 					entries: reflog.entries,
 					moreAvailable: reflog.moreAvailable,
 					error: reflog.error
@@ -1207,6 +1247,7 @@ export class GitGraphView extends Disposable {
 			case 'predictConflicts':
 				this.sendMessage({
 					command: 'predictConflicts',
+					repo: msg.repo,
 					ours: msg.ours,
 					theirs: msg.theirs,
 					prediction: await this.dataSource.predictConflicts(msg.repo, msg.ours, msg.theirs)
@@ -1222,6 +1263,7 @@ export class GitGraphView extends Disposable {
 				const data = await Promise.all([commitDetailsPromise, avatarPromise]);
 				this.sendMessage({
 					command: 'commitDetails',
+					repo: msg.repo,
 					...data[0],
 					avatar: data[1],
 					codeReview: msg.commitHash !== UNCOMMITTED ? this.extensionState.getCodeReview(msg.repo, msg.commitHash) : null,
@@ -1236,13 +1278,14 @@ export class GitGraphView extends Disposable {
 				} catch (error) {
 					this.logger.logError('Failed to load commit bodies: ' + error);
 				}
-				this.sendMessage({ command: 'commitBodies', bodies: bodies, requestId: msg.requestId });
+				this.sendMessage({ command: 'commitBodies', repo: msg.repo, bodies: bodies, requestId: msg.requestId });
 				break;
 			}
 			case 'commitFileCounts': {
 				const counts = await this.dataSource.getCommitFileCounts(msg.repo, msg.from, msg.to, msg.paths);
 				this.sendMessage({
 					command: 'commitFileCounts',
+					repo: msg.repo,
 					commitHash: msg.commitHash,
 					compareWithHash: msg.compareWithHash,
 					counts: counts.counts,
@@ -1254,6 +1297,7 @@ export class GitGraphView extends Disposable {
 			case 'compareCommits':
 				this.sendMessage({
 					command: 'compareCommits',
+					repo: msg.repo,
 					commitHash: msg.commitHash,
 					compareWithHash: msg.compareWithHash,
 					...await this.dataSource.getCommitComparison(msg.repo, msg.fromHash, msg.toHash),
@@ -1426,6 +1470,7 @@ export class GitGraphView extends Disposable {
 			case 'countCommitsBefore':
 				this.sendMessage({
 					command: 'countCommitsBefore',
+					repo: msg.repo,
 					hash: msg.hash,
 					count: await this.dataSource.countCommitsBefore(msg.repo, msg.branches, msg.hash, msg.showRemoteBranches, msg.includeCommitsMentionedByReflogs)
 				});
@@ -1458,7 +1503,9 @@ export class GitGraphView extends Disposable {
 					if (commitData.commits.length > 0) this.viewCommitsRepo = msg.repo;
 					this.logger.log('Loaded ' + commitData.commits.length + ' commits in ' + (Date.now() - startTime) + ' ms');
 					// runs asynchronously (never awaited): the remote refs first, then the "Uncommitted Changes" status on top of the complete data
-					void this.sendRemoteRefsFollowUp(msg, null, commitData, null, true, msg.hard).then((complete) => this.sendUncommittedChangesFollowUp(msg, complete));
+					void this.sendRemoteRefsFollowUp(msg, null, commitData, null, true, msg.hard)
+						.then((complete) => this.sendUncommittedChangesFollowUp(msg, complete))
+						.catch((err) => this.logger.logError('loadCommits follow-up failed: ' + err));
 				} else if (this.gerritCache.has(msg.repo) && msg.hard !== true && !this.gerritStaleRepos.has(msg.repo)
 					&& this.gerritCache.get(msg.repo)!.fetchLimit === this.gerritFetchLimitOf(msg)) {
 					// The Gerrit data is already cached (under the requested fetch limit): serve it instantly from the cache
@@ -1476,7 +1523,9 @@ export class GitGraphView extends Disposable {
 					if (commitData.commits.length > 0) this.viewCommitsRepo = msg.repo;
 					this.logger.log('Loaded ' + commitData.commits.length + ' commits in ' + (Date.now() - startTime) + ' ms');
 					// runs asynchronously (never awaited): the remote refs first, then the "Uncommitted Changes" status on top of the complete data
-					void this.sendRemoteRefsFollowUp(msg, page.refs, commitData, page.states, true, msg.hard).then((complete) => this.sendUncommittedChangesFollowUp(msg, complete, page.states));
+					void this.sendRemoteRefsFollowUp(msg, page.refs, commitData, page.states, true, msg.hard)
+						.then((complete) => this.sendUncommittedChangesFollowUp(msg, complete, page.states))
+						.catch((err) => this.logger.logError('loadCommits follow-up failed: ' + err));
 				} else {
 					// No fresh Gerrit data (the extension just started, the repository was marked
 					// stale, or a hard refresh was requested): render the branch graph IMMEDIATELY
@@ -1509,9 +1558,11 @@ export class GitGraphView extends Disposable {
 					// on top of the complete data, then the "Uncommitted Changes" status last (on
 					// the commit data the Gerrit stages actually rendered, which may be fresher)
 					void this.sendRemoteRefsFollowUp(msg, staleRefs, commitData, staleStates, true, msg.hard).then(async (complete) => {
+						if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) return;
 						const result = await this.loadCommitsGerritFollowUp(msg, staleRefs, complete);
+						if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) return;
 						await this.sendUncommittedChangesFollowUp(msg, result.commitData, result.states);
-					});
+					}).catch((err) => this.logger.logError('loadCommits gerrit follow-up failed: ' + err));
 				}
 				break;
 			}
@@ -1595,7 +1646,7 @@ export class GitGraphView extends Disposable {
 					operationState: operationState
 				});
 				this.logger.log('Loaded repository info in ' + (Date.now() - startTime) + ' ms (' + repoInfo.branches.length + ' branches)');
-				if (msg.repo !== this.currentRepo) {
+				if (msg.repo !== this.currentRepo && this.repoManager.isKnownRepo(msg.repo) && isRepo) {
 					this.currentRepo = msg.repo;
 					this.extensionState.setLastActiveRepo(msg.repo);
 					// With `repository.autoRefresh` disabled the view must not watch the repository:
@@ -2078,7 +2129,7 @@ export class GitGraphView extends Disposable {
 		<html lang="en">
 			<head>
 				<meta charset="UTF-8">
-				<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${standardiseCspSource(this.panel.webview.cspSource)} 'unsafe-inline'; script-src 'nonce-${nonce}'${automationShimJs !== '' ? " 'unsafe-eval'" : ''}; img-src data: https:;">
+				<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${standardiseCspSource(this.panel.webview.cspSource)} 'unsafe-inline'; script-src 'nonce-${nonce}'${automationShimJs !== '' ? " 'unsafe-eval'" : ''}; img-src data:;">
 				<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 				<link rel="stylesheet" type="text/css" href="${this.getMediaUri('out.min.css')}?v=${getMediaCacheVersion(this.extensionPath)}">
 				<title>Git Graph</title>
@@ -2803,7 +2854,7 @@ export class GitGraphView extends Disposable {
 	private async sendRemoteRefsFollowUp(msg: RequestLoadCommits, gerritRefs: ReadonlyArray<string> | null, commitData: GitCommitData, gerritStates: GerritChangeState[] | null, deferUncommittedChanges: boolean, forceFresh: boolean): Promise<GitCommitData> {
 		if (!msg.showRemoteBranches || commitData.error !== null) return commitData;
 		const complete = await this.getCommitsCached(msg, gerritRefs, deferUncommittedChanges, forceFresh, false);
-		if (this.loadCommitsRefreshId !== msg.refreshId) return complete; // superseded by a newer load request
+		if (this.isDisposed() || this.loadCommitsRefreshId !== msg.refreshId) return complete; // superseded by a newer load request
 
 		if (remoteRefsFollowUpChanged(commitData, complete)) {
 			this.sendMessage({
@@ -2904,6 +2955,12 @@ export class GitGraphView extends Disposable {
 				}
 			}
 			return commitData;
+		}, (error) => {
+			if (this.commitCache.get(key) === promise) {
+				this.commitCache.delete(key);
+				this.commitCacheSizes.delete(key);
+			}
+			throw error;
 		});
 		this.commitCache.set(key, promise);
 		this.commitCacheSizes.delete(key);

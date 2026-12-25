@@ -1,4 +1,5 @@
 import * as cp from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { GitFileChange, GitFileStatus } from './types';
@@ -33,16 +34,26 @@ const SCAN_SEED_CHUNKS = 4;
  *  (4 Mi blocks = 256 GiB of file); beyond it, alignment falls back to prefix-only. */
 const MAX_HASH_BLOCKS = 1 << 22;
 
+/** Upper bound on blobs read whole through the in-process Rust engine before falling back to
+ *  streaming `git cat-file` passes, keeping huge binaries bounded in memory. */
+const NATIVE_BLOB_MAX_BYTES = 32 * 1024 * 1024;
 /** The most rows the webview may ask for in one message. */
 const MAX_ROWS_PER_REQUEST = 512;
 
 /** Anything that can spawn Git for streaming reads; `DataSource` satisfies this. */
 export interface GitStreamSpawner {
 	spawnGitStream(args: string[], repo: string): cp.ChildProcess;
+	/** Optional in-process blob size lookup (skips `git cat-file -s`). */
+	getBlobSize?(repo: string, revision: string, filePath: string): Promise<number | null>;
+	/** Optional in-process blob read (skips `git cat-file blob` for blobs <= 32 MiB). */
+	getBlobBytes?(repo: string, revision: string, filePath: string): Promise<Buffer | null>;
 }
 
 /** One side of the comparison: a blob at a revision, a file in the working tree, or nothing. */
-type SideSpec = { kind: 'blob'; rev: string } | { kind: 'file'; absPath: string } | { kind: 'absent' };
+type SideSpec =
+	| { kind: 'blob'; rev: string; revision: string; filePath: string }
+	| { kind: 'file'; absPath: string }
+	| { kind: 'absent' };
 
 /** One aligned stretch of the two sides. `eq` sections have equal lengths on both sides (and
  *  equal offsets), so their rows are byte-compared on demand; every other section is shown as
@@ -96,21 +107,32 @@ function openFile(absPath: string): Promise<number> {
 
 function readFileAt(fd: number, position: number, buffer: Buffer): Promise<void> {
 	return new Promise((resolve, reject) => {
-		fs.read(fd, buffer, 0, buffer.length, position, (err) => {
-			if (err !== null && err !== undefined) reject(err);
-			else resolve();
-		});
+		let totalRead = 0;
+		const readMore = () => {
+			if (totalRead >= buffer.length) {
+				resolve();
+				return;
+			}
+			fs.read(fd, buffer, totalRead, buffer.length - totalRead, position + totalRead, (err, bytesRead) => {
+				if (err !== null && err !== undefined) {
+					reject(err);
+				} else if (bytesRead === 0) {
+					resolve();
+				} else {
+					totalRead += bytesRead;
+					readMore();
+				}
+			});
+		};
+		readMore();
 	});
 }
 
-/** FNV-1a with a caller-chosen basis, so two independent hashes can be combined. */
-function fnv1a(buf: Buffer, basis: number, prime: number): number {
-	let hash = basis;
-	for (let i = 0; i < buf.length; i++) {
-		hash ^= buf[i];
-		hash = Math.imul(hash, prime);
-	}
-	return hash >>> 0;
+/** Hardware-accelerated 64-bit block fingerprint (two 32-bit halves from OpenSSL MD5), avoiding
+ *  byte-by-byte JS loops across multi-megabyte binary files. */
+function hashBlock(buf: Buffer): [number, number] {
+	const digest = crypto.createHash('md5').update(buf).digest();
+	return [digest.readUInt32LE(0), digest.readUInt32LE(4)];
 }
 
 class SideSource {
@@ -120,6 +142,9 @@ class SideSource {
 	private queue: Promise<void> = Promise.resolve();
 	private fd: number | null = null;
 	private readonly liveChildren = new Set<cp.ChildProcess>();
+	private nativeBlob: Buffer | null = null;
+	private nativeBlobPromise: Promise<Buffer | null> | null = null;
+	private nativeBlobUnavailable = false;
 
 	public constructor(private readonly git: GitStreamSpawner, private readonly repo: string, public readonly spec: SideSpec) {}
 
@@ -132,12 +157,8 @@ class SideSource {
 	}
 
 	/**
-	 * Resolve the side's size: `git cat-file -s` for blobs, `fs.stat` for working tree files.
-	 * @returns The size in bytes, or NULL when the side does not exist.
-	 */
-	/**
-	 * Resolve the side's size and record it on the side: `git cat-file -s` for blobs,
-	 * `fs.stat` for working tree files.
+	 * Resolve the side's size and record it on the side: native engine lookup (or `git cat-file -s`
+	 * fallback) for blobs, `fs.stat` for working tree files.
 	 * @returns The size in bytes, or NULL when the side does not exist.
 	 */
 	public async resolveSize(): Promise<number | null> {
@@ -149,7 +170,14 @@ class SideSource {
 	private measureSize(): Promise<number | null> {
 		if (this.spec.kind === 'absent') return Promise.resolve(null);
 		if (this.spec.kind === 'file') return statSize(this.spec.absPath);
-		const rev = this.spec.rev;
+		const spec = this.spec;
+		if (typeof this.git.getBlobSize === 'function') {
+			return this.git.getBlobSize(this.repo, spec.revision, spec.filePath).catch(() => this.measureSizeViaCli(spec.rev));
+		}
+		return this.measureSizeViaCli(spec.rev);
+	}
+
+	private measureSizeViaCli(rev: string): Promise<number | null> {
 		return new Promise<number | null>((resolve, reject) => {
 			let settled = false;
 			let child: cp.ChildProcess;
@@ -159,15 +187,18 @@ class SideSource {
 				reject(err);
 				return;
 			}
+			this.liveChildren.add(child);
 			let stdout = '', stderr = '';
-			child.stdout!.on('data', (d: Buffer) => { stdout += d.toString(); });
-			child.stderr!.on('data', (d: Buffer) => { stderr += d.toString(); });
-			child.on('error', (err) => {
-				if (!settled) { settled = true; reject(err); }
-			});
-			child.on('close', (code) => {
+			const finish = (fn: () => void) => {
 				if (settled) return;
 				settled = true;
+				this.liveChildren.delete(child);
+				fn();
+			};
+			child.stdout!.on('data', (d: Buffer) => { stdout += d.toString(); });
+			child.stderr!.on('data', (d: Buffer) => { stderr += d.toString(); });
+			child.on('error', (err) => finish(() => reject(err)));
+			child.on('close', (code) => finish(() => {
 				if (code === 0) {
 					const size = parseInt(stdout.trim(), 10);
 					Number.isFinite(size) ? resolve(size) : reject(new Error(stderr || stdout));
@@ -176,8 +207,42 @@ class SideSource {
 				} else {
 					reject(new Error(stderr || `git cat-file -s exited with code ${code}`));
 				}
-			});
+			}));
 		});
+	}
+
+	/**
+	 * Fetch a blob's bytes once in-process via the Rust engine when it fits under
+	 * `NATIVE_BLOB_MAX_BYTES`, deduplicating concurrent callers. Returns NULL when the native
+	 * reader is unavailable or the blob exceeds the in-memory cap.
+	 */
+	public loadNativeBlob(): Promise<Buffer | null> {
+		if (this.spec.kind !== 'blob' || this.nativeBlobUnavailable || typeof this.git.getBlobBytes !== 'function') {
+			return Promise.resolve(null);
+		}
+		if (this.size < 0 || this.size > NATIVE_BLOB_MAX_BYTES) {
+			return Promise.resolve(null);
+		}
+		if (this.nativeBlob !== null) return Promise.resolve(this.nativeBlob);
+		if (this.nativeBlobPromise !== null) return this.nativeBlobPromise;
+		const spec = this.spec;
+		this.nativeBlobPromise = this.git.getBlobBytes(this.repo, spec.revision, spec.filePath).then(
+			(buf) => {
+				this.nativeBlobPromise = null;
+				if (buf === null) {
+					this.nativeBlobUnavailable = true;
+					return null;
+				}
+				this.nativeBlob = buf;
+				return buf;
+			},
+			() => {
+				this.nativeBlobPromise = null;
+				this.nativeBlobUnavailable = true;
+				return null;
+			}
+		);
+		return this.nativeBlobPromise;
 	}
 
 	/** Store a chunk in the cache, evicting the oldest entries beyond the limit. */
@@ -234,7 +299,14 @@ class SideSource {
 
 	private async readChunksFromFile(first: number, last: number): Promise<void> {
 		if (this.spec.kind !== 'file') return;
-		if (this.fd === null) this.fd = await openFile(this.spec.absPath);
+		if (this.fd === null) {
+			const fd = await openFile(this.spec.absPath);
+			if (this.fd !== null) {
+				try { fs.closeSync(fd); } catch { /* already closed */ }
+			} else {
+				this.fd = fd;
+			}
+		}
 		for (let chunk = first; chunk <= last; chunk++) {
 			if (this.chunks.has(chunk)) continue;
 			const length = this.chunkLength(chunk);
@@ -245,14 +317,27 @@ class SideSource {
 		}
 	}
 
-	private readChunksFromBlob(first: number, last: number): Promise<void> {
-		if (this.spec.kind !== 'blob') return Promise.resolve();
+	private async readChunksFromBlob(first: number, last: number): Promise<void> {
+		if (this.spec.kind !== 'blob') return;
 		const rev = this.spec.rev;
 		let missing = false;
 		for (let chunk = first; chunk <= last; chunk++) {
 			if (!this.chunks.has(chunk)) { missing = true; break; }
 		}
-		if (!missing) return Promise.resolve();
+		if (!missing) return;
+		// Fast path: in-process native blob read (zero child process spawn, zero-copy chunk views).
+		const nativeBuf = await this.loadNativeBlob();
+		if (nativeBuf !== null) {
+			const captureTo = Math.min(this.lastChunk, last + BLOB_PREFETCH_CHUNKS);
+			for (let chunk = first; chunk <= captureTo; chunk++) {
+				if (!this.chunks.has(chunk)) {
+					const start = chunk * CHUNK_SIZE;
+					const end = Math.min(nativeBuf.length, start + CHUNK_SIZE);
+					this.storeChunk(chunk, nativeBuf.subarray(start, end) as Buffer);
+				}
+			}
+			return;
+		}
 		// Capturing starts at the first missing chunk and runs to the end of the requested span
 		// plus a prefetch margin, in a single streaming pass over the blob.
 		let captureFrom = first;
@@ -327,40 +412,74 @@ class SideSource {
 	 * which must be handed to the webview as a single data URL. The caller is expected to have
 	 * checked the size against its own limit first.
 	 */
-	public readAll(): Promise<Buffer> {
+	public readAll(maxBytes: number = 32 * 1024 * 1024): Promise<Buffer> {
 		if (this.spec.kind === 'file') {
 			const absPath = this.spec.absPath;
 			return new Promise((resolve, reject) => {
-				fs.readFile(absPath, (err, data) => {
-					if (err !== null && err !== undefined) reject(err);
-					else resolve(data);
+				fs.stat(absPath, (statErr, stats) => {
+					if (statErr !== null && statErr !== undefined) { reject(statErr); return; }
+					if (stats.size > maxBytes) { reject(new Error(`File exceeds maximum size (${maxBytes} bytes)`)); return; }
+					fs.readFile(absPath, (err, data) => {
+						if (err !== null && err !== undefined) reject(err);
+						else resolve(data);
+					});
 				});
 			});
 		}
 		const rev = this.spec.kind === 'blob' ? this.spec.rev : '';
-		const read = () => new Promise<Buffer>((resolve, reject) => {
-			let child: cp.ChildProcess;
-			try {
-				child = this.git.spawnGitStream(['cat-file', 'blob', rev], this.repo);
-			} catch (err) {
-				reject(err);
-				return;
+		const read = async (): Promise<Buffer> => {
+			if (this.size >= 0 && this.size <= maxBytes) {
+				const nativeBuf = await this.loadNativeBlob();
+				if (nativeBuf !== null) {
+					if (nativeBuf.length > maxBytes) {
+						throw new Error(`Blob exceeds maximum size (${maxBytes} bytes)`);
+					}
+					return nativeBuf;
+				}
 			}
-			this.liveChildren.add(child);
-			const parts: Buffer[] = [];
-			let stderr = '';
-			if (child.stderr !== null) child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
-			child.on('error', (err) => {
-				this.liveChildren.delete(child);
-				reject(err);
+			return new Promise<Buffer>((resolve, reject) => {
+				let child: cp.ChildProcess;
+				try {
+					child = this.git.spawnGitStream(['cat-file', 'blob', rev], this.repo);
+				} catch (err) {
+					reject(err);
+					return;
+				}
+				this.liveChildren.add(child);
+				const parts: Buffer[] = [];
+				let totalBytes = 0;
+				let stderr = '';
+				let settled = false;
+				const finish = (err: Error | null, data?: Buffer) => {
+					if (settled) return;
+					settled = true;
+					this.liveChildren.delete(child);
+					if (err !== null) {
+						try { child.kill(); } catch { /* already gone */ }
+						reject(err);
+					} else {
+						resolve(data!);
+					}
+				};
+				if (child.stderr !== null) child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
+				child.on('error', (err) => finish(err));
+				if (child.stdout !== null) {
+					child.stdout.on('data', (d: Buffer) => {
+						if (settled) return;
+						totalBytes += d.length;
+						if (totalBytes > maxBytes) {
+							finish(new Error(`Blob exceeds maximum size (${maxBytes} bytes)`));
+							return;
+						}
+						parts.push(d);
+					});
+				}
+				child.on('close', (code) => {
+					if (code === 0) finish(null, Buffer.concat(parts));
+					else finish(new Error(stderr.trim() || `git cat-file blob exited with code ${code}`));
+				});
 			});
-			if (child.stdout !== null) child.stdout.on('data', (d: Buffer) => { parts.push(d); });
-			child.on('close', (code) => {
-				this.liveChildren.delete(child);
-				if (code === 0) resolve(Buffer.concat(parts));
-				else reject(new Error(stderr.trim() || `git cat-file blob exited with code ${code}`));
-			});
-		});
+		};
 		const queued = this.queue.then(read, read);
 		this.queue = queued.then(() => undefined, () => undefined);
 		return queued;
@@ -372,6 +491,8 @@ class SideSource {
 		}
 		this.liveChildren.clear();
 		this.chunks.clear();
+		this.nativeBlob = null;
+		this.nativeBlobPromise = null;
 		if (this.fd !== null) {
 			// Synchronous, so a disposed session releases its working-tree file immediately
 			// (Windows refuses to delete files that are still open).
@@ -386,17 +507,23 @@ class SideSource {
  * final block of the stream may be short), which is what the scan's block comparison needs.
  */
 class BlockSource {
-	private carry: Buffer[] = [];
-	private carryLength = 0;
+	private carry: Buffer = EMPTY_BUFFER;
+	private carryOffset = 0;
 	private ended = false;
 	private failure: Error | null = null;
 	private waiter: (() => void) | null = null;
+	private paused = false;
 	public index = 0;
 
-	public constructor(stream: NodeJS.ReadableStream) {
+	public constructor(private readonly stream: NodeJS.ReadableStream) {
 		stream.on('data', (data: Buffer) => {
-			this.carry.push(data);
-			this.carryLength += data.length;
+			const remaining = this.carry.length - this.carryOffset;
+			this.carry = remaining === 0 ? data : Buffer.concat([this.carry.subarray(this.carryOffset), data]);
+			this.carryOffset = 0;
+			if (this.carry.length - this.carryOffset >= CHUNK_SIZE * 2 && !this.paused && typeof stream.pause === 'function') {
+				this.paused = true;
+				stream.pause();
+			}
 			this.wake();
 		});
 		stream.on('end', () => { this.ended = true; this.wake(); });
@@ -410,13 +537,18 @@ class BlockSource {
 	}
 
 	public next(): Promise<Buffer | null> {
-		if (this.carryLength >= CHUNK_SIZE) return Promise.resolve(this.takeBlock(CHUNK_SIZE));
+		const available = this.carry.length - this.carryOffset;
+		if (available >= CHUNK_SIZE) return Promise.resolve(this.takeBlock(CHUNK_SIZE));
 		if (this.ended) {
-			if (this.failure !== null) { const err = this.failure; this.failure = null; return Promise.reject(err); }
-			return Promise.resolve(this.carryLength > 0 ? this.takeBlock(this.carryLength) : null);
+			if (this.failure !== null) return Promise.reject(this.failure);
+			return Promise.resolve(available > 0 ? this.takeBlock(available) : null);
 		}
-		return new Promise<Buffer | null>((resolve) => {
-			this.waiter = () => { void this.next().then(resolve, () => resolve(null)); };
+		if (this.paused && typeof this.stream.resume === 'function') {
+			this.paused = false;
+			this.stream.resume();
+		}
+		return new Promise<Buffer | null>((resolve, reject) => {
+			this.waiter = () => { void this.next().then(resolve, reject); };
 		});
 	}
 
@@ -426,11 +558,16 @@ class BlockSource {
 	}
 
 	private takeBlock(length: number): Buffer {
-		const whole = Buffer.concat(this.carry);
-		const block = whole.subarray(0, length) as Buffer;
-		const rest = whole.subarray(length) as Buffer;
-		this.carry = rest.length > 0 ? [rest] : [];
-		this.carryLength = rest.length;
+		const block = Buffer.from(this.carry.subarray(this.carryOffset, this.carryOffset + length));
+		this.carryOffset += length;
+		if (this.carryOffset >= this.carry.length) {
+			this.carry = EMPTY_BUFFER;
+			this.carryOffset = 0;
+		}
+		if (this.paused && this.carry.length - this.carryOffset < CHUNK_SIZE && typeof this.stream.resume === 'function') {
+			this.paused = false;
+			this.stream.resume();
+		}
 		this.index++;
 		return block;
 	}
@@ -460,18 +597,29 @@ export class HexDiffSession {
 	public onSections: ((sections: HexSection[] | null, error: string | null) => void) | null = null;
 
 	public constructor(private readonly git: GitStreamSpawner, private readonly repo: string, fromWorkingTree: boolean, fromPath: string, fromRev: string, toWorkingTree: boolean, toPath: string, toRev: string, file: GitFileChange) {
+		const resolveInsideRepo = (relPath: string): string | null => {
+			const resolvedRepo = path.resolve(repo);
+			const target = path.resolve(resolvedRepo, relPath);
+			const rel = path.relative(resolvedRepo, target);
+			if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+			return target;
+		};
+		const safeRev = (rev: string, relPath: string): SideSpec =>
+			rev === '' || rev.startsWith('-') ? { kind: 'absent' } : { kind: 'blob', rev: rev + ':' + relPath, revision: rev, filePath: relPath };
 		const oldAbsent = file.type === GitFileStatus.Added || file.type === GitFileStatus.Untracked || (file.type === GitFileStatus.Renamed && file.oldFilePath === '');
 		const newAbsent = file.type === GitFileStatus.Deleted || (file.type === GitFileStatus.Renamed && file.newFilePath === '');
+		const oldFile = fromWorkingTree ? resolveInsideRepo(fromPath) : null;
+		const newFile = toWorkingTree ? resolveInsideRepo(toPath) : null;
 		const oldSpec: SideSpec = oldAbsent
 			? { kind: 'absent' }
 			: fromWorkingTree
-				? { kind: 'file', absPath: path.join(repo, fromPath) }
-				: { kind: 'blob', rev: fromRev + ':' + fromPath };
+				? (oldFile !== null ? { kind: 'file', absPath: oldFile } : { kind: 'absent' })
+				: safeRev(fromRev, fromPath);
 		const newSpec: SideSpec = newAbsent
 			? { kind: 'absent' }
 			: toWorkingTree
-				? { kind: 'file', absPath: path.join(repo, toPath) }
-				: { kind: 'blob', rev: toRev + ':' + toPath };
+				? (newFile !== null ? { kind: 'file', absPath: newFile } : { kind: 'absent' })
+				: safeRev(toRev, toPath);
 		this.oldSide = new SideSource(git, repo, oldSpec);
 		this.newSide = new SideSource(git, repo, newSpec);
 	}
@@ -669,6 +817,27 @@ export class HexDiffSession {
 			return [{ os: 0, ol: oldSize, ns: 0, nl: newSize, eq: false }];
 		}
 
+		// Fast in-memory path when blobs fit under NATIVE_BLOB_MAX_BYTES and the native engine
+		// reader is available: avoids spawning `git cat-file blob` streams and avoids coarse
+		// refinement passes completely.
+		if (oldSize <= NATIVE_BLOB_MAX_BYTES && newSize <= NATIVE_BLOB_MAX_BYTES) {
+			const canUseNative =
+				(this.oldSide.spec.kind === 'blob' && typeof this.git.getBlobBytes === 'function')
+				|| (this.newSide.spec.kind === 'blob' && typeof this.git.getBlobBytes === 'function');
+			if (canUseNative) {
+				const loadSideBuf = (side: SideSource): Promise<Buffer | null> => {
+					if (side.spec.kind === 'blob') return side.loadNativeBlob();
+					if (side.spec.kind === 'file') return side.readAll(NATIVE_BLOB_MAX_BYTES).catch(() => null);
+					return Promise.resolve(null);
+				};
+				const [oldBuf, newBuf] = await Promise.all([loadSideBuf(this.oldSide), loadSideBuf(this.newSide)]);
+				if (this.disposed) return [{ os: 0, ol: oldSize, ns: 0, nl: newSize, eq: false }];
+				if (oldBuf !== null && newBuf !== null) {
+					return this.scanBuffers(oldBuf, newBuf);
+				}
+			}
+		}
+
 		const oldStream = this.openScanStream(this.oldSide);
 		const newStream = this.openScanStream(this.newSide);
 		if (oldStream === null || newStream === null) {
@@ -677,21 +846,29 @@ export class HexDiffSession {
 		const oldBlocks = new BlockSource(oldStream);
 		const newBlocks = new BlockSource(newStream);
 		const equalSizes = oldSize === newSize;
+		const oldBlockCount = Math.ceil(oldSize / CHUNK_SIZE), newBlockCount = Math.ceil(newSize / CHUNK_SIZE);
+		// When both sides fit inside the chunk cache (<= 6 MiB), keep every scanned chunk so
+		// refineForward/refineBackward and subsequent getRows never re-spawn `git cat-file`.
+		const cacheWholeScan = oldBlockCount <= CHUNK_CACHE_LIMIT && newBlockCount <= CHUNK_CACHE_LIMIT;
+		const seedLimit = cacheWholeScan ? CHUNK_CACHE_LIMIT : SCAN_SEED_CHUNKS;
+		// For larger files, retain the last few scanned chunks of each side so refineBackward
+		// hits the cache at the tail without a fresh streaming pass.
+		const oldTail: Array<[number, Buffer]> = [];
+		const newTail: Array<[number, Buffer]> = [];
+		const keepTail = (tail: Array<[number, Buffer]>, idx: number, block: Buffer) => {
+			if (cacheWholeScan) return;
+			tail.push([idx, block]);
+			if (tail.length > 5) tail.shift();
+		};
 
 		// Differing block runs for equal sizes; prefix/suffix hashes for different sizes.
 		const runs: Array<[number, number]> = [];
 		let runStart = -1;
 		const oldHashA: number[] = [], oldHashB: number[] = [], newHashA: number[] = [], newHashB: number[] = [];
-		const hashable = !equalSizes && Math.ceil(oldSize / CHUNK_SIZE) <= MAX_HASH_BLOCKS && Math.ceil(newSize / CHUNK_SIZE) <= MAX_HASH_BLOCKS;
+		const hashable = !equalSizes && oldBlockCount <= MAX_HASH_BLOCKS && newBlockCount <= MAX_HASH_BLOCKS;
 		let prefixBlocks = 0;
 		let prefixEnded = false;
 		let blockIndex = 0;
-
-		const seedCaches = (block: Buffer) => {
-			if (blockIndex < SCAN_SEED_CHUNKS) {
-				if (!this.oldSide.hasChunk(blockIndex)) this.oldSide.storeChunk(blockIndex, block);
-			}
-		};
 
 		try {
 			for (;;) {
@@ -706,18 +883,28 @@ export class HexDiffSession {
 					// continue after it) instead of shifting them and defeating suffix matching.
 					if (!equalSizes && hashable) {
 						if (oldBlock !== null) {
-							oldHashA.push(fnv1a(oldBlock, 0x811c9dc5, 0x01000193));
-							oldHashB.push(fnv1a(oldBlock, 0xdeadbeef, 0x85ebca6b));
+							const [a, b] = hashBlock(oldBlock);
+							oldHashA.push(a);
+							oldHashB.push(b);
+							if (blockIndex < seedLimit && !this.oldSide.hasChunk(blockIndex)) this.oldSide.storeChunk(blockIndex, oldBlock);
+							keepTail(oldTail, blockIndex, oldBlock);
 						}
 						if (newBlock !== null) {
-							newHashA.push(fnv1a(newBlock, 0x811c9dc5, 0x01000193));
-							newHashB.push(fnv1a(newBlock, 0xdeadbeef, 0x85ebca6b));
+							const [a, b] = hashBlock(newBlock);
+							newHashA.push(a);
+							newHashB.push(b);
+							if (blockIndex < seedLimit && !this.newSide.hasChunk(blockIndex)) this.newSide.storeChunk(blockIndex, newBlock);
+							keepTail(newTail, blockIndex, newBlock);
 						}
 					}
 					break;
 				}
-				seedCaches(oldBlock);
-				if (blockIndex < SCAN_SEED_CHUNKS && !this.newSide.hasChunk(blockIndex)) this.newSide.storeChunk(blockIndex, newBlock);
+				if (blockIndex < seedLimit) {
+					if (!this.oldSide.hasChunk(blockIndex)) this.oldSide.storeChunk(blockIndex, oldBlock);
+					if (!this.newSide.hasChunk(blockIndex)) this.newSide.storeChunk(blockIndex, newBlock);
+				}
+				keepTail(oldTail, blockIndex, oldBlock);
+				keepTail(newTail, blockIndex, newBlock);
 				if (equalSizes) {
 					if (oldBlock.equals(newBlock)) {
 						if (runStart >= 0) { runs.push([runStart, blockIndex]); runStart = -1; }
@@ -726,36 +913,59 @@ export class HexDiffSession {
 					}
 				} else {
 					if (hashable) {
-						oldHashA.push(fnv1a(oldBlock, 0x811c9dc5, 0x01000193));
-						oldHashB.push(fnv1a(oldBlock, 0xdeadbeef, 0x85ebca6b));
-						newHashA.push(fnv1a(newBlock, 0x811c9dc5, 0x01000193));
-						newHashB.push(fnv1a(newBlock, 0xdeadbeef, 0x85ebca6b));
+						const [oa, ob] = hashBlock(oldBlock);
+						const [na, nb] = hashBlock(newBlock);
+						oldHashA.push(oa);
+						oldHashB.push(ob);
+						newHashA.push(na);
+						newHashB.push(nb);
 					}
 					if (!prefixEnded) {
 						if (oldBlock.equals(newBlock)) {
 							prefixBlocks++;
 						} else {
 							prefixEnded = true;
+							// Also cache the first mismatching block so refineForward hits memory.
+							if (!cacheWholeScan) {
+								if (!this.oldSide.hasChunk(blockIndex)) this.oldSide.storeChunk(blockIndex, oldBlock);
+								if (!this.newSide.hasChunk(blockIndex)) this.newSide.storeChunk(blockIndex, newBlock);
+							}
 						}
 					}
 				}
 				blockIndex++;
 			}
-			if (runStart >= 0) runs.push([runStart, Math.ceil(oldSize / CHUNK_SIZE)]);
-			// Drain whichever side is longer, to complete its suffix hashes.
+			if (runStart >= 0) runs.push([runStart, oldBlockCount]);
+			// Drain whichever side is longer concurrently, to complete its suffix hashes without stalling pipes.
 			if (!equalSizes && hashable) {
-				for (;;) {
-					const oldBlock = await oldBlocks.next();
-					if (oldBlock === null) break;
-					oldHashA.push(fnv1a(oldBlock, 0x811c9dc5, 0x01000193));
-					oldHashB.push(fnv1a(oldBlock, 0xdeadbeef, 0x85ebca6b));
-				}
-				for (;;) {
-					const newBlock = await newBlocks.next();
-					if (newBlock === null) break;
-					newHashA.push(fnv1a(newBlock, 0x811c9dc5, 0x01000193));
-					newHashB.push(fnv1a(newBlock, 0xdeadbeef, 0x85ebca6b));
-				}
+				let oldDrainIdx = oldHashA.length;
+				let newDrainIdx = newHashA.length;
+				await Promise.all([
+					(async () => {
+						for (;;) {
+							const oldBlock = await oldBlocks.next();
+							if (oldBlock === null) break;
+							const [a, b] = hashBlock(oldBlock);
+							oldHashA.push(a);
+							oldHashB.push(b);
+							if (oldDrainIdx < seedLimit && !this.oldSide.hasChunk(oldDrainIdx)) this.oldSide.storeChunk(oldDrainIdx, oldBlock);
+							keepTail(oldTail, oldDrainIdx, oldBlock);
+							oldDrainIdx++;
+						}
+					})(),
+					(async () => {
+						for (;;) {
+							const newBlock = await newBlocks.next();
+							if (newBlock === null) break;
+							const [a, b] = hashBlock(newBlock);
+							newHashA.push(a);
+							newHashB.push(b);
+							if (newDrainIdx < seedLimit && !this.newSide.hasChunk(newDrainIdx)) this.newSide.storeChunk(newDrainIdx, newBlock);
+							keepTail(newTail, newDrainIdx, newBlock);
+							newDrainIdx++;
+						}
+					})()
+				]);
 			}
 		} finally {
 			this.killScanChildren();
@@ -765,6 +975,13 @@ export class HexDiffSession {
 		if (this.disposed) return [{ os: 0, ol: oldSize, ns: 0, nl: newSize, eq: false }];
 		if (oldBlocks.error !== null) throw oldBlocks.error;
 		if (newBlocks.error !== null) throw newBlocks.error;
+
+		for (const [idx, block] of oldTail) {
+			if (!this.oldSide.hasChunk(idx)) this.oldSide.storeChunk(idx, block);
+		}
+		for (const [idx, block] of newTail) {
+			if (!this.newSide.hasChunk(idx)) this.newSide.storeChunk(idx, block);
+		}
 
 		if (equalSizes) {
 			const sections: HexSection[] = [];
@@ -780,7 +997,6 @@ export class HexDiffSession {
 		}
 
 		const prefixBytesCoarse = Math.min(prefixBlocks * CHUNK_SIZE, Math.min(oldSize, newSize));
-		const oldBlockCount = Math.ceil(oldSize / CHUNK_SIZE), newBlockCount = Math.ceil(newSize / CHUNK_SIZE);
 		let suffixBlocks = 0;
 		if (hashable) {
 			for (;;) {
@@ -813,9 +1029,90 @@ export class HexDiffSession {
 		return sections;
 	}
 
+	/**
+	 * Direct in-memory section derivation when both sides are already available as Buffers.
+	 * Uses native `Buffer.equals` on 64 KiB slices and exact byte refinement at boundaries,
+	 * skipping process spawns, stream framing and block hashing altogether.
+	 */
+	private scanBuffers(oldBuf: Buffer, newBuf: Buffer): HexSection[] {
+		const oldSize = oldBuf.length, newSize = newBuf.length;
+		// Seed front chunks zero-copy so the initial viewport renders from cache immediately.
+		const seed = (side: SideSource, buf: Buffer) => {
+			const limit = Math.min(Math.ceil(buf.length / CHUNK_SIZE), SCAN_SEED_CHUNKS);
+			for (let c = 0; c < limit; c++) {
+				if (!side.hasChunk(c)) {
+					const start = c * CHUNK_SIZE;
+					side.storeChunk(c, buf.subarray(start, Math.min(buf.length, start + CHUNK_SIZE)) as Buffer);
+				}
+			}
+		};
+		seed(this.oldSide, oldBuf);
+		seed(this.newSide, newBuf);
+
+		if (oldSize === newSize) {
+			const blockCount = Math.ceil(oldSize / CHUNK_SIZE);
+			const runs: Array<[number, number]> = [];
+			let runStart = -1;
+			for (let c = 0; c < blockCount; c++) {
+				const start = c * CHUNK_SIZE;
+				const end = Math.min(oldSize, start + CHUNK_SIZE);
+				if (oldBuf.subarray(start, end).equals(newBuf.subarray(start, end))) {
+					if (runStart >= 0) { runs.push([runStart, c]); runStart = -1; }
+				} else if (runStart < 0) {
+					runStart = c;
+				}
+			}
+			if (runStart >= 0) runs.push([runStart, blockCount]);
+			const sections: HexSection[] = [];
+			let prev = 0;
+			for (const [from, to] of runs) {
+				const start = from * CHUNK_SIZE, end = Math.min(to * CHUNK_SIZE, oldSize);
+				if (start > prev) sections.push({ os: prev, ol: start - prev, ns: prev, nl: start - prev, eq: true });
+				sections.push({ os: start, ol: end - start, ns: start, nl: end - start, eq: false });
+				prev = end;
+			}
+			if (prev < oldSize) sections.push({ os: prev, ol: oldSize - prev, ns: prev, nl: oldSize - prev, eq: true });
+			return sections;
+		}
+
+		// Exact common prefix: jump 64 KiB at a time with native memcmp, then finish byte-by-byte.
+		const minSize = Math.min(oldSize, newSize);
+		let prefixBytes = 0;
+		while (prefixBytes + CHUNK_SIZE <= minSize
+			&& oldBuf.subarray(prefixBytes, prefixBytes + CHUNK_SIZE).equals(newBuf.subarray(prefixBytes, prefixBytes + CHUNK_SIZE))) {
+			prefixBytes += CHUNK_SIZE;
+		}
+		while (prefixBytes < minSize && oldBuf[prefixBytes] === newBuf[prefixBytes]) {
+			prefixBytes++;
+		}
+
+		// Exact common suffix without overlapping the prefix.
+		let oldEnd = oldSize, newEnd = newSize;
+		while (oldEnd - CHUNK_SIZE >= prefixBytes && newEnd - CHUNK_SIZE >= prefixBytes
+			&& oldBuf.subarray(oldEnd - CHUNK_SIZE, oldEnd).equals(newBuf.subarray(newEnd - CHUNK_SIZE, newEnd))) {
+			oldEnd -= CHUNK_SIZE;
+			newEnd -= CHUNK_SIZE;
+		}
+		while (oldEnd > prefixBytes && newEnd > prefixBytes && oldBuf[oldEnd - 1] === newBuf[newEnd - 1]) {
+			oldEnd--;
+			newEnd--;
+		}
+
+		const oldSuffix = oldSize - oldEnd;
+		const newSuffix = newSize - newEnd;
+		const sections: HexSection[] = [];
+		if (prefixBytes > 0) sections.push({ os: 0, ol: prefixBytes, ns: 0, nl: prefixBytes, eq: true });
+		const oldMiddle = oldEnd - prefixBytes, newMiddle = newEnd - prefixBytes;
+		if (oldMiddle > 0 || newMiddle > 0) {
+			sections.push({ os: prefixBytes, ol: oldMiddle, ns: prefixBytes, nl: newMiddle, eq: false });
+		}
+		if (oldSuffix > 0) sections.push({ os: oldSize - oldSuffix, ol: oldSuffix, ns: newSize - newSuffix, nl: newSuffix, eq: true });
+		return sections;
+	}
+
 	/** Extend a coarse prefix boundary to the exact byte where the two sides diverge. */
 	private async refineForward(from: number): Promise<number> {
-		const limit = Math.min(this.oldSize, this.newSize);
+		const limit = Math.min(this.oldSize, this.newSize, from + CHUNK_SIZE * 4);
 		let offset = from;
 		while (offset < limit && !this.disposed) {
 			const length = Math.min(CHUNK_SIZE, limit - offset);
@@ -832,8 +1129,9 @@ export class HexDiffSession {
 
 	/** Shrink the middle from its end while the two sides still agree byte for byte. */
 	private async refineBackward(prefixEnd: number, oldEnd: number, newEnd: number): Promise<{ oldEnd: number, newEnd: number }> {
-		while (oldEnd > prefixEnd && newEnd > prefixEnd && !this.disposed) {
-			const length = Math.min(CHUNK_SIZE, oldEnd - prefixEnd, newEnd - prefixEnd);
+		let remainingBudget = CHUNK_SIZE * 4;
+		while (oldEnd > prefixEnd && newEnd > prefixEnd && remainingBudget > 0 && !this.disposed) {
+			const length = Math.min(CHUNK_SIZE, oldEnd - prefixEnd, newEnd - prefixEnd, remainingBudget);
 			await Promise.all([
 				this.oldSide.prepareRange(oldEnd - length, length),
 				this.newSide.prepareRange(newEnd - length, length)
@@ -844,6 +1142,7 @@ export class HexDiffSession {
 			while (equal < length && a[length - 1 - equal] === b[length - 1 - equal]) equal++;
 			oldEnd -= equal;
 			newEnd -= equal;
+			remainingBudget -= equal;
 			if (equal < length) break;
 		}
 		return { oldEnd: oldEnd, newEnd: newEnd };

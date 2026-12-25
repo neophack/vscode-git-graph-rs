@@ -5,6 +5,7 @@
 // messages. Kept separate from the rest of the webview bundle (which esbuild only concatenates,
 // not bundles) because markdown-it's package is authored for bundlers, not for direct <script>
 // use - same reason highlight.js gets its own entry point (see highlight-entry.js).
-const MarkdownIt = require('markdown-it');
+const MarkdownItMod = require('markdown-it');
+const MarkdownIt = MarkdownItMod.default || MarkdownItMod;
 
 window.markdownit = new MarkdownIt({ html: false, linkify: false, breaks: true });

@@ -113,7 +113,8 @@ describe('general helpers', () => {
 		assert.equal(utils.isValidCommitHash(42), false);
 
 		assert.equal(utils.isSafeRefName('feature/thing'), true);
-		for (const bad of ['', '-x', '.hidden', 'a/', 'a.', 'a.lock', 'a\nb', 'a..b', 'a@{b', 'a\\b', 'a^b', 'a:b', 'a?b', 'a[b', 'a*b', 42]) {
+		assert.equal(utils.isSafeRefName('v1.2.3-rc1'), true);
+		for (const bad of ['', '-x', '.hidden', 'a/', 'a.', 'a.lock', 'a\nb', 'a..b', 'a@{b', 'a\\b', 'a^b', 'a:b', 'a?b', 'a[b', 'a*b', 'has space', 42]) {
 			assert.equal(utils.isSafeRefName(bad), false, JSON.stringify(bad));
 		}
 
@@ -255,6 +256,13 @@ describe('Visual Studio Code command wrappers', () => {
 		assert.equal(await utils.openExternalUrl('https://x', 'Custom'), t('openUrlFailed', 'Custom', 'https://x'));
 		assert.equal(await utils.openExternalUrl('not a uri'), t('openUrlFailed', t('externalUrlType'), 'not a uri'));
 		vscode.responses['env.openExternal'] = () => true;
+
+		vscode.resetCalls();
+		assert.equal(await utils.openExternalUrl('file:///etc/passwd'), t('openUrlFailed', t('externalUrlType'), 'file:///etc/passwd'));
+		assert.equal(await utils.openExternalUrl('javascript:alert(1)'), t('openUrlFailed', t('externalUrlType'), 'javascript:alert(1)'));
+		assert.equal(vscode.callsTo('env.openExternal').length, 0);
+		assert.equal(await utils.openExternalUrl('https://example.com'), null);
+		assert.equal(vscode.callsTo('env.openExternal').length, 1);
 	});
 
 	it('openExtensionSettings and viewScm run the workbench commands and surface failures', async () => {
@@ -292,6 +300,11 @@ describe('Visual Studio Code command wrappers', () => {
 
 		vscode.responses['executeCommand:vscode.open'] = [new Error('x')];
 		assert.equal(await utils.openFile(repo, 'dir/new.txt'), t('openFileFailed', 'dir/new.txt'));
+
+		// Blocks path traversal escaping the repository root
+		vscode.resetCalls();
+		assert.equal(await utils.openFile(repo, '../secret.txt'), t('fileNotInRepo', '../secret.txt'));
+		assert.equal(vscode.callsTo('executeCommand').length, 0);
 	});
 
 	it('resolveDiffFromHash expands the uncommitted / same-commit shorthands', () => {

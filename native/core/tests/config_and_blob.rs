@@ -398,4 +398,35 @@ fn a_working_tree_file_above_the_read_cap_is_refused_before_it_is_read() {
     repo.write("outside.txt", "not part of the repository\n");
     let error = blob::working_tree_file(&engine, "../outside.txt").unwrap_err();
     assert!(error.to_string().contains("escapes"), "{error}");
+
+    // `.git` internals are refused regardless of case.
+    for git_path in [".git/HEAD", ".GIT/HEAD"] {
+        let error = blob::working_tree_file(&engine, git_path).unwrap_err();
+        assert!(
+            !error.to_string().is_empty(),
+            "expected working_tree_file to refuse {git_path}"
+        );
+    }
+
+    // Symlink pointing outside the working tree must also be refused (skip on Windows if
+    // unprivileged symlink creation is disallowed by OS policy).
+    let external = tempfile::NamedTempFile::new().expect("could not create external temp file");
+    std::fs::write(external.path(), "secret\n").unwrap();
+    let link_path = repo.path().join("escape_link.txt");
+    #[cfg(unix)]
+    let link_result = std::os::unix::fs::symlink(external.path(), &link_path);
+    #[cfg(windows)]
+    let link_result = std::os::windows::fs::symlink_file(external.path(), &link_path);
+    match link_result {
+        Ok(()) => {
+            let error = blob::working_tree_file(&engine, "escape_link.txt").unwrap_err();
+            assert!(
+                error.to_string().contains("escapes"),
+                "expected symlink escape error, got: {error}"
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+        Err(err) if cfg!(windows) && err.raw_os_error() == Some(1314) => {}
+        Err(err) => panic!("could not create symlink fixture: {err}"),
+    }
 }

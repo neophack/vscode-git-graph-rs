@@ -12,6 +12,18 @@ export const enum DiffSide {
 	New
 }
 
+function getDiffDocCacheKey(uri: vscode.Uri): string {
+	const scheme = uri.scheme ?? '';
+	const authority = uri.authority ?? '';
+	const uriPath = uri.path ?? '';
+	const query = uri.query ?? '';
+	const fragment = uri.fragment ?? '';
+	if (scheme || authority || uriPath || query || fragment) {
+		return `${scheme}\0${authority}\0${uriPath}\0${query}\0${fragment}`;
+	}
+	return uri.toString();
+}
+
 /**
  * Manages providing a specific revision of a repository file for use in the Visual Studio Code Diff View.
  */
@@ -30,7 +42,7 @@ export class DiffDocProvider extends Disposable implements vscode.TextDocumentCo
 		this.dataSource = dataSource;
 
 		this.registerDisposables(
-			vscode.workspace.onDidCloseTextDocument((doc) => this.docs.delete(doc.uri.toString())),
+			vscode.workspace.onDidCloseTextDocument((doc) => this.docs.delete(getDiffDocCacheKey(doc.uri))),
 			this.onDidChangeEventEmitter,
 			toDisposable(() => this.docs.clear())
 		);
@@ -50,7 +62,8 @@ export class DiffDocProvider extends Disposable implements vscode.TextDocumentCo
 	 */
 	public async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
 		try {
-			const document = this.docs.get(uri.toString());
+			const cacheKey = getDiffDocCacheKey(uri);
+			const document = this.docs.get(cacheKey);
 			if (document) {
 				return document.value;
 			}
@@ -63,7 +76,7 @@ export class DiffDocProvider extends Disposable implements vscode.TextDocumentCo
 			return await this.dataSource.getCommitFile(request.repo, request.commit, request.filePath).then(
 				(contents) => {
 					const document = new DiffDocument(contents);
-					this.docs.set(uri.toString(), document);
+					this.docs.set(cacheKey, document);
 					return document.value;
 				},
 				(errorMessage) => {
@@ -135,7 +148,7 @@ export function encodeDiffDocUri(repo: string, filePath: string, commit: string,
 
 	return vscode.Uri.file(data.filePath + (fileDoesNotExist ? ' (non-existent)' : '')).with({
 		scheme: DiffDocProvider.scheme,
-		query: Buffer.from(JSON.stringify(data)).toString('base64')
+		query: Buffer.from(JSON.stringify(data)).toString('base64url')
 	});
 }
 
@@ -152,7 +165,18 @@ export function decodeDiffDocUri(uri: vscode.Uri): DiffDocUriData {
 		if (query.includes('%')) {
 			query = decodeURIComponent(query);
 		}
-		return JSON.parse(Buffer.from(query, 'base64').toString());
+		const encoding = query.includes('-') || query.includes('_') ? 'base64url' : 'base64';
+		const parsed = JSON.parse(Buffer.from(query, encoding).toString());
+		if (
+			typeof parsed !== 'object' || parsed === null ||
+			typeof parsed.filePath !== 'string' ||
+			typeof parsed.commit !== 'string' ||
+			typeof parsed.repo !== 'string' ||
+			typeof parsed.exists !== 'boolean'
+		) {
+			throw new Error(t('malformedDiffDocUri'));
+		}
+		return parsed as DiffDocUriData;
 	} catch (e) {
 		throw new Error(t('malformedDiffDocUri'));
 	}
@@ -198,7 +222,14 @@ export async function isRepoOpenInNativeGit(repo: string): Promise<boolean> {
 		const gitExtension = extension.isActive ? extension.exports : await extension.activate();
 		if (!gitExtension || gitExtension.enabled === false || typeof gitExtension.getAPI !== 'function') return false;
 		const api = gitExtension.getAPI(1);
-		return !!api && typeof api.getRepository === 'function' && api.getRepository(vscode.Uri.file(repo)) !== null;
+		if (!api || typeof api.getRepository !== 'function') return false;
+		const nativeRepo = api.getRepository(vscode.Uri.file(repo));
+		if (nativeRepo === null || nativeRepo === undefined) return false;
+		if (nativeRepo.rootUri) {
+			const norm = (p: string) => process.platform === 'win32' ? getPathFromStr(p).toLowerCase() : getPathFromStr(p);
+			return norm(nativeRepo.rootUri.fsPath) === norm(path.resolve(repo));
+		}
+		return true;
 	} catch (_) {
 		return false;
 	}

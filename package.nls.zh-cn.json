@@ -47,6 +47,8 @@
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.merge.title": "合并到当前分支...",
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.rebase.title": "将当前分支变基到该提交...",
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.reset.title": "将当前分支重置到该提交...",
+	"config.git-graph-rs.contextMenuActionsVisibility.commit.undo.title": "撤销提交",
+	"config.git-graph-rs.contextMenuActionsVisibility.commit.editMessage.title": "编辑提交消息...",
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.fixup.title": "创建修正（fixup）提交",
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.squash.title": "创建压缩（squash）提交",
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.copyHash.title": "复制提交哈希到剪贴板",

@@ -297,22 +297,22 @@ class SubmoduleDialog {
 			: '';
 
 		const actionsHtml = '<div class="submoduleNodeActions">'
-			+ '<span ' + helpTooltipAttrs(strings.submoduleUpdateNodeTitle, 'submoduleActionBtn submoduleUpdateBtn') + ' role="button" tabindex="0">' + SVG_ICONS.download + '</span>'
-			+ '<span ' + helpTooltipAttrs(strings.submoduleSyncNodeTitle, 'submoduleActionBtn submoduleSyncBtn') + ' role="button" tabindex="0">' + SVG_ICONS.refresh + '</span>'
+			+ '<span ' + helpTooltipAttrs(strings.submoduleUpdateNodeTitle, 'submoduleActionBtn submoduleUpdateBtn') + ' role="button">' + SVG_ICONS.download + '</span>'
+			+ '<span ' + helpTooltipAttrs(strings.submoduleSyncNodeTitle, 'submoduleActionBtn submoduleSyncBtn') + ' role="button">' + SVG_ICONS.refresh + '</span>'
 			+ (isInitialized
-				? '<span ' + helpTooltipAttrs(strings.submoduleAddChildTitle, 'submoduleActionBtn submoduleAddChildBtn') + ' role="button" tabindex="0">' + SVG_ICONS.plus + '</span>'
+				? '<span ' + helpTooltipAttrs(strings.submoduleAddChildTitle, 'submoduleActionBtn submoduleAddChildBtn') + ' role="button">' + SVG_ICONS.plus + '</span>'
 				: '')
 			+ (isInGraphRepos
-				? '<span ' + helpTooltipAttrs(strings.submoduleSwitchRepoTitle, 'submoduleActionBtn submoduleViewGraphBtn') + ' role="button" tabindex="0">' + SVG_ICONS.branch + '</span>'
+				? '<span ' + helpTooltipAttrs(strings.submoduleSwitchRepoTitle, 'submoduleActionBtn submoduleViewGraphBtn') + ' role="button">' + SVG_ICONS.branch + '</span>'
 				: '')
 			+ (isInitialized
-				? '<span ' + helpTooltipAttrs(strings.submoduleOpenTitle, 'submoduleActionBtn submoduleOpenBtn') + ' role="button" tabindex="0">' + SVG_ICONS.openFile + '</span>'
+				? '<span ' + helpTooltipAttrs(strings.submoduleOpenTitle, 'submoduleActionBtn submoduleOpenBtn') + ' role="button">' + SVG_ICONS.openFile + '</span>'
 				: '')
-			+ '<span ' + helpTooltipAttrs(strings.submoduleCopyPathTitle, 'submoduleActionBtn submoduleCopyBtn') + ' role="button" tabindex="0">' + SVG_ICONS.copy + '</span>'
+			+ '<span ' + helpTooltipAttrs(strings.submoduleCopyPathTitle, 'submoduleActionBtn submoduleCopyBtn') + ' role="button">' + SVG_ICONS.copy + '</span>'
 			+ (isInitialized
-				? '<span ' + helpTooltipAttrs(strings.submoduleDeinitTitle, 'submoduleActionBtn submoduleDeinitBtn') + ' role="button" tabindex="0">' + SVG_ICONS.eyeClosed + '</span>'
+				? '<span ' + helpTooltipAttrs(strings.submoduleDeinitTitle, 'submoduleActionBtn submoduleDeinitBtn') + ' role="button">' + SVG_ICONS.eyeClosed + '</span>'
 				: '')
-			+ '<span ' + helpTooltipAttrs(strings.submoduleRemoveTitle, 'submoduleActionBtn submoduleRemoveBtn') + ' role="button" tabindex="0">' + SVG_ICONS.trash + '</span>'
+			+ '<span ' + helpTooltipAttrs(strings.submoduleRemoveTitle, 'submoduleActionBtn submoduleRemoveBtn') + ' role="button">' + SVG_ICONS.trash + '</span>'
 			+ '</div>';
 
 		let html = '<li class="submoduleTreeItem" data-full-path="' + escapeHtml(node.fullRelativePath) + '">'
@@ -398,7 +398,7 @@ class SubmoduleDialog {
 		});
 		bindAction('.submoduleViewGraphBtn', (node) => {
 			this.close();
-			this.view.repoDropdown.selectOption(node.absolutePath);
+			this.view.repoDropdown.selectOnlyOption(node.absolutePath);
 		});
 		bindAction('.submoduleOpenBtn', (node) => {
 			sendMessage({ command: 'submoduleOpen', path: node.absolutePath });

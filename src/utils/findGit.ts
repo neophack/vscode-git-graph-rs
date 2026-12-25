@@ -30,17 +30,17 @@ export interface GitExecutable {
  * @returns A Git executable.
  */
 export async function findGit(extensionState: ExtensionState) {
-	const lastKnownPath = extensionState.getLastKnownGitPath();
-	if (lastKnownPath !== null) {
-		try {
-			return await getGitExecutable(lastKnownPath);
-		} catch (_) { }
-	}
-
 	const configGitPaths = getConfig().gitPaths;
 	if (configGitPaths.length > 0) {
 		try {
 			return await getGitExecutableFromPaths(configGitPaths);
+		} catch (_) { }
+	}
+
+	const lastKnownPath = extensionState.getLastKnownGitPath();
+	if (lastKnownPath !== null) {
+		try {
+			return await getGitExecutable(lastKnownPath);
 		} catch (_) { }
 	}
 
@@ -100,11 +100,12 @@ function findSystemGitWin32(pathBase?: string) {
 }
 
 async function findGitWin32InPath() {
-	let dirs = (process.env['PATH'] || '').split(';');
-	dirs.unshift(process.cwd());
+	const dirs = (process.env['PATH'] || '').split(';');
 
 	for (let i = 0; i < dirs.length; i++) {
-		let file = path.join(dirs[i], 'git.exe');
+		const dir = dirs[i].trim().replace(/^"(.*)"$/, '$1');
+		if (dir === '' || !path.isAbsolute(dir)) continue;
+		const file = path.join(dir, 'git.exe');
 		if (await isExecutable(file)) {
 			try {
 				return await getGitExecutable(file);
@@ -135,12 +136,13 @@ function isExecutable(path: string) {
 export function getGitExecutable(path: string) {
 	return new Promise<GitExecutable>((resolve, reject) => {
 		resolveSpawnOutput(cp.spawn(path, ['--version'])).then((values) => {
-			if (values[0].code === 0) {
-				resolve({ path: path, version: values[1].toString().trim().replace(/^git version /, '') });
+			const output = values[1].toString().trim();
+			if (values[0].code === 0 && /^git version /.test(output)) {
+				resolve({ path: path, version: output.replace(/^git version /, '') });
 			} else {
 				reject();
 			}
-		});
+		}, () => reject());
 	});
 }
 

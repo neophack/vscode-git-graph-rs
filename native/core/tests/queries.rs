@@ -7,7 +7,7 @@ mod common;
 use std::process::Command;
 
 use git_graph_core::repository::Repo;
-use git_graph_core::{config, details, diff, log, ErrorKind};
+use git_graph_core::{config, details, diff, log, status, ErrorKind};
 
 use common::TestRepo;
 
@@ -444,6 +444,7 @@ fn a_bare_repository_has_no_upstream_and_no_submodules() {
     let engine = Repo::open(bare.path()).expect("could not open the bare repository");
     assert_eq!(config::current_branch_upstream(&engine).unwrap(), None);
     assert!(config::submodules(&engine).unwrap().is_empty());
+    assert!(!status::is_dirty(&engine).unwrap());
 
     // The object database is all a bare repository has, and it is enough for every object read.
     assert_eq!(
@@ -766,4 +767,27 @@ fn lists_remote_names_alphabetically() {
         config::remote_names(&engine).unwrap(),
         vec!["alpha", "zeta"]
     );
+}
+
+#[test]
+fn count_commits_before_hides_ancestors_across_merged_side_branch() {
+    require_git!();
+    let mut repo = TestRepo::new();
+    repo.commit_file("base.txt", "0\n", "base");
+    repo.git(&["checkout", "-q", "-b", "side"]);
+    let side_tip = repo.commit_file("side.txt", "1\n", "side 1");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.commit_file("main.txt", "1\n", "main 1");
+    repo.git(&["merge", "--no-ff", "-q", "-m", "merge side", "side"]);
+    let after_merge = repo.commit_file("after.txt", "2\n", "after merge");
+
+    let expected_raw = repo.git(&["rev-list", "--count", "--all", &format!("^{side_tip}")]);
+    let expected: u64 = expected_raw.trim().parse().unwrap();
+
+    let engine = open(&repo);
+    let actual = log::count_commits_before(&engine, None, &side_tip, false, false).unwrap();
+    assert_eq!(actual, expected);
+
+    let after_count = log::count_commits_before(&engine, None, &after_merge, false, false).unwrap();
+    assert_eq!(after_count, 0);
 }

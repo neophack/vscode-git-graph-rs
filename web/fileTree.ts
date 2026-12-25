@@ -99,7 +99,9 @@ function fileMatchesQuery(file: GG.GitFileChange, query: string): boolean {
 
 function fileListRowMatches(row: FileListRow, query: string, gitFiles: ReadonlyArray<GG.GitFileChange>): boolean {
 	if (query === '') return true;
-	if (row.leaf.type !== 'file') return false;
+	if (row.leaf.type === 'repo') {
+		return row.leaf.name.toLowerCase().includes(query) || row.relPath.toLowerCase().includes(query);
+	}
 	const file = gitFiles[row.leaf.index];
 	return file !== undefined && fileMatchesQuery(file, query);
 }
@@ -166,9 +168,10 @@ function generateFileListHtml(view: GitGraphView, expandedCommit: ExpandedCommit
 	// by a tree render, and every row attribute is still read fresh at generation time.
 	if (expandedCommit.fileListRows === null) expandedCommit.fileListRows = flattenFileList(folder);
 	const rows = expandedCommit.fileListRows;
-	const visible = fileListVisibleIndices(rows, cdvFileListFilterQuery(), gitFiles);
+	const filterQuery = cdvFileListFilterQuery();
+	const visible = fileListVisibleIndices(rows, filterQuery, gitFiles);
 	const win = fileListWindowFor(view, visible.length);
-	expandedCommit.fileListWindow = { start: win.start, end: win.end };
+	expandedCommit.fileListWindow = { start: win.start, end: win.end, filterQuery: filterQuery };
 	return '<ul class="fileTreeFolderContents">' + fileListRowsHtml(rows, visible, win, gitFiles, lastViewedFile, fileContextMenuOpen, isUncommitted, pendingCounts) + '</ul>';
 }
 
@@ -187,10 +190,11 @@ function updateFileListWindow(view: GitGraphView) {
 	const ul = <HTMLElement | null>filesElem.querySelector(':scope > ul.fileTreeFolderContents');
 	if (ul === null) return;
 	const rows = expandedCommit.fileListRows, gitFiles = expandedCommit.fileChanges;
-	const visible = fileListVisibleIndices(rows, cdvFileListFilterQuery(), gitFiles);
+	const filterQuery = cdvFileListFilterQuery();
+	const visible = fileListVisibleIndices(rows, filterQuery, gitFiles);
 	const win = fileListWindowFor(view, visible.length);
-	if (expandedCommit.fileListWindow !== null && expandedCommit.fileListWindow.start === win.start && expandedCommit.fileListWindow.end === win.end) return;
-	expandedCommit.fileListWindow = { start: win.start, end: win.end };
+	if (expandedCommit.fileListWindow !== null && expandedCommit.fileListWindow.start === win.start && expandedCommit.fileListWindow.end === win.end && expandedCommit.fileListWindow.filterQuery === filterQuery) return;
+	expandedCommit.fileListWindow = { start: win.start, end: win.end, filterQuery: filterQuery };
 	const commitOrder = getCommitOrder(view, expandedCommit.commitHash, expandedCommit.compareWithHash === null ? expandedCommit.commitHash : expandedCommit.compareWithHash);
 	ul.innerHTML = fileListRowsHtml(rows, visible, win, gitFiles, expandedCommit.lastViewedFile, expandedCommit.contextMenuOpen.fileView, commitOrder.to === UNCOMMITTED, expandedCommit.lineCounts.pending);
 }
@@ -266,6 +270,10 @@ function patchFileRowCounts(record: HTMLElement, file: GG.GitFileChange) {
 	if (fileElem === null || !fileElem.classList.contains('fileTreeFile')) return;
 	const pendingChip = record.querySelector(':scope > .countsPending');
 	fileElem.setAttribute('title', fileRowTitle(file));
+	if (fileIsBinary(file, file.type, false, false)) {
+		const viewAtRevBtn = record.querySelector(':scope > .viewGitFileAtRevision');
+		if (viewAtRevBtn !== null) viewAtRevBtn.remove();
+	}
 	if (pendingChip !== null) {
 		if (file.type !== GG.GitFileStatus.Added && file.type !== GG.GitFileStatus.Untracked && file.type !== GG.GitFileStatus.Deleted && file.additions !== null && file.deletions !== null) {
 			pendingChip.outerHTML = fileCountsChipHtml(file);
@@ -278,7 +286,7 @@ function patchFileRowCounts(record: HTMLElement, file: GG.GitFileChange) {
 function alterFileTreeFolderOpen(folder: FileTreeFolder, folderPath: string, open: boolean) {
 	let path = folderPath.split('/'), i, cur = folder;
 	for (i = 0; i < path.length; i++) {
-		if (typeof cur.contents[path[i]] !== 'undefined') {
+		if (Object.prototype.hasOwnProperty.call(cur.contents, path[i]) && cur.contents[path[i]].type === 'folder') {
 			cur = <FileTreeFolder>cur.contents[path[i]];
 			if (i === path.length - 1) cur.open = open;
 		} else {
@@ -290,11 +298,12 @@ function alterFileTreeFolderOpen(folder: FileTreeFolder, folderPath: string, ope
 function alterFileTreeFileReviewed(folder: FileTreeFolder, filePath: string, reviewed: boolean) {
 	let path = filePath.split('/'), i, cur = folder, folders = [folder];
 	for (i = 0; i < path.length; i++) {
-		if (typeof cur.contents[path[i]] !== 'undefined') {
+		if (Object.prototype.hasOwnProperty.call(cur.contents, path[i])) {
 			if (i < path.length - 1) {
+				if (cur.contents[path[i]].type !== 'folder') break;
 				cur = <FileTreeFolder>cur.contents[path[i]];
 				folders.push(cur);
-			} else {
+			} else if (cur.contents[path[i]].type === 'file') {
 				(<FileTreeFile>cur.contents[path[i]]).reviewed = reviewed;
 			}
 		} else {
@@ -349,8 +358,10 @@ function updateFileTreeHtml(elem: HTMLElement, folder: FileTreeFolder) {
 
 	for (let i = 0; i < ul.children.length; i++) {
 		let li = <HTMLLIElement>ul.children[i];
-		let pathSeg = decodeURIComponent(li.dataset.pathseg!);
+		if (li.classList.contains('fileListSpacer') || typeof li.dataset.pathseg !== 'string') continue;
+		let pathSeg = decodeURIComponent(li.dataset.pathseg);
 		let child = getChildByPathSegment(folder, pathSeg);
+		if (child === null) continue;
 		if (child.type === 'folder') {
 			alterClass(<HTMLSpanElement>li.children[0], CLASS_PENDING_REVIEW, !child.reviewed);
 			updateFileTreeHtml(li, child);
@@ -368,9 +379,11 @@ function updateFileTreeHtmlFileReviewed(elem: HTMLElement, folder: FileTreeFolde
 
 		for (let i = 0; i < ul.children.length; i++) {
 			let li = <HTMLLIElement>ul.children[i];
-			let pathSeg = decodeURIComponent(li.dataset.pathseg!);
+			if (li.classList.contains('fileListSpacer') || typeof li.dataset.pathseg !== 'string') continue;
+			let pathSeg = decodeURIComponent(li.dataset.pathseg);
 			if (path === pathSeg || path.startsWith(pathSeg + '/')) {
 				let child = getChildByPathSegment(folder, pathSeg);
+				if (child === null) break;
 				if (child.type === 'folder') {
 					alterClass(<HTMLSpanElement>li.children[0], CLASS_PENDING_REVIEW, !child.reviewed);
 					path = path.substring(pathSeg.length + 1);
@@ -424,10 +437,13 @@ function sortFolderKeys(folder: FileTreeFolder) {
 	return keys;
 }
 
-function getChildByPathSegment(folder: FileTreeFolder, pathSeg: string) {
+function getChildByPathSegment(folder: FileTreeFolder, pathSeg: string): FileTreeNode | null {
 	let cur: FileTreeNode = folder, comps = pathSeg.split('/');
 	for (let i = 0; i < comps.length; i++) {
-		cur = (<FileTreeFolder>cur).contents[comps[i]];
+		if (cur.type !== 'folder' || !Object.prototype.hasOwnProperty.call(cur.contents, comps[i])) {
+			return null;
+		}
+		cur = cur.contents[comps[i]];
 	}
 	return cur;
 }

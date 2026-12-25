@@ -80,7 +80,17 @@ impl File {
             #[expect(unsafe_code)]
             // PATCHED (issue #19): map_copy_read_only is a PAGE_WRITECOPY mapping on Windows, which
             // charges the whole file size to the system commit limit. A plain read-only mapping does not.
-            let data = unsafe { memmap2::MmapOptions::new().map(&file) }
+            // Keep MAP_PRIVATE (map_copy_read_only) on Unix to mirror upstream gix-pack 0.78.
+            let data = unsafe {
+                #[cfg(windows)]
+                {
+                    memmap2::MmapOptions::new().map(&file)
+                }
+                #[cfg(not(windows))]
+                {
+                    memmap2::MmapOptions::new().map_copy_read_only(&file)
+                }
+            }
                 .or_raise(|| message("An IO error occurred while opening the index"))?;
 
             // Let the decoder report truncated files before trying to read their checksum.
@@ -111,9 +121,9 @@ impl File {
 
             (
                 data,
-                filetime::FileTime::from_last_modification_time(
-                    &file
-                        .metadata()
+                filetime::FileTime::from_system_time(
+                    file.metadata()
+                        .and_then(|m| m.modified())
                         .or_raise(|| message("An IO error occurred while opening the index"))?,
                 ),
             )

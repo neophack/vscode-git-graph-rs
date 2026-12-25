@@ -57,7 +57,7 @@ body.mobileMode{
 		--m-sep:color-mix(in srgb, var(--m-fg) 14%, transparent);
 	}
 }
-body.mobileMode.vscode-high-contrast{
+body.mobileMode.vscode-high-contrast:not(.vscode-high-contrast-light){
 	--m-sep:var(--vscode-contrastBorder, rgba(128,128,128,0.6));
 }
 body.mobileMode input, body.mobileMode textarea, body.mobileMode select{

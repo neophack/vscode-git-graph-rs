@@ -3,9 +3,10 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as https from 'https';
 import * as path from 'path';
-import { resolve as resolveUrl } from 'url';
+import { URL } from 'url';
 import { ErrorInfo, GerritChangeEvent, GerritChangeState, GerritChangeStatus, GerritPatchsetsMode } from './types';
 import { AbortLike, createAbortController, evalPromises } from './utils/childProcess';
+import { isSafeRefName } from './utils/git';
 
 /**
  * A minimal structural interface for running Git commands (implemented by `DataSource`).
@@ -73,10 +74,12 @@ const DEFAULT_REMOTE_TIMEOUT_MS = 60000;
 const GERRIT_HOOK_FILES = ['commit-msg'];
 /** The maximum number of HTTP redirects followed when downloading a file. */
 const HTTP_REDIRECT_LIMIT = 3;
+/** Maximum size of a downloaded Gerrit hook script (1 MiB). */
+const MAX_HOOK_BYTES = 1024 * 1024;
 // "Change has been successfully merged by <name>" / "cherry-picked as <hash> by <name>" - the
 // submitter's name follows "by" (optionally after a "as <hash>" re-submit hash), with or without
 // a trailing "<email>"
-const MERGED_BY_REGEX = /^Change has been successfully (?:merged|cherry-picked|pushed)(?:\s+as\s+[0-9a-f]{4,40})?\s+by\s+(.+?)(?:\s*<[^>]*>)?\s*$/;
+const MERGED_BY_REGEX = /^Change has been successfully (?:merged|cherry-picked|pushed)(?:\s+as\s+[0-9a-f]{4,64})?\s+by\s+(.+?)(?:\s*<[^>]*>)?\s*$/;
 
 /**
  * Parse a Gerrit change reference (either a remote change ref such as
@@ -233,7 +236,7 @@ export function parseMetaCommit(record: MetaCommitRecord): ParsedMetaCommit | nu
 		if (match !== null) result.patchset = parseInt(match[1], 10);
 		match = /^Status:\s*(new|merged|abandoned)\s*$/.exec(line.trim());
 		if (match !== null) result.status = <GerritChangeStatus>match[1];
-		match = /^Commit:\s*([0-9a-f]{4,40})\s*$/.exec(line.trim());
+		match = /^Commit:\s*([0-9a-f]{4,64})\s*$/.exec(line.trim());
 		if (match !== null) result.commitHash = match[1];
 		match = /^Work-in-progress:\s*(true|false)\s*$/.exec(line.trim());
 		if (match !== null) result.wip = match[1] === 'true';
@@ -377,7 +380,7 @@ export function parseMetaHistory(change: number, records: MetaCommitRecord[]): G
 	if (headHash === null) {
 		// Fall back to any commit hash found in the history
 		for (const record of records) {
-			const match = /^Commit:\s*([0-9a-f]{4,40})\s*$/m.exec(record.message);
+			const match = /^Commit:\s*([0-9a-f]{4,64})\s*$/m.exec(record.message);
 			if (match !== null) { headHash = match[1]; break; }
 		}
 		if (headHash === null) return null;
@@ -558,36 +561,79 @@ function gerritProjectPath(path: string | undefined): string {
  * @param redirectsRemaining The remaining redirect budget.
  * @returns The file contents.
  */
-function downloadFile(url: string, redirectsRemaining: number): Promise<Buffer> {
+function downloadFile(url: string, redirectsRemaining: number, expectedOrigin?: string): Promise<Buffer> {
 	return new Promise<Buffer>((resolve, reject) => {
-		const request = (/^https:/i.test(url) ? https : http).get(url, (response: http.IncomingMessage) => {
+		let parsed: URL;
+		try {
+			parsed = new URL(url);
+		} catch (_) {
+			reject('invalid URL: ' + url);
+			return;
+		}
+		if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+			reject('unsupported protocol: ' + parsed.protocol);
+			return;
+		}
+		const origin = expectedOrigin ?? parsed.origin;
+		let settled = false;
+		const settle = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(deadline);
+			fn();
+		};
+		const request = (parsed.protocol === 'https:' ? https : http).get(parsed.href, (response: http.IncomingMessage) => {
 			const status = response.statusCode === undefined ? 0 : response.statusCode;
 			if (status >= 300 && status < 400 && response.headers.location !== undefined) {
 				response.resume(); // discard the body of the redirect response
 				if (redirectsRemaining <= 0) {
-					reject('too many redirects');
+					settle(() => reject('too many redirects'));
 				} else {
-					const target = resolveUrl(url, response.headers.location);
-					if (/^https:/i.test(url) && !/^https:/i.test(target)) {
-						reject('the server redirected the download off HTTPS (to ' + target + ')');
+					let targetUrl: URL;
+					try {
+						targetUrl = new URL(response.headers.location, parsed.href);
+					} catch (_) {
+						settle(() => reject('invalid redirect URL'));
 						return;
 					}
-					downloadFile(target, redirectsRemaining - 1).then(resolve, reject);
+					if (parsed.protocol === 'https:' && targetUrl.protocol !== 'https:') {
+						settle(() => reject('the server redirected the download off HTTPS (to ' + targetUrl.href + ')'));
+						return;
+					}
+					if (targetUrl.origin !== origin) {
+						settle(() => reject('the server redirected the download to a different origin (' + targetUrl.origin + ')'));
+						return;
+					}
+					settle(() => {
+						downloadFile(targetUrl.href, redirectsRemaining - 1, origin).then(resolve, reject);
+					});
 				}
 				return;
 			}
 			if (status < 200 || status >= 300) {
 				response.resume();
-				reject('HTTP ' + status);
+				settle(() => reject('HTTP ' + status));
 				return;
 			}
 			const chunks: Buffer[] = [];
-			response.on('data', (chunk: Buffer) => chunks.push(chunk));
-			response.on('end', () => resolve(Buffer.concat(chunks)));
-			response.on('error', reject);
+			let total = 0;
+			response.on('data', (chunk: Buffer) => {
+				total += chunk.length;
+				if (total > MAX_HOOK_BYTES) {
+					response.destroy();
+					request.destroy();
+					settle(() => reject('hook file exceeds size limit'));
+					return;
+				}
+				chunks.push(chunk);
+			});
+			response.on('end', () => settle(() => resolve(Buffer.concat(chunks))));
+			response.on('error', (err) => settle(() => reject(err)));
 		});
-		request.on('error', reject);
-		request.setTimeout(DEFAULT_REMOTE_TIMEOUT_MS, () => request.destroy(new Error('request timed out')));
+		request.on('error', (err) => settle(() => reject(err)));
+		const deadline = setTimeout(() => {
+			request.destroy(new Error('request timed out'));
+		}, DEFAULT_REMOTE_TIMEOUT_MS);
 	});
 }
 
@@ -616,7 +662,7 @@ export class GerritDataSource {
 	 * @returns The promise of the operation, or the fallback after the timeout/failure.
 	 */
 	private async withTimeout<T>(run: (signal?: AbortLike) => Promise<T>, fallback: T): Promise<T> {
-		if (this.remoteTimeoutMs <= 0) return run();
+		if (this.remoteTimeoutMs <= 0) return run().catch(() => fallback);
 		const controller = createAbortController();
 		let timer: NodeJS.Timeout | undefined;
 		try {
@@ -669,6 +715,7 @@ export class GerritDataSource {
 	 * List the open change refs on a remote (without fetching any objects).
 	 */
 	public listRemoteChanges(repo: string, remote: string) {
+		if (!isSafeRefName(remote)) return Promise.resolve(new Map<number, number[]>());
 		return this.withTimeout(
 			(signal) => this.git.gitOutput(['ls-remote', remote, 'refs/changes/*'], repo, (stdout) => parseLsRemoteChanges(stdout), signal),
 			new Map<number, number[]>()
@@ -681,6 +728,7 @@ export class GerritDataSource {
 	 * at the first batch that fails.
 	 */
 	public async fetchChanges(repo: string, remote: string, refspecs: string[]): Promise<ErrorInfo> {
+		if (!isSafeRefName(remote)) return 'Invalid remote name: "' + remote + '".';
 		if (refspecs.length === 0) return null;
 		for (const batch of chunkFetchRefspecs(refspecs)) {
 			const error = await this.withTimeout(
@@ -699,6 +747,7 @@ export class GerritDataSource {
 	 * CLI (`git for-each-ref`) is only spawned as the fallback.
 	 */
 	public async listLocalChangeRefs(repo: string, remote: string): Promise<string[]> {
+		if (!isSafeRefName(remote)) return [];
 		const engine = this.git.listChangeRefHashes !== undefined ? await this.git.listChangeRefHashes(repo, remote) : null;
 		if (engine !== null) return Array.from(engine.keys());
 		return this.git.gitOutput(['for-each-ref', 'refs/remotes/' + remote + '/changes/', '--format=%(refname)'], repo, (stdout) =>
@@ -714,6 +763,7 @@ export class GerritDataSource {
 	 * (`git for-each-ref`) is only spawned as the fallback.
 	 */
 	public async listLocalChangeRefHashes(repo: string, remote: string): Promise<Map<string, string>> {
+		if (!isSafeRefName(remote)) return new Map<string, string>();
 		const engine = this.git.listChangeRefHashes !== undefined ? await this.git.listChangeRefHashes(repo, remote) : null;
 		if (engine !== null) return engine;
 		return this.git.gitOutput(['for-each-ref', 'refs/remotes/' + remote + '/changes/', '--format=%(refname)%00%(objectname)'], repo, (stdout) => {
@@ -735,6 +785,7 @@ export class GerritDataSource {
 	 * @returns The ErrorInfo of the pruning (NULL => all refs were pruned successfully).
 	 */
 	public async pruneLocalChanges(repo: string, remote: string, keepChanges: ReadonlyArray<number>): Promise<ErrorInfo> {
+		if (!isSafeRefName(remote)) return 'Invalid remote name: "' + remote + '".';
 		const prefixes = buildKeepPatterns(keepChanges, remote);
 		const refs = await this.listLocalChangeRefs(repo, remote);
 		const staleRefs = refs.filter((ref) => !prefixes.some((prefix) => ref.startsWith(prefix)));
@@ -748,6 +799,7 @@ export class GerritDataSource {
 	 * @returns The number of refs deleted, and the ErrorInfo of the failure (NULL => all succeeded).
 	 */
 	public async clearLocalChanges(repo: string, remote: string): Promise<{ error: ErrorInfo; cleared: number }> {
+		if (!isSafeRefName(remote)) return { error: 'Invalid remote name: "' + remote + '".', cleared: 0 };
 		const refs = await this.listLocalChangeRefs(repo, remote);
 		if (refs.length === 0) return { error: null, cleared: 0 };
 		const error = await this.git.runGitCommandWithInput(['update-ref', '--stdin'], repo, refs.map((ref) => 'delete ' + ref).join('\n') + '\n');
@@ -764,6 +816,7 @@ export class GerritDataSource {
 	 */
 	public async installHook(repo: string, remote: string, hook: string): Promise<{ error: ErrorInfo; installed: boolean }> {
 		if (!GERRIT_HOOK_FILES.includes(hook)) return { error: 'The hook "' + hook + '" cannot be downloaded from the Gerrit server.', installed: false };
+		if (!isSafeRefName(remote)) return { error: 'Invalid remote name: "' + remote + '".', installed: false };
 
 		// Derive the Gerrit server's base URL (e.g. "https://gerrit.example.com") from the remote's
 		// URL. A hook is an executable script this extension installs into the repository, so for an
@@ -792,6 +845,13 @@ export class GerritDataSource {
 
 		const hookPath = path.join(hooksDir, hook);
 		try {
+			try {
+				if (fs.lstatSync(hookPath).isSymbolicLink()) {
+					return { error: 'Refusing to overwrite symlink hook at ' + hookPath + '.', installed: false };
+				}
+			} catch (e) {
+				if ((e as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw e;
+			}
 			const existing = fs.existsSync(hookPath) ? fs.readFileSync(hookPath, 'utf8') : null;
 			if (existing === content) return { error: null, installed: false }; // an identical hook is already installed
 			if (!fs.existsSync(hooksDir)) fs.mkdirSync(hooksDir, { recursive: true });
@@ -892,7 +952,7 @@ export class GerritDataSource {
 		if (cached !== undefined) return cached;
 
 		const state = await this.git.gitOutput(
-			['log', metaRef, '--format=' + ['%cN', '%ct', '%B'].join('%x1f') + '%x1e'],
+			['-c', 'log.showSignature=false', '-c', 'i18n.logOutputEncoding=UTF-8', 'log', metaRef, '--format=' + ['%cN', '%ct', '%B'].join('%x1f') + '%x1e'],
 			repo,
 			(stdout) => {
 				const records: MetaCommitRecord[] = [];

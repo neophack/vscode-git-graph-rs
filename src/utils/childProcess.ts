@@ -62,8 +62,10 @@ export function createAbortController(): AbortControllerLike {
  */
 export function openGitTerminal(cwd: string, gitPath: string, command: string | null, name: string) {
 	let p = process.env['PATH'] || '', sep = isWindows() ? ';' : ':';
-	if (p !== '' && !p.endsWith(sep)) p += sep;
-	p += path.dirname(gitPath);
+	if (path.isAbsolute(gitPath)) {
+		const dir = path.dirname(gitPath);
+		p = p !== '' ? p + sep + dir : dir;
+	}
 
 	const options: vscode.TerminalOptions = {
 		cwd: cwd,
@@ -106,7 +108,7 @@ function shellKindFromPath(shellPath: string): ShellKind {
 	const base = shellPath.replace(/\\/g, '/').split('/').pop()!.toLowerCase();
 	if (base === 'cmd.exe' || base === 'command.com') return 'cmd';
 	if (base === 'powershell.exe' || base === 'pwsh.exe' || base === 'powershell' || base === 'pwsh') return 'powershell';
-	if (base === 'fish') return 'fish';
+	if (base === 'fish' || base === 'fish.exe') return 'fish';
 	if (/^(ba|z|k|da|mk)?sh(\.exe)?$|^wsl(-?(bash|\d+))?(\.exe)?$|^busybox(\.exe)?$/.test(base)) return 'posix';
 	return isWindows() ? 'powershell' : 'posix';
 }
@@ -118,19 +120,19 @@ function shellKindFromPath(shellPath: string): ShellKind {
  * @returns The quoted value, or NULL if no quoting can make the value safe in that shell.
  */
 export function quoteForShell(value: string, kind: ShellKind): string | null {
+	if (/[\r\n]/.test(value)) return null;
 	switch (kind) {
 		case 'cmd':
-			// cmd.exe only honours double quotes; between them everything is literal except the
-			// quote itself (which ends the string) and `%…%` expansion (no interactive escape).
-			return /["%]/.test(value) ? null : '"' + value + '"';
+			// cmd.exe only honours double quotes; reject quote, `%…%`, delayed expansion `!`, and `\`.
+			return /["%!\\]/.test(value) ? null : '"' + value + '"';
 		case 'powershell':
 			// Inside double quotes PowerShell expands `$…`, executes `$(…)` and honours backtick
 			// escapes; each of those, and the quote itself, is neutralised with a backtick. PowerShell
 			// also ends a double-quoted string at the typographic quotes “ ” „, which ref names may contain.
 			return '"' + value.replace(/[`$"“”„]/g, '`$&') + '"';
 		case 'fish':
-			// Inside single quotes fish treats `\'` as an escaped quote (POSIX shells would not).
-			return '\'' + value.replace(/'/g, '\\\'') + '\'';
+			// Inside single quotes fish interprets both `\\` and `\'`, so escape backslashes first.
+			return '\'' + value.replace(/\\/g, '\\\\').replace(/'/g, '\\\'') + '\'';
 		default:
 			// POSIX (sh/bash/zsh/ksh): nothing is special inside single quotes.
 			return '\'' + value.replace(/'/g, '\'\\\'\'') + '\'';
@@ -152,7 +154,11 @@ export function evalPromises<X, Y>(data: X[], maxParallel: number, createPromise
 			maxParallel = 1;
 		}
 		if (data.length === 1) {
-			createPromise(data[0]).then(v => resolve([v])).catch(() => reject());
+			try {
+				createPromise(data[0]).then(v => resolve([v]), err => reject(err));
+			} catch (err) {
+				reject(err);
+			}
 		} else if (data.length === 0) {
 			resolve([]);
 		} else {
@@ -160,22 +166,36 @@ export function evalPromises<X, Y>(data: X[], maxParallel: number, createPromise
 			function startNext() {
 				let cur = nextPromise;
 				nextPromise++;
-				createPromise(data[cur]).then(result => {
+				let promise: Promise<Y>;
+				try {
+					promise = createPromise(data[cur]);
+				} catch (err) {
+					if (!rejected) {
+						rejected = true;
+						reject(err);
+					}
+					return;
+				}
+				promise.then(result => {
 					if (!rejected) {
 						results[cur] = result;
 						completed++;
 						if (nextPromise < data.length) startNext();
 						else if (completed === data.length) resolve(results);
 					}
-				}).catch(() => {
-					reject();
-					rejected = true;
+				}, err => {
+					if (!rejected) {
+						rejected = true;
+						reject(err);
+					}
 				});
 			}
 			for (let i = 0; i < maxParallel && i < data.length; i++) startNext();
 		}
 	});
 }
+
+const MAX_STDERR_BYTES = 10 * 1024 * 1024;
 
 /**
  * Resolve the output of a spawned child process.
@@ -206,11 +226,18 @@ export function resolveSpawnOutput(cmd: cp.ChildProcess) {
 			cmd.stdout.on('close', () => resolve(Buffer.concat(buffers)));
 		}),
 		new Promise<string>((resolve) => {
-			// stderr promise
+			// stderr promise (buffered as raw bytes to preserve multibyte UTF-8 across chunk boundaries)
 			if (cmd.stderr === null) return resolve('');
-			let stderr = '';
-			cmd.stderr.on('data', (d: Buffer | string) => { stderr += d; });
-			cmd.stderr.on('close', () => resolve(stderr));
+			let buffers: Buffer[] = [];
+			let total = 0;
+			cmd.stderr.on('data', (d: Buffer | string) => {
+				const buf = typeof d === 'string' ? Buffer.from(d, 'utf8') : d;
+				if (total >= MAX_STDERR_BYTES) return;
+				const remaining = MAX_STDERR_BYTES - total;
+				buffers.push(buf.length > remaining ? buf.subarray(0, remaining) : buf);
+				total += Math.min(buf.length, remaining);
+			});
+			cmd.stderr.on('close', () => resolve(Buffer.concat(buffers).toString('utf8')));
 		})
 	]);
 }

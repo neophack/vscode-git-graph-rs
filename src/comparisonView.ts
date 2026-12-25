@@ -42,6 +42,13 @@ export class CommitComparisonView extends Disposable {
 		new CommitComparisonView(extensionPath, dataSource, repo, fromHash, toHash, singleCommit, key);
 	}
 
+	public static disposeAll() {
+		for (const view of Array.from(CommitComparisonView.openViews.values())) {
+			view.dispose();
+		}
+		CommitComparisonView.openViews.clear();
+	}
+
 	private constructor(private readonly extensionPath: string, private readonly dataSource: DataSource, private readonly repo: string, private readonly fromHash: string, private readonly toHash: string, private readonly singleCommit: boolean, key: string) {
 		super();
 
@@ -60,60 +67,57 @@ export class CommitComparisonView extends Disposable {
 				this.dispose();
 			}),
 			this.panel.webview.onDidReceiveMessage(async (msg: any) => {
-				if (this.isDisposed()) return;
-				if (msg.command === 'getFileDiff') {
-					const file = this.fileChanges[msg.index];
-					if (file === undefined) {
-						// A stale request for an index the current file list no longer has (the
-						// range failed to load, or changed since the page asked): answer rather
-						// than leave the webview waiting on a diff that never comes.
-						this.hexPost()({ command: 'fileDiff', index: msg.index, diff: null, error: 'The file is no longer part of the comparison.' });
-						return;
+				if (this.isDisposed() || !msg || typeof msg !== 'object') return;
+				try {
+					if (msg.command === 'getFileDiff') {
+						if (!Number.isInteger(msg.index) || msg.index < 0 || msg.index >= this.fileChanges.length) {
+							this.hexPost()({ command: 'fileDiff', index: msg.index, diff: null, error: 'The file is no longer part of the comparison.' });
+							return;
+						}
+						const file = this.fileChanges[msg.index];
+						let diff: string | null, error: string | null = null;
+						try {
+							diff = await dataSource.getCommitFileDiff(this.repo, this.fromHash, this.toHash, file.oldFilePath, file.newFilePath);
+						} catch (errorMessage) {
+							diff = null;
+							error = errorMessage instanceof Error ? errorMessage.message : String(errorMessage);
+						}
+						this.hexPost()({ command: 'fileDiff', index: msg.index, diff: diff, error: error });
+					} else if (msg.command === 'viewDiff') {
+						const file = Number.isInteger(msg.index) && msg.index >= 0 ? this.fileChanges[msg.index] : undefined;
+						if (file !== undefined) {
+							await viewDiff(this.repo, this.fromHash, this.toHash, file.oldFilePath, file.newFilePath, file.type);
+						}
+					} else if (msg.command === 'viewDiffBinary') {
+						const file = Number.isInteger(msg.index) && msg.index >= 0 ? this.fileChanges[msg.index] : undefined;
+						if (file !== undefined) {
+							BinaryCompareView.open(this.dataSource, this.repo, this.fromHash, this.toHash, file);
+						}
+					} else if (msg.command === 'getHexInfo') {
+						if (!Number.isInteger(msg.index) || msg.index < 0 || msg.index >= this.fileChanges.length || !Number.isInteger(msg.bytesPerRow)) return;
+						const session = this.hexSession(msg.index);
+						if (session === null) return;
+						await respondHexInfo(session, msg.index, msg.bytesPerRow, this.hexPost());
+					} else if (msg.command === 'getHexRows') {
+						if (!Number.isInteger(msg.index) || !Number.isInteger(msg.start) || !Number.isInteger(msg.count)) return;
+						const session = this.hexSessions.get(msg.index);
+						if (session === undefined) return;
+						await respondHexRows(session, msg.index, msg.start, msg.count, this.hexPost());
+					} else if (msg.command === 'requestCounts') {
+						if (!Array.isArray(msg.paths)) return;
+						const result = await this.dataSource.getCommitFileCounts(this.repo, this.fromHash, this.toHash, msg.paths);
+						if (!this.isDisposed()) this.panel.webview.postMessage({ command: 'lineCounts', counts: result.counts });
+					} else if (msg.command === 'getImageData') {
+						if (!Number.isInteger(msg.index) || msg.index < 0 || msg.index >= this.fileChanges.length) return;
+						const session = this.hexSession(msg.index);
+						const file = this.fileChanges[msg.index];
+						if (session === null || file === undefined) return;
+						await respondImageData(session, msg.index, file, this.hexPost());
+					} else if (msg.command === 'copyToClipboard') {
+						if (typeof msg.type !== 'string' || typeof msg.data !== 'string') return;
+						await respondCopyToClipboard(this.hexPost(), msg.type, msg.data);
 					}
-					let diff: string | null, error: string | null = null;
-					try {
-						diff = await dataSource.getCommitFileDiff(this.repo, this.fromHash, this.toHash, file.oldFilePath, file.newFilePath);
-					} catch (errorMessage) {
-						diff = null;
-						error = errorMessage instanceof Error ? errorMessage.message : String(errorMessage);
-					}
-					// Posted through the shared poster: the tab can be closed while the diff is loading
-					this.hexPost()({ command: 'fileDiff', index: msg.index, diff: diff, error: error });
-				} else if (msg.command === 'viewDiff') {
-					const file = this.fileChanges[msg.index];
-					// A stale index (the range changed since the page asked) has no file to open
-					if (file !== undefined) {
-						await viewDiff(this.repo, this.fromHash, this.toHash, file.oldFilePath, file.newFilePath, file.type);
-					}
-				} else if (msg.command === 'viewDiffBinary') {
-					// Binary files have no textual diff to open in the native editor: the
-					// standalone Binary Compare tab shows the full hex / picture comparison.
-					const file = this.fileChanges[msg.index];
-					if (file !== undefined) {
-						BinaryCompareView.open(this.dataSource, this.repo, this.fromHash, this.toHash, file);
-					}
-				} else if (msg.command === 'getHexInfo') {
-					const session = this.hexSession(msg.index);
-					if (session === null) return;
-					await respondHexInfo(session, msg.index, msg.bytesPerRow, this.hexPost());
-				} else if (msg.command === 'getHexRows') {
-					const session = this.hexSessions.get(msg.index);
-					if (session === undefined) return;
-					await respondHexRows(session, msg.index, msg.start, msg.count, this.hexPost());
-				} else if (msg.command === 'requestCounts') {
-					// The deferred +N/-M counts of the file list, asked for after the list itself has
-					// rendered — computing them means reading two blobs per file, which on a large
-					// range is the slow half of the load.
-					const result = await this.dataSource.getCommitFileCounts(this.repo, this.fromHash, this.toHash, msg.paths);
-					if (!this.isDisposed()) this.panel.webview.postMessage({ command: 'lineCounts', counts: result.counts });
-				} else if (msg.command === 'getImageData') {
-					const session = this.hexSession(msg.index);
-					const file = this.fileChanges[msg.index];
-					if (session === null || file === undefined) return;
-					await respondImageData(session, msg.index, file, this.hexPost());
-				} else if (msg.command === 'copyToClipboard') {
-					await respondCopyToClipboard(this.hexPost(), msg.type, msg.data);
-				}
+				} catch (_) { /* ignore malformed or raced message errors */ }
 			}),
 			toDisposable(() => {
 				CommitComparisonView.openViews.delete(key);
@@ -426,7 +430,7 @@ export class CommitComparisonView extends Disposable {
 
 	/* ---------- File tree sidebar ---------- */
 	// Build a nested tree from the flat list of file paths
-	const root = { name: '', folders: {}, files: [] };
+	const root = { name: '', folders: Object.create(null), files: [] };
 	const indexByPath = new Map();
 	changes.forEach((file, index) => {
 		const filePath = file.newFilePath !== '' ? file.newFilePath : file.oldFilePath;
@@ -434,7 +438,7 @@ export class CommitComparisonView extends Disposable {
 		const path = filePath.split('/');
 		let cur = root;
 		for (let i = 0; i < path.length - 1; i++) {
-			if (typeof cur.folders[path[i]] === 'undefined') cur.folders[path[i]] = { name: path[i], folders: {}, files: [] };
+			if (!Object.prototype.hasOwnProperty.call(cur.folders, path[i])) cur.folders[path[i]] = { name: path[i], folders: Object.create(null), files: [] };
 			cur = cur.folders[path[i]];
 		}
 		cur.files.push({ name: path[path.length - 1], file: file, index: index });
@@ -503,7 +507,8 @@ export class CommitComparisonView extends Disposable {
 
 	/* ---------- Diff view ---------- */
 	const diffArea = document.getElementById('diffArea');
-	const diffCache = {}; // index -> { diff: string|null, error: string|null }: revisiting a file is instant
+	const DIFF_CACHE_LIMIT = 200;
+	const diffCache = new Map(); // index -> { diff: string|null, error: string|null }: bounded LRU
 	let currentFilePath = '';
 	function selectFile(index) {
 		selectedIndex = index;
@@ -524,15 +529,17 @@ export class CommitComparisonView extends Disposable {
 		document.getElementById('fileHeader').innerHTML =
 			'<span class="letter" style="color: ' + statusColour(file) + '">' + (LETTERS[file.type] || '?') + '</span>' +
 			'<span id="filePath">' + escapeHtml(filePath) + '</span>' + countsHtml(file, index) +
-			'<button id="openDiffBtn">${t('compareOpenDiffInEditor')}</button>';
+			'<button id="openDiffBtn">${escapeHtml(t('compareOpenDiffInEditor'))}</button>';
 		// A binary file has no textual diff for the native editor: its button opens the
 		// standalone Binary Compare tab instead.
 		document.getElementById('openDiffBtn').addEventListener('click', () => vscode.postMessage({ command: lastDiffWasBinary ? 'viewDiffBinary' : 'viewDiff', index: index }));
-		const cached = diffCache[index];
+		const cached = diffCache.get(index);
 		if (cached !== undefined) {
+			diffCache.delete(index);
+			diffCache.set(index, cached);
 			showDiff(cached);
 		} else {
-			diffArea.innerHTML = '<div class="status">${t('compareLoadingDiff')}</div>';
+			diffArea.innerHTML = '<div class="status">${escapeHtml(t('compareLoadingDiff'))}</div>';
 			vscode.postMessage({ command: 'getFileDiff', index: index });
 		}
 		requestedIndex = index;
@@ -547,7 +554,7 @@ export class CommitComparisonView extends Disposable {
 	}
 
 	/* ---------- Language detection & syntax highlighting ---------- */
-	const LANG_BY_EXT = {
+	const LANG_BY_EXT = Object.assign(Object.create(null), {
 		js: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript',
 		ts: 'typescript', tsx: 'typescript', mts: 'typescript', cts: 'typescript',
 		py: 'python', pyw: 'python', pyi: 'python',
@@ -563,7 +570,7 @@ export class CommitComparisonView extends Disposable {
 		diff: 'diff', patch: 'diff', dart: 'dart', scala: 'scala',
 		pl: 'perl', pm: 'perl', lua: 'lua', m: 'objectivec', mm: 'objectivec',
 		mk: 'makefile', graphql: 'graphql', gql: 'graphql', proto: 'protobuf'
-	};
+	});
 	function detectLanguage(filePath) {
 		const name = (filePath.split('/').pop() || '').toLowerCase();
 		if (name === 'dockerfile') return 'dockerfile';
@@ -601,6 +608,7 @@ export class CommitComparisonView extends Disposable {
 			const ch = html[i];
 			if (ch === '<') {
 				const close = html.indexOf('>', i);
+				if (close === -1) { out += html.slice(i); break; }
 				out += html.slice(i, close + 1);
 				i = close + 1;
 			} else if (ch === '&') {
@@ -658,7 +666,7 @@ export class CommitComparisonView extends Disposable {
 		const ranges = [];
 		let offset = 0, rangeStart = -1;
 		for (let i = 0; i < tokens.length; i++) {
-			if (changed[i] && !/^\s+$/.test(tokens[i])) {
+			if (changed[i] && !/^\\s+$/.test(tokens[i])) {
 				if (rangeStart === -1) rangeStart = offset;
 			} else if (rangeStart !== -1) {
 				ranges.push({ start: rangeStart, end: offset });
@@ -696,7 +704,7 @@ export class CommitComparisonView extends Disposable {
 			pendingDel = [];
 			pendingAdd = [];
 		}
-		const lines = diffText.split('\\n');
+		const lines = diffText.replace(/\\r\\n/g, '\\n').split('\\n');
 		let binary = false;
 		let inHunk = false;
 		for (let i = 0; i < lines.length; i++) {
@@ -714,7 +722,7 @@ export class CommitComparisonView extends Disposable {
 			}
 			if (line.startsWith('diff ') || line.startsWith('index ') || (!inHunk && (line.startsWith('--- ') || line.startsWith('+++ '))) ||
 				line.startsWith('new file mode') || line.startsWith('deleted file mode') || line.startsWith('old mode') || line.startsWith('new mode') ||
-				line.startsWith('similarity index') || line.startsWith('rename ') || line.startsWith('copy ') || line.startsWith('\\ No newline') || hunk === null && !line.startsWith(' ') && !line.startsWith('+') && !line.startsWith('-')) {
+				line.startsWith('similarity index') || line.startsWith('rename ') || line.startsWith('copy ') || line.startsWith('\\\\ No newline') || hunk === null && !line.startsWith(' ') && !line.startsWith('+') && !line.startsWith('-')) {
 				continue;
 			}
 			if (line.startsWith('+')) {
@@ -821,8 +829,15 @@ export class CommitComparisonView extends Disposable {
 	window.addEventListener('message', (event) => {
 		const msg = event.data;
 		if (msg.command === 'fileDiff') {
-			diffCache[msg.index] = { diff: msg.diff, error: msg.error };
-			if (msg.index === requestedIndex) showDiff(diffCache[msg.index]);
+			const entry = { diff: msg.diff, error: msg.error };
+			diffCache.delete(msg.index);
+			diffCache.set(msg.index, entry);
+			while (diffCache.size > DIFF_CACHE_LIMIT) {
+				const oldest = diffCache.keys().next();
+				if (oldest.done) break;
+				diffCache.delete(oldest.value);
+			}
+			if (msg.index === requestedIndex) showDiff(entry);
 		} else if (msg.command === 'lineCounts') {
 			applyCounts(msg.counts);
 		} else {

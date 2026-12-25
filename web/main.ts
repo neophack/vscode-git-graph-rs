@@ -806,6 +806,7 @@ class GitGraphView {
 	 * that is not in the view): load enough commits to include it in a single request.
 	 */
 	public processCountCommitsBefore(msg: GG.ResponseCountCommitsBefore) {
+		if (msg.repo !== undefined && msg.repo !== this.currentRepo) return;
 		this.countCommitsBeforePending = false;
 		if (this.pendingScrollCommitHash !== msg.hash) return;
 		if (msg.count === null) {
@@ -1087,6 +1088,7 @@ class GitGraphView {
 	}
 
 	public loadAvatar(email: string, image: string) {
+		if (!isSafeAvatarSrc(image)) return;
 		delete this.avatars[email];
 		this.avatars[email] = image;
 		const avatarKeys = Object.keys(this.avatars);
@@ -1097,10 +1099,13 @@ class GitGraphView {
 		this.saveState();
 		// Scope the update to the rows of this author (attribute selector) instead of scanning
 		// every avatar element of the (potentially very large) table
-		const escapedEmail = email.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+		const escapedEmail = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+			? CSS.escape(email)
+			: email.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+		const escapedSrc = escapeHtml(image);
 		const avatarElems = document.querySelectorAll<HTMLElement>('.avatar[data-email="' + escapedEmail + '"]');
 		for (let i = 0; i < avatarElems.length; i++) {
-			avatarElems[i].innerHTML = '<img class="avatarImg" decoding="sync" src="' + image + '">';
+			avatarElems[i].innerHTML = '<img class="avatarImg" decoding="sync" src="' + escapedSrc + '">';
 		}
 	}
 
@@ -1506,7 +1511,9 @@ class GitGraphView {
 				queue: [],
 				byPath: null,
 				chunkInFlight: false,
-				scrollTimer: 0
+				chunkFirstPath: null,
+				scrollTimer: 0,
+				chunkTimer: 0
 			},
 			fileListRows: null,
 			fileListWindow: null,
@@ -1620,7 +1627,7 @@ class GitGraphView {
 		for (const pinned of pinnedCommits) {
 			const hash = escapeHtml(pinned.hash);
 			const summary = escapeHtml(pinned.summary.length > 30 ? pinned.summary.substring(0, 30) + '…' : pinned.summary);
-			html += '<span class="pinnedChip" data-type="commit" data-value="' + hash + '" title="' + escapeHtml(this.pinnedCommitChipTitle(pinned)) + '">\uD83D\uDCCC <b>' + abbrevCommit(pinned.hash) + '</b>' + (summary !== '' ? ' ' + summary : '') +
+			html += '<span class="pinnedChip" data-type="commit" data-value="' + hash + '" title="' + escapeHtml(this.pinnedCommitChipTitle(pinned)) + '">\uD83D\uDCCC <b>' + escapeHtml(abbrevCommit(pinned.hash)) + '</b>' + (summary !== '' ? ' ' + summary : '') +
 				'<span class="pinnedChipRemove" data-type="commit" data-value="' + hash + '" title="' + formatStr(strings.pinnedUnpinCommit, hash) + '">&times;</span></span>';
 		}
 		controls.innerHTML = html;
@@ -1864,7 +1871,7 @@ class GitGraphView {
 		const openChangesBtn = commit.parents.length > 0
 			? '<span class="openChangesBtn" title="' + escapeHtml(formatStr(strings.openChangesTitleWithSubject, openChangesSubject)) + '">' + SVG_ICONS.openChanges + '</span>'
 			: '';
-		const rowOpenHtml = '<tr class="commit' + (commit.hash === currentHash ? ' current' : '') + (mutedCommits[i] ? ' mute' : '') + '"' + (commit.hash !== UNCOMMITTED ? '' : ' id="uncommittedChanges"') + ' data-id="' + i + '" data-hash="' + commit.hash + '" data-color="' + vertexColours[i] + '">';
+		const rowOpenHtml = '<tr class="commit' + (commit.hash === currentHash ? ' current' : '') + (mutedCommits[i] ? ' mute' : '') + '"' + (commit.hash !== UNCOMMITTED ? '' : ' id="uncommittedChanges"') + ' data-id="' + i + '" data-hash="' + escapeHtml(commit.hash) + '" data-color="' + vertexColours[i] + '">';
 		if (this.renderedNarrowWindow) {
 			// The mobile layout drops the Date, Author and Commit columns. Its two-line row reads
 			// like a mail list: the subject with a compact date on the right, then the refs, the
@@ -1874,14 +1881,14 @@ class GitGraphView {
 			return rowOpenHtml + '<td>' + getResizeColHtml(0) + '</td><td>' + getResizeColHtml(1) +
 				'<span class="description">' + commitDot + pinnedBadge + message + '<span class="mobileMetaDate" title="' + date.title + '">' + formatCompactDate(commit.date) + '</span></span>' +
 				'<span class="mobileMeta">' + (refs !== '' ? '<span class="mobileRefs">' + refs + '</span>' : '') +
-				(commit.hash !== UNCOMMITTED ? '<span class="mobileMetaAuthor">' + escapeHtml(commit.author) + '</span><span class="mobileMetaHash">' + abbrevCommit(commit.hash) + '</span>' : '') +
+				(commit.hash !== UNCOMMITTED ? '<span class="mobileMetaAuthor">' + escapeHtml(commit.author) + '</span><span class="mobileMetaHash">' + escapeHtml(abbrevCommit(commit.hash)) + '</span>' : '') +
 				'</span></td></tr>';
 		}
 		let html = rowOpenHtml +
 			(this.config.referenceLabels.branchLabelsAlignedToGraph ? '<td>' + getResizeColHtml(0) + (refBranches !== '' ? '<span style="margin-left:' + (widthsAtVertices[i] - 4) + 'px"' + refBranches.substring(5) : '') + '</td><td>' + getResizeColHtml(1) + '<span class="description">' + commitDot + pinnedBadge : '<td>' + getResizeColHtml(0) + '</td><td>' + getResizeColHtml(1) + '<span class="description">' + commitDot + pinnedBadge + refBranches) + (this.config.referenceLabels.tagLabelsOnRight ? refGerrit + refPullRequest + message + openChangesBtn + (refTags !== '' ? '<span class="tagsWrapper">' + refTags + '</span>' : '') : refTags + refGerrit + refPullRequest + message + openChangesBtn) + '</span></td>' +
 			(colVisibility.date ? '<td class="dateCol text" title="' + date.title + '">' + getResizeColHtml(2) + date.formatted + '</td>' : '') +
-			(colVisibility.author ? '<td class="authorCol text" title="' + escapeHtml(commit.author + ' <' + commit.email + '>') + '">' + getResizeColHtml(3) + (this.config.fetchAvatars ? '<span class="avatar" data-email="' + escapeHtml(commit.email) + '">' + (typeof this.avatars[commit.email] === 'string' ? '<img class="avatarImg" decoding="sync" src="' + this.avatars[commit.email] + '">' : '') + '</span>' : '') + escapeHtml(commit.author) + '</td>' : '') +
-			(colVisibility.commit ? '<td class="text" title="' + escapeHtml(commit.hash) + '">' + getResizeColHtml(4) + abbrevCommit(commit.hash) + '</td>' : '') +
+			(colVisibility.author ? '<td class="authorCol text" title="' + escapeHtml(commit.author + ' <' + commit.email + '>') + '">' + getResizeColHtml(3) + (this.config.fetchAvatars ? '<span class="avatar" data-email="' + escapeHtml(commit.email) + '">' + (typeof this.avatars[commit.email] === 'string' && isSafeAvatarSrc(this.avatars[commit.email]) ? '<img class="avatarImg" decoding="sync" src="' + escapeHtml(this.avatars[commit.email]) + '">' : '') + '</span>' : '') + escapeHtml(commit.author) + '</td>' : '') +
+			(colVisibility.commit ? '<td class="text" title="' + escapeHtml(commit.hash) + '">' + getResizeColHtml(4) + escapeHtml(abbrevCommit(commit.hash)) + '</td>' : '') +
 			'</tr>';
 
 		return html;
@@ -2344,25 +2351,32 @@ class GitGraphView {
 
 		if (this.expandedCommit !== null) {
 			const expandedCommit = this.expandedCommit;
-			const commitElem = findCommitElemWithId(this.getCommitId(expandedCommit.commitHash));
-			const compareWithElem = expandedCommit.compareWithHash !== null ? findCommitElemWithId(this.getCommitId(expandedCommit.compareWithHash)) : null;
+			const commitId = this.getCommitId(expandedCommit.commitHash);
+			const compareWithId = expandedCommit.compareWithHash !== null ? this.getCommitId(expandedCommit.compareWithHash) : null;
+			const commitElem = findCommitElemWithId(commitId);
+			const compareWithElem = compareWithId !== null ? findCommitElemWithId(compareWithId) : null;
+			const isDocked = isCdvDocked(this);
+			const missingFromData = commitId === null || (expandedCommit.compareWithHash !== null && compareWithId === null);
+			const missingInlineElem = !isDocked && (commitElem === null || (expandedCommit.compareWithHash !== null && compareWithElem === null));
 
-			if (commitElem === null || (expandedCommit.compareWithHash !== null && compareWithElem === null)) {
+			if (missingFromData || missingInlineElem) {
 				closeCommitDetails(this, false);
 				this.saveState();
 			} else {
-				expandedCommit.index = parseInt(commitElem.dataset.id!);
+				expandedCommit.index = commitId!;
 				expandedCommit.commitElem = commitElem;
 				expandedCommit.compareWithElem = compareWithElem;
 				this.saveState();
-				if (expandedCommit.compareWithHash === null) {
+				if (isDocked && (commitElem === null || (expandedCommit.compareWithHash !== null && compareWithElem === null))) {
+					// Docked view survives virtual scrolling: keep its DOM intact while the anchor row is outside the window.
+				} else if (expandedCommit.compareWithHash === null) {
 					// Commit Details View is open
 					if (!expandedCommit.loading && expandedCommit.commitDetails !== null && expandedCommit.fileTree !== null) {
 						showCommitDetails(this, expandedCommit.commitDetails, expandedCommit.fileTree, expandedCommit.avatar, expandedCommit.codeReview, expandedCommit.lastViewedFile, true);
 						if (expandedCommit.commitHash === UNCOMMITTED) {
 							this.requestCommitDetails(expandedCommit.commitHash, true);
 						}
-					} else {
+					} else if (commitElem !== null) {
 						loadCommitDetails(this, commitElem);
 					}
 				} else {
@@ -2372,8 +2386,8 @@ class GitGraphView {
 						if (expandedCommit.commitHash === UNCOMMITTED || expandedCommit.compareWithHash === UNCOMMITTED) {
 							this.requestCommitComparison(expandedCommit.commitHash, expandedCommit.compareWithHash, true);
 						}
-					} else {
-						loadCommitComparison(this, commitElem, compareWithElem!);
+					} else if (commitElem !== null && compareWithElem !== null) {
+						loadCommitComparison(this, commitElem, compareWithElem);
 					}
 				}
 			}
@@ -2438,6 +2452,7 @@ class GitGraphView {
 	 * inline bodies ("Show Commit Body Inline") become visible.
 	 */
 	public processCommitBodies(msg: GG.ResponseCommitBodies) {
+		if (msg.repo !== undefined && msg.repo !== this.currentRepo) return;
 		let received = false;
 		for (const hash in msg.bodies) {
 			this.commitBodies[hash] = msg.bodies[hash];
@@ -3085,6 +3100,7 @@ window.addEventListener('load', () => {
 				refreshOrDisplayError(msg.error, strings.errPushAllTags);
 				break;
 			case 'predictConflicts': {
+				if (msg.repo !== undefined && msg.repo !== gitGraph.currentRepo) break;
 				// Only patches the dialog if it is still showing (or fading out) for the same
 				// ours/theirs pair the prediction was requested for - a stale response for a
 				// dialog the user has since replaced with a different one must not patch it. A
@@ -3099,6 +3115,7 @@ window.addEventListener('load', () => {
 				break;
 			}
 			case 'commitDetails':
+				if (msg.repo !== undefined && msg.repo !== gitGraph.currentRepo) break;
 				if (msg.commitDetails !== null) {
 					showCommitDetails(gitGraph, msg.commitDetails, createFileTree(gitGraph, msg.commitDetails.fileChanges, msg.codeReview), msg.avatar, msg.codeReview, msg.codeReview !== null ? msg.codeReview.lastViewedFile : null, msg.refresh);
 				} else {
@@ -3107,6 +3124,7 @@ window.addEventListener('load', () => {
 				}
 				break;
 			case 'compareCommits':
+				if (msg.repo !== undefined && msg.repo !== gitGraph.currentRepo) break;
 				if (msg.error === null) {
 					showCommitComparison(gitGraph, msg.commitHash, msg.compareWithHash, msg.fileChanges, createFileTree(gitGraph, msg.fileChanges, msg.codeReview), msg.codeReview, msg.codeReview !== null ? msg.codeReview.lastViewedFile : null, msg.refresh);
 				} else {
@@ -3548,7 +3566,7 @@ function getRepoDropdownOptions(repos: Readonly<GG.GitRepoSet>, repoDropdownOrde
 	const paths: string[] = [], names: string[] = [], distinctNames: string[] = [], firstSep: number[] = [];
 	const resolveAmbiguous = (indexes: number[]) => {
 		// Find ambiguous names within indexes
-		let firstOccurrence: { [name: string]: number } = {}, ambiguous: { [name: string]: number[] } = {};
+		let firstOccurrence: { [name: string]: number } = Object.create(null), ambiguous: { [name: string]: number[] } = Object.create(null);
 		for (let i = 0; i < indexes.length; i++) {
 			let name = distinctNames[indexes[i]];
 			if (typeof firstOccurrence[name] === 'number') {

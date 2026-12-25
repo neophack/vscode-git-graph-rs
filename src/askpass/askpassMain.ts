@@ -15,15 +15,41 @@ function fatal(err: any): void {
 	process.exit(1);
 }
 
+function parsePrompt(prompt: string): { request: string; host: string } {
+	const match = prompt.match(/^(.*?)\s+'([^']+)'\s*:?\s*$/);
+	if (match) {
+		return { request: match[1], host: match[2] };
+	}
+	return { request: prompt.trim(), host: '' };
+}
+
 function main(argv: string[]): void {
-	if (argv.length !== 4) return fatal('Wrong number of arguments');
+	let request: string;
+	let host: string;
+	if (argv.length === 3 && process.env['VSCODE_GIT_GRAPH_ASKPASS_RAW'] === '1') {
+		const parsed = parsePrompt(argv[2]);
+		request = parsed.request;
+		host = parsed.host;
+	} else if (argv.length === 4) {
+		request = argv[2];
+		host = argv[3].substring(1, argv[3].length - 2);
+	} else {
+		return fatal('Wrong number of arguments');
+	}
 	if (!process.env['VSCODE_GIT_GRAPH_ASKPASS_HANDLE']) return fatal('Missing handle');
 	if (!process.env['VSCODE_GIT_GRAPH_ASKPASS_PIPE']) return fatal('Missing pipe');
 
 	const output = process.env['VSCODE_GIT_GRAPH_ASKPASS_PIPE']!;
 	const socketPath = process.env['VSCODE_GIT_GRAPH_ASKPASS_HANDLE']!;
+	const token = process.env['VSCODE_GIT_GRAPH_ASKPASS_TOKEN'] || '';
 
-	const req = http.request({ socketPath, path: '/', method: 'POST' }, res => {
+	const headers: http.OutgoingHttpHeaders = { 'Content-Type': 'application/json' };
+	if (token !== '') {
+		headers['X-Askpass-Token'] = token;
+	}
+
+	const req = http.request({ socketPath, path: '/', method: 'POST', headers }, res => {
+		res.on('error', () => fatal('Error in response'));
 		if (res.statusCode !== 200) return fatal('Bad status code: ' + res.statusCode);
 
 		let resData = '';
@@ -31,7 +57,7 @@ function main(argv: string[]): void {
 		res.on('data', (d) => resData += d);
 		res.on('end', () => {
 			try {
-				let response = JSON.parse(resData);
+				const response = JSON.parse(resData);
 				fs.writeFileSync(output, response + '\n');
 			} catch (err) {
 				return fatal('Error parsing response');
@@ -41,7 +67,7 @@ function main(argv: string[]): void {
 	});
 
 	req.on('error', () => fatal('Error in request'));
-	req.write(JSON.stringify({ request: argv[2], host: argv[3].substring(1, argv[3].length - 2) }));
+	req.write(JSON.stringify({ request, host }));
 	req.end();
 }
 

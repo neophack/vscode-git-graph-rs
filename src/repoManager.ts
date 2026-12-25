@@ -38,6 +38,7 @@ export class RepoManager extends Disposable {
 	private ignoredRepos: string[];
 	private maxDepthOfRepoSearch: number;
 	private readonly pinsWriteInFlight: Map<string, number> = new Map(); // per-repo refcount of pin writes currently being persisted to the External Configuration File
+	private readonly pinsWriteQueue: Map<string, Promise<void>> = new Map(); // serialised per-repo writer queue
 
 	private readonly folderWatchers: { [workspace: string]: vscode.FileSystemWatcher } = {};
 	/** NULL while `git-graph-rs.repository.autoRefresh` is disabled (no watcher is kept alive then). */
@@ -80,7 +81,9 @@ export class RepoManager extends Disposable {
 		this.onWatcherChangeQueue = new BufferedQueue<string>(this.processOnWatcherChangeEvent.bind(this), this.sendRepos.bind(this));
 		this.checkRepoConfigQueue = new BufferedQueue<string>(this.checkRepoForNewConfig.bind(this), this.sendRepos.bind(this));
 
-		this.startupTasks();
+		this.startupTasks().catch((err) => {
+			this.logger.logError('RepoManager startup tasks failed: ' + (err instanceof Error ? err.message : String(err)));
+		});
 
 		this.registerDisposables(
 			// Monitor changes to the workspace folders to:
@@ -195,18 +198,23 @@ export class RepoManager extends Disposable {
 			this.extensionState.saveRepos(this.repos);
 		}
 		if (!await this.checkReposExist()) {
+			if (this.isDisposed()) return;
 			// On startup, ensure that sendRepo is called (even if no changes were made)
 			this.sendRepos();
 		}
+		if (this.isDisposed()) return;
 		this.checkReposForNewConfig();
 		await this.checkReposForNewSubmodules();
+		if (this.isDisposed()) return;
 		await Promise.all(Object.keys(this.repos).map(repo => {
 			if (getConfig(repo).trackRemoteTags) {
 				return this.dataSource.trackRemoteTags(repo);
 			}
 			return Promise.resolve();
 		}));
+		if (this.isDisposed()) return;
 		await this.searchWorkspaceForRepos();
+		if (this.isDisposed()) return;
 		this.startWatchingFolders();
 	}
 
@@ -215,10 +223,13 @@ export class RepoManager extends Disposable {
 	 */
 	private removeReposNotInWorkspace() {
 		const workspaceFolderInfo = getWorkspaceFolderInfoForRepoInclusionMapping();
-		const rootsExact = workspaceFolderInfo.rootsExact, rootsFolder = workspaceFolderInfo.rootsFolder, repoPaths = Object.keys(this.repos);
+		const rootsExact = workspaceFolderInfo.rootsExact.map(normPathCase);
+		const rootsFolder = workspaceFolderInfo.rootsFolder.map(normPathCase);
+		const repoPaths = Object.keys(this.repos);
 		for (let i = 0; i < repoPaths.length; i++) {
-			const repoPathFolder = pathWithTrailingSlash(repoPaths[i]);
-			if (rootsExact.indexOf(repoPaths[i]) === -1 && !rootsFolder.find(root => repoPaths[i].startsWith(root)) && !rootsExact.find(root => root.startsWith(repoPathFolder))) {
+			const normRepo = normPathCase(repoPaths[i]);
+			const repoPathFolder = pathWithTrailingSlash(normRepo);
+			if (rootsExact.indexOf(normRepo) === -1 && !rootsFolder.find(root => normRepo.startsWith(root)) && !rootsExact.find(root => root.startsWith(repoPathFolder))) {
 				this.removeRepo(repoPaths[i]);
 			}
 		}
@@ -290,9 +301,10 @@ export class RepoManager extends Disposable {
 	 * @returns The path of the repository containing the file, or NULL if no known repository contains the file.
 	 */
 	public getRepoContainingFile(path: string) {
+		const normFile = normPathCase(path);
 		let repoPaths = Object.keys(this.repos), repo = null;
 		for (let i = 0; i < repoPaths.length; i++) {
-			if (path.startsWith(pathWithTrailingSlash(repoPaths[i])) && (repo === null || repo.length < repoPaths[i].length)) repo = repoPaths[i];
+			if (normFile.startsWith(pathWithTrailingSlash(normPathCase(repoPaths[i]))) && (repo === null || repo.length < repoPaths[i].length)) repo = repoPaths[i];
 		}
 		return repo;
 	}
@@ -303,9 +315,11 @@ export class RepoManager extends Disposable {
 	 * @returns An array of the paths of all known repositories contained in the specified folder.
 	 */
 	private getReposInFolder(path: string) {
-		let pathFolder = pathWithTrailingSlash(path), repoPaths = Object.keys(this.repos), reposInFolder: string[] = [];
+		const normPath = normPathCase(path);
+		let pathFolder = pathWithTrailingSlash(normPath), repoPaths = Object.keys(this.repos), reposInFolder: string[] = [];
 		for (let i = 0; i < repoPaths.length; i++) {
-			if (repoPaths[i] === path || repoPaths[i].startsWith(pathFolder)) reposInFolder.push(repoPaths[i]);
+			const normRepo = normPathCase(repoPaths[i]);
+			if (normRepo === normPath || normRepo.startsWith(pathFolder)) reposInFolder.push(repoPaths[i]);
 		}
 		return reposInFolder;
 	}
@@ -349,7 +363,7 @@ export class RepoManager extends Disposable {
 	 * @returns TRUE => The repository was added, FALSE => The repository is ignored and couldn't be added.
 	 */
 	private async addRepo(repo: string) {
-		if (this.ignoredRepos.includes(repo)) {
+		if (this.isDisposed() || this.ignoredRepos.includes(repo)) {
 			return false;
 		} else {
 			this.repos[repo] = Object.assign({}, DEFAULT_REPO_STATE);
@@ -397,9 +411,11 @@ export class RepoManager extends Disposable {
 	 * @returns TRUE => Path is within a known repository, FALSE => Path isn't within a known repository.
 	 */
 	private isDirectoryWithinRepos(path: string) {
+		const normPath = normPathCase(path);
 		let repoPaths = Object.keys(this.repos);
 		for (let i = 0; i < repoPaths.length; i++) {
-			if (path === repoPaths[i] || path.startsWith(pathWithTrailingSlash(repoPaths[i]))) return true;
+			const normRepo = normPathCase(repoPaths[i]);
+			if (normPath === normRepo || normPath.startsWith(pathWithTrailingSlash(normRepo))) return true;
 		}
 		return false;
 	}
@@ -423,17 +439,18 @@ export class RepoManager extends Disposable {
 	public checkReposExist() {
 		let repoPaths = Object.keys(this.repos), changes = false;
 		return evalPromises(repoPaths, 3, (path) => this.dataSource.repoRoot(path)).then((results) => {
+			if (this.isDisposed()) return;
 			for (let i = 0; i < repoPaths.length; i++) {
 				if (results[i] === null) {
 					this.removeRepo(repoPaths[i]);
 					changes = true;
-				} else if (repoPaths[i] !== results[i]) {
+				} else if (normPathCase(repoPaths[i]) !== normPathCase(results[i]!)) {
 					this.transferRepoState(repoPaths[i], results[i]!);
 					changes = true;
 				}
 			}
 		}).catch(() => { }).then(() => {
-			if (changes) {
+			if (!this.isDisposed() && changes) {
 				this.sendRepos();
 			}
 			return changes;
@@ -447,18 +464,21 @@ export class RepoManager extends Disposable {
 	 */
 	private updateReposWorkspaceFolderIndex(repo: string | null = null) {
 		const workspaceFolderInfo = getWorkspaceFolderInfoForRepoInclusionMapping();
-		const rootsExact = workspaceFolderInfo.rootsExact, rootsFolder = workspaceFolderInfo.rootsFolder, workspaceFolders = workspaceFolderInfo.workspaceFolders;
+		const rootsExact = workspaceFolderInfo.rootsExact.map(normPathCase);
+		const rootsFolder = workspaceFolderInfo.rootsFolder.map(normPathCase);
+		const workspaceFolders = workspaceFolderInfo.workspaceFolders;
 		const repoPaths = repo !== null && this.isKnownRepo(repo) ? [repo] : Object.keys(this.repos);
 		let changes = false, rootIndex: number, workspaceFolderIndex: number | null;
 		for (let i = 0; i < repoPaths.length; i++) {
-			rootIndex = rootsExact.indexOf(repoPaths[i]);
+			const normRepo = normPathCase(repoPaths[i]);
+			rootIndex = rootsExact.indexOf(normRepo);
 			if (rootIndex === -1) {
 				// Find a workspace folder that contains the repository
-				rootIndex = rootsFolder.findIndex((root) => repoPaths[i].startsWith(root));
+				rootIndex = rootsFolder.findIndex((root) => normRepo.startsWith(root));
 			}
 			if (rootIndex === -1) {
 				// Find a workspace folder that is contained within the repository
-				const repoPathFolder = pathWithTrailingSlash(repoPaths[i]);
+				const repoPathFolder = pathWithTrailingSlash(normRepo);
 				rootIndex = rootsExact.findIndex((root) => root.startsWith(repoPathFolder));
 			}
 			workspaceFolderIndex = rootIndex > -1 ? workspaceFolders[rootIndex].index : null;
@@ -504,20 +524,30 @@ export class RepoManager extends Disposable {
 	}
 
 	private writeRepoPins(repo: string) {
-		const state = this.repos[repo];
-		if (state === undefined) {
-			return;
-		}
+		if (!this.isKnownRepo(repo)) return;
 		this.pinsWriteInFlight.set(repo, (this.pinsWriteInFlight.get(repo) ?? 0) + 1);
-		readExternalConfigFile(repo).then((file) => {
-			if (!this.isKnownRepo(repo) || this.repos[repo] !== state) {
+		const prev = this.pinsWriteQueue.get(repo) ?? Promise.resolve();
+		const next = prev.then(async () => {
+			try {
+				if (!this.isKnownRepo(repo)) return;
+				const latestState = this.repos[repo];
+				if (latestState === undefined) return;
+				const file = await readExternalConfigFile(repo);
+				if (!this.isKnownRepo(repo)) return;
+				const currentState = this.repos[repo];
+				const contents: ExternalRepoConfig.File = file !== null ? Object.assign({}, file) : {};
+				contents.pinnedBranches = currentState.pinnedBranches;
+				contents.pinnedCommits = currentState.pinnedCommits;
+				await writeExternalConfigFile(repo, contents).catch(showErrorMessage);
+			} finally {
 				this.releasePinsWriteInFlight(repo);
-				return;
 			}
-			const contents: ExternalRepoConfig.File = file !== null ? Object.assign({}, file) : {};
-			contents.pinnedBranches = state.pinnedBranches;
-			contents.pinnedCommits = state.pinnedCommits;
-			writeExternalConfigFile(repo, contents).catch(showErrorMessage).then(() => this.releasePinsWriteInFlight(repo));
+		});
+		this.pinsWriteQueue.set(repo, next);
+		next.then(() => {
+			if (this.pinsWriteQueue.get(repo) === next) {
+				this.pinsWriteQueue.delete(repo);
+			}
 		});
 	}
 
@@ -550,11 +580,12 @@ export class RepoManager extends Disposable {
 		let rootFolders = vscode.workspace.workspaceFolders, changes = false;
 		if (typeof rootFolders !== 'undefined') {
 			for (let i = 0; i < rootFolders.length; i++) {
+				if (rootFolders[i].uri.scheme !== undefined && rootFolders[i].uri.scheme !== 'file') continue;
 				if (await this.searchDirectoryForRepos(getPathFromUri(rootFolders[i].uri), this.maxDepthOfRepoSearch)) changes = true;
 			}
 		}
 		this.logger.log('Completed searching workspace for new repos');
-		if (changes) this.sendRepos();
+		if (!this.isDisposed() && changes) this.sendRepos();
 		return changes;
 	}
 
@@ -562,30 +593,51 @@ export class RepoManager extends Disposable {
 	 * Search the specified directory for new repositories (and add them).
 	 * @param directory The path of the directory to search.
 	 * @param maxDepth The maximum depth to recursively search.
+	 * @param visited Canonical paths already visited in this traversal (prevents symlink cycles).
 	 * @returns TRUE => At least one repository was added, FALSE => No repositories were added.
 	 */
-	private searchDirectoryForRepos(directory: string, maxDepth: number) {
-		return new Promise<boolean>(resolve => {
-			if (this.isDirectoryWithinRepos(directory)) {
+	private searchDirectoryForRepos(directory: string, maxDepth: number, visited: Set<string> = new Set()): Promise<boolean> {
+		return new Promise<boolean>(async resolve => {
+			if (this.isDisposed() || this.isDirectoryWithinRepos(directory)) {
 				resolve(false);
 				return;
 			}
+			const normDir = normPathCase(directory);
+			if (visited.has(normDir)) {
+				resolve(false);
+				return;
+			}
+			visited.add(normDir);
 
 			this.dataSource.repoRoot(directory).then(async (root) => {
+				if (this.isDisposed()) {
+					resolve(false);
+					return;
+				}
 				if (root !== null) {
 					resolve(await this.addRepo(root));
 				} else if (maxDepth > 0) {
-					fs.readdir(directory, async (err, dirContents) => {
-						if (err) {
+					fs.readdir(directory, { withFileTypes: true }, async (err, entries) => {
+						if (err || this.isDisposed()) {
 							resolve(false);
 						} else {
-							let dirs = [];
-							for (let i = 0; i < dirContents.length; i++) {
-								if (dirContents[i] !== '.git' && await isDirectory(directory + '/' + dirContents[i])) {
-									dirs.push(directory + '/' + dirContents[i]);
+							let dirs: string[] = [];
+							for (let i = 0; i < entries.length; i++) {
+								const entry = entries[i];
+								if (entry.name === '.git') continue;
+								const childPath = directory + '/' + entry.name;
+								if (entry.isDirectory()) {
+									dirs.push(childPath);
+								} else if (entry.isSymbolicLink() && await isDirectory(childPath)) {
+									const rootCanonical = normPathCase(await realpath(directory));
+									visited.add(rootCanonical);
+									const targetCanonical = normPathCase(await realpath(childPath));
+									if (!visited.has(targetCanonical)) {
+										dirs.push(childPath);
+									}
 								}
 							}
-							resolve((await evalPromises(dirs, 2, dir => this.searchDirectoryForRepos(dir, maxDepth - 1))).indexOf(true) > -1);
+							resolve((await evalPromises(dirs, 2, dir => this.searchDirectoryForRepos(dir, maxDepth - 1, visited))).indexOf(true) > -1);
 						}
 					});
 				} else {
@@ -628,9 +680,11 @@ export class RepoManager extends Disposable {
 	 * Start watching each of the folders in the current workspace for changes.
 	 */
 	private startWatchingFolders() {
+		if (this.isDisposed()) return;
 		let rootFolders = vscode.workspace.workspaceFolders;
 		if (typeof rootFolders !== 'undefined') {
 			for (let i = 0; i < rootFolders.length; i++) {
+				if (rootFolders[i].uri.scheme !== undefined && rootFolders[i].uri.scheme !== 'file') continue;
 				this.startWatchingFolder(getPathFromUri(rootFolders[i].uri));
 			}
 		}
@@ -641,6 +695,7 @@ export class RepoManager extends Disposable {
 	 * @param path The path of the directory.
 	 */
 	private startWatchingFolder(path: string) {
+		if (this.isDisposed()) return;
 		// A watcher for this folder may already exist (e.g. the folder was added while the
 		// startup scan that ends in startWatchingFolders was still running): replacing the map
 		// entry would orphan the previous watcher, whose handlers keep firing for the rest of
@@ -650,7 +705,8 @@ export class RepoManager extends Disposable {
 		// folders are not watched at all — repositories are discovered on activation, when a
 		// folder is added (the one-time scan), or via the Add Repository command.
 		if (!getConfig().autoRefresh) return;
-		const watcher = vscode.workspace.createFileSystemWatcher(path + '/**');
+		const watchTarget = typeof vscode.RelativePattern === 'function' ? new vscode.RelativePattern(path, '**') : path + '/**';
+		const watcher = vscode.workspace.createFileSystemWatcher(watchTarget);
 		watcher.onDidCreate(this.onWatcherCreate.bind(this));
 		watcher.onDidChange(this.onWatcherChange.bind(this));
 		watcher.onDidDelete(this.onWatcherDelete.bind(this));
@@ -753,8 +809,12 @@ export class RepoManager extends Disposable {
 				// Skip importing pins while a write is in flight: the watcher event that triggered
 				// this check may be our own write, and importing the file's (older) pins would
 				// silently revert the user's pins in memory before they are written back
-				const pinnedBranches = Array.isArray(file.pinnedBranches) ? file.pinnedBranches : [];
-				const pinnedCommits = Array.isArray(file.pinnedCommits) ? file.pinnedCommits : [];
+				const pinnedBranches = Array.isArray(file.pinnedBranches) && file.pinnedBranches.every((b) => typeof b === 'string')
+					? file.pinnedBranches
+					: state.pinnedBranches;
+				const pinnedCommits = Array.isArray(file.pinnedCommits) && file.pinnedCommits.every(isValidPinnedCommit)
+					? file.pinnedCommits
+					: state.pinnedCommits;
 				if (!pinsEqual(state, { pinnedBranches, pinnedCommits })) {
 					state.pinnedBranches = pinnedBranches;
 					state.pinnedCommits = pinnedCommits;
@@ -795,7 +855,7 @@ export class RepoManager extends Disposable {
 	 * activation and when a repository is added. A watcher that already exists is kept.
 	 */
 	private startWatchingConfigFiles() {
-		if (this.configWatcher !== null || !getConfig().autoRefresh) return;
+		if (this.isDisposed() || this.configWatcher !== null || !getConfig().autoRefresh) return;
 		this.configWatcher = vscode.workspace.createFileSystemWatcher('**/.vscode/git-graph-rs.json');
 		this.configWatcher.onDidCreate(this.onConfigWatcherCreateOrChange.bind(this));
 		this.configWatcher.onDidChange(this.onConfigWatcherCreateOrChange.bind(this));
@@ -829,6 +889,9 @@ export class RepoManager extends Disposable {
 	 * @returns The ErrorInfo produced when performing this action.
 	 */
 	public exportRepoConfig(repo: string): Promise<ErrorInfo> {
+		if (!this.isKnownRepo(repo)) {
+			return Promise.resolve('Repository is not known.');
+		}
 		const file = generateExternalConfigFile(this.repos[repo]);
 		return writeExternalConfigFile(repo, file).then((message) => {
 			showInformationMessage(message);
@@ -845,8 +908,21 @@ export class RepoManager extends Disposable {
  * Gets the current workspace folders, and generates information required to identify whether a repository is within any of the workspace folders.
  * @returns The Workspace Folder Information.
  */
+function normPathCase(p: string): string {
+	return process.platform === 'win32' ? p.toLowerCase() : p;
+}
+
+function isValidPinnedCommit(commit: unknown): commit is PinnedCommit {
+	if (typeof commit !== 'object' || commit === null) return false;
+	const c = commit as PinnedCommit;
+	return typeof c.hash === 'string' && typeof c.summary === 'string'
+		&& (typeof c.author === 'undefined' || typeof c.author === 'string')
+		&& (typeof c.email === 'undefined' || typeof c.email === 'string')
+		&& (typeof c.date === 'undefined' || typeof c.date === 'number');
+}
+
 function getWorkspaceFolderInfoForRepoInclusionMapping() {
-	let rootsExact = [], rootsFolder = [], workspaceFolders = vscode.workspace.workspaceFolders || [], path;
+	let rootsExact = [], rootsFolder = [], workspaceFolders = (vscode.workspace.workspaceFolders || []).filter((f) => f.uri.scheme === undefined || f.uri.scheme === 'file'), path;
 	for (let i = 0; i < workspaceFolders.length; i++) {
 		path = getPathFromUri(workspaceFolders[i].uri);
 		rootsExact.push(path);
@@ -954,7 +1030,7 @@ function readExternalConfigFile(repo: string) {
 			} else {
 				try {
 					const contents = JSON.parse(data.toString());
-					resolve(typeof contents === 'object' ? contents : null);
+					resolve(contents !== null && typeof contents === 'object' && !Array.isArray(contents) ? contents : null);
 				} catch (_) {
 					resolve(null);
 				}
@@ -972,15 +1048,24 @@ function readExternalConfigFile(repo: string) {
 function writeExternalConfigFile(repo: string, file: ExternalRepoConfig.File) {
 	return new Promise<string>((resolve, reject) => {
 		const vscodePath = path.join(repo, '.vscode');
-		fs.mkdir(vscodePath, (err) => {
+		fs.mkdir(vscodePath, { recursive: true }, (err) => {
 			if (!err || err.code === 'EEXIST') {
 				const configPath = path.join(vscodePath, 'git-graph-rs.json');
-				fs.writeFile(configPath, JSON.stringify(file, null, 4), (err) => {
-					if (err) {
+				const tmpPath = path.join(vscodePath, `.git-graph-rs.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`);
+				fs.writeFile(tmpPath, JSON.stringify(file, null, 4), (writeErr) => {
+					if (writeErr) {
+						fs.unlink(tmpPath, () => { });
 						reject(t('writeRepoConfigFailed', getPathFromStr(configPath)));
-					} else {
-						resolve(t('repoConfigExported', getPathFromStr(configPath)));
+						return;
 					}
+					fs.rename(tmpPath, configPath, (renameErr) => {
+						if (renameErr) {
+							fs.unlink(tmpPath, () => { });
+							reject(t('writeRepoConfigFailed', getPathFromStr(configPath)));
+						} else {
+							resolve(t('repoConfigExported', getPathFromStr(configPath)));
+						}
+					});
 				});
 			} else {
 				reject(t('checkVscodeDirFailed', getPathFromStr(vscodePath)));

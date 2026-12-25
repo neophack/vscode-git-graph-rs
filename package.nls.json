@@ -47,6 +47,8 @@
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.merge.title": "Merge into current branch...",
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.rebase.title": "Rebase current branch on this Commit...",
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.reset.title": "Reset current branch to this Commit...",
+	"config.git-graph-rs.contextMenuActionsVisibility.commit.undo.title": "Undo Commit",
+	"config.git-graph-rs.contextMenuActionsVisibility.commit.editMessage.title": "Edit Commit Message...",
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.fixup.title": "Create Fixup Commit",
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.squash.title": "Create Squash Commit",
 	"config.git-graph-rs.contextMenuActionsVisibility.commit.copyHash.title": "Copy Commit Hash to Clipboard",

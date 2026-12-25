@@ -1,7 +1,10 @@
 import * as crypto from 'crypto';
+import * as dns from 'dns';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as https from 'https';
+import * as net from 'net';
+import * as path from 'path';
 import { URL } from 'url';
 import { getConfig } from './config';
 import { DataSource } from './dataSource';
@@ -9,6 +12,11 @@ import { ExtensionState } from './extensionState';
 import { Logger } from './logger';
 import { Disposable, toDisposable } from './utils/disposable';
 import { EventEmitter } from './utils/event';
+
+const hasOwn = Object.prototype.hasOwnProperty;
+const AVATAR_CACHE_MAX_ENTRIES = 500;
+const AVATAR_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB
+const AVATAR_MAX_REDIRECTS = 3;
 
 /**
  * How long after its last refresh an avatar is expired at startup. An avatar's timestamp is
@@ -29,8 +37,9 @@ export class AvatarManager extends Disposable {
 
 	private avatars: AvatarCache;
 	private queue: AvatarRequestQueue;
-	private remoteSourceCache: { [repo: string]: RemoteSource } = {};
+	private remoteSourceCache: { [repo: string]: RemoteSource } = Object.create(null);
 	private interval: NodeJS.Timeout | null = null;
+	private inFlightDownloads = 0;
 
 	private githubTimeout: number = 0;
 	private gitLabTimeout: number = 0;
@@ -48,7 +57,7 @@ export class AvatarManager extends Disposable {
 		this.logger = logger;
 		this.avatarStorageFolder = this.extensionState.getAvatarStoragePath();
 		this.avatarEventEmitter = new EventEmitter<AvatarEvent>();
-		this.avatars = this.extensionState.getAvatarCache();
+		this.avatars = Object.assign(Object.create(null), this.extensionState.getAvatarCache());
 		this.queue = new AvatarRequestQueue(() => {
 			if (this.interval !== null) return;
 			this.interval = setInterval(() => {
@@ -76,7 +85,7 @@ export class AvatarManager extends Disposable {
 		if (this.interval !== null) {
 			clearInterval(this.interval);
 			this.interval = null;
-			this.remoteSourceCache = {};
+			this.remoteSourceCache = Object.create(null);
 		}
 	}
 
@@ -88,7 +97,7 @@ export class AvatarManager extends Disposable {
 	 * @param commits The commits that reference the avatar.
 	 */
 	public fetchAvatarImage(email: string, repo: string, remote: string | null, commits: string[]) {
-		if (typeof this.avatars[email] !== 'undefined') {
+		if (hasOwn.call(this.avatars, email)) {
 			// Avatar exists in the cache
 			let t = (new Date()).getTime();
 			if (this.avatars[email].timestamp < t - 1209600000 || (this.avatars[email].identicon && this.avatars[email].timestamp < t - 345600000)) {
@@ -114,16 +123,22 @@ export class AvatarManager extends Disposable {
 	 */
 	public getAvatarImage(email: string) {
 		return new Promise<string | null>((resolve) => {
-			if (typeof this.avatars[email] !== 'undefined' && this.avatars[email].image !== null) {
+			if (hasOwn.call(this.avatars, email) && typeof this.avatars[email].image === 'string' && path.basename(this.avatars[email].image) === this.avatars[email].image) {
 				// The image path is captured before the callback: expireOldAvatars or a failed
 				// re-fetch can replace the cache entry while the read is in flight, and reading
 				// the (then-different) extension back would mislabel the data URI's mime type.
 				const image = this.avatars[email].image;
 				fs.readFile(this.avatarStorageFolder + '/' + image, (err, data) => {
+					if (err || !data) {
+						resolve(null);
+						return;
+					}
+					const dot = image.lastIndexOf('.');
+					const ext = dot >= 0 ? image.substring(dot + 1).toLowerCase() : '';
 					// An .svg file is image/svg+xml — the bare "image/svg" the extension split
 					// produced is not a valid mime type and the webview would refuse to render it.
-					const mime = image.split('.')[1] === 'svg' ? 'svg+xml' : image.split('.')[1];
-					resolve(err ? null : 'data:image/' + mime + ';base64,' + data.toString('base64'));
+					const mime = ext === 'svg' ? 'svg+xml' : ext;
+					resolve(mime === '' ? null : 'data:image/' + mime + ';base64,' + data.toString('base64'));
 				});
 			} else {
 				resolve(null);
@@ -178,7 +193,9 @@ export class AvatarManager extends Disposable {
 	 * @param avatar The avatar whose image file should be deleted.
 	 */
 	private deleteAvatarImage(avatar: Avatar) {
-		if (avatar.image) fs.unlink(this.avatarStorageFolder + '/' + avatar.image, () => { });
+		if (avatar.image && path.basename(avatar.image) === avatar.image) {
+			fs.unlink(this.avatarStorageFolder + '/' + avatar.image, () => { });
+		}
 	}
 
 	/**
@@ -186,10 +203,9 @@ export class AvatarManager extends Disposable {
 	 * Such files are orphaned by failed downloads and by cache entries removed in earlier sessions.
 	 */
 	private deleteOrphanAvatarImages() {
-		// Safe to run at activation only: avatar downloads are queued by view loads, and no view
-		// has requested anything before activation finishes
+		if (this.inFlightDownloads > 0 || this.queue.hasItems()) return;
 		fs.readdir(this.avatarStorageFolder, (err, files) => {
-			if (err) return;
+			if (err || this.inFlightDownloads > 0) return;
 			const referenced = new Set<string>();
 			for (const email of Object.keys(this.avatars)) {
 				if (this.avatars[email].image) referenced.add(this.avatars[email].image);
@@ -205,7 +221,7 @@ export class AvatarManager extends Disposable {
 	 * @returns A Thenable resolving to the ErrorInfo that resulted from executing this method.
 	 */
 	public clearCache() {
-		this.avatars = {};
+		this.avatars = Object.create(null);
 		return this.extensionState.clearAvatarCache();
 	}
 
@@ -240,7 +256,7 @@ export class AvatarManager extends Disposable {
 	 * @returns The remote source.
 	 */
 	private async getRemoteSource(avatarRequest: AvatarRequestItem) {
-		if (typeof this.remoteSourceCache[avatarRequest.repo] === 'object') {
+		if (hasOwn.call(this.remoteSourceCache, avatarRequest.repo)) {
 			// If the repo exists in the cache of remote sources
 			return this.remoteSourceCache[avatarRequest.repo];
 		} else {
@@ -282,9 +298,13 @@ export class AvatarManager extends Disposable {
 
 		this.logger.log('Requesting Avatar for ' + maskEmail(avatarRequest.email) + ' from GitHub');
 
+		if (avatarRequest.commits.length === 0) {
+			this.fetchFromGravatar(avatarRequest);
+			return;
+		}
 		const commitIndex = avatarRequest.commits.length < 5
-			? avatarRequest.commits.length - 1 - avatarRequest.attempts
-			: Math.round((4 - avatarRequest.attempts) * 0.25 * (avatarRequest.commits.length - 1));
+			? Math.max(0, avatarRequest.commits.length - 1 - avatarRequest.attempts)
+			: Math.round((4 - Math.min(4, avatarRequest.attempts)) * 0.25 * (avatarRequest.commits.length - 1));
 
 		let triggeredOnError = false;
 		const onError = () => {
@@ -297,12 +317,21 @@ export class AvatarManager extends Disposable {
 		};
 
 		https.get({
-			hostname: 'api.github.com', path: '/repos/' + owner + '/' + repo + '/commits/' + avatarRequest.commits[commitIndex],
+			hostname: 'api.github.com',
+			path: '/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/commits/' + encodeURIComponent(avatarRequest.commits[commitIndex]),
 			headers: { 'User-Agent': 'git-graph-rs' },
 			agent: false, timeout: 15000
 		}, (res) => {
 			let respBody = '';
-			res.on('data', (chunk: Buffer) => { respBody += chunk; });
+			let respBytes = 0;
+			res.on('data', (chunk: Buffer) => {
+				respBytes += chunk.length;
+				if (respBytes > AVATAR_MAX_BYTES) {
+					res.destroy(new Error('avatar metadata too large'));
+					return;
+				}
+				respBody += chunk;
+			});
 			res.on('end', async () => {
 				if (res.headers['x-ratelimit-remaining'] === '0') {
 					// If the GitHub Api rate limit was reached, store the github timeout to prevent subsequent requests
@@ -322,20 +351,29 @@ export class AvatarManager extends Disposable {
 						this.logger.log('GitHub API returned a malformed response for ' + maskEmail(avatarRequest.email));
 						commit = null;
 					}
-					if (commit && commit.author && commit.author.avatar_url) { // Avatar url found
-						let img = await this.downloadAvatarImage(avatarRequest.email, commit.author.avatar_url + '&size=162');
-						if (img !== null) {
-							this.saveAvatar(avatarRequest.email, img, false);
-						} else {
-							this.logger.log('Failed to download avatar from GitHub for ' + maskEmail(avatarRequest.email));
+					if (commit && commit.author && typeof commit.author.avatar_url === 'string') { // Avatar url found
+						let avatarUrlStr = commit.author.avatar_url;
+						try {
+							const parsedAvatarUrl = new URL(avatarUrlStr);
+							parsedAvatarUrl.searchParams.set('size', '162');
+							avatarUrlStr = parsedAvatarUrl.toString();
+						} catch (_) {
+							avatarUrlStr = '';
 						}
-						return;
+						if (avatarUrlStr !== '') {
+							const img = await this.downloadAvatarImage(avatarRequest.email, avatarUrlStr);
+							if (img !== null) {
+								this.saveAvatar(avatarRequest.email, img, false);
+							} else {
+								this.logger.log('Failed to download avatar from GitHub for ' + maskEmail(avatarRequest.email));
+							}
+							return;
+						}
 					}
-				} else if (res.statusCode === 403) {
+				} else if (res.statusCode === 403 || res.statusCode === 429) {
 					// Rate limited (or forbidden): wait for the announced reset, or at least a
-					// bounded 10-minute backoff — a 403 whose headers carry no reset time (e.g. a
-					// private repository) would otherwise re-queue on the stale, already-expired
-					// timeout and spin on the same response forever.
+					// bounded 10-minute backoff — a 403/429 whose headers carry no reset time
+					// would otherwise re-queue on the stale, already-expired timeout and spin.
 					this.githubTimeout = Math.max(Number.isFinite(this.githubTimeout) ? this.githubTimeout : 0, t + 600000);
 					if (/^\d+$/.test(<string>res.headers['x-ratelimit-reset'] ?? '')) {
 						this.githubTimeout = Math.max(this.githubTimeout, parseInt(<string>res.headers['x-ratelimit-reset']) * 1000);
@@ -397,12 +435,20 @@ export class AvatarManager extends Disposable {
 		}
 
 		https.get({
-			hostname: 'gitlab.com', path: '/api/v4/users?search=' + encodeURIComponent(avatarRequest.email),
+			hostname: 'gitlab.com', path: '/api/v4/avatar?email=' + encodeURIComponent(avatarRequest.email) + '&size=162',
 			headers: headers,
 			agent: false, timeout: 15000
 		}, (res) => {
 			let respBody = '';
-			res.on('data', (chunk: Buffer) => { respBody += chunk; });
+			let respBytes = 0;
+			res.on('data', (chunk: Buffer) => {
+				respBytes += chunk.length;
+				if (respBytes > AVATAR_MAX_BYTES) {
+					res.destroy(new Error('avatar metadata too large'));
+					return;
+				}
+				respBody += chunk;
+			});
 			res.on('end', async () => {
 				if (res.headers['ratelimit-remaining'] === '0') {
 					// If the GitLab Api rate limit was reached, store the gitlab timeout to prevent subsequent requests
@@ -415,15 +461,15 @@ export class AvatarManager extends Disposable {
 				}
 
 				if (res.statusCode === 200) { // Success
-					let users: any;
+					let result: any;
 					try {
-						users = JSON.parse(respBody);
+						result = JSON.parse(respBody);
 					} catch (error) {
 						this.logger.log('GitLab API returned a malformed response for ' + maskEmail(avatarRequest.email));
-						users = [];
+						result = null;
 					}
-					if (Array.isArray(users) && users.length > 0 && users[0].avatar_url) { // Avatar url found
-						let img = await this.downloadAvatarImage(avatarRequest.email, users[0].avatar_url);
+					if (result && typeof result.avatar_url === 'string') { // Avatar url found
+						const img = await this.downloadAvatarImage(avatarRequest.email, result.avatar_url);
 						if (img !== null) {
 							this.saveAvatar(avatarRequest.email, img, false);
 						} else {
@@ -431,10 +477,9 @@ export class AvatarManager extends Disposable {
 						}
 						return;
 					}
-				} else if (res.statusCode === 429) {
-					// Rate limited: wait for the announced reset, or at least a bounded 10-minute
-					// backoff — re-queueing on the stale, already-expired timeout would spin on
-					// the same 429 forever.
+				} else if (res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 429) {
+					// Rate limited or auth failure: wait for the announced reset, or at least a
+					// bounded 10-minute backoff.
 					this.gitLabTimeout = Math.max(Number.isFinite(this.gitLabTimeout) ? this.gitLabTimeout : 0, t + 600000);
 					if (/^\d+$/.test(<string>res.headers['ratelimit-reset'] ?? '')) {
 						this.gitLabTimeout = Math.max(this.gitLabTimeout, parseInt(<string>res.headers['ratelimit-reset']) * 1000);
@@ -485,10 +530,21 @@ export class AvatarManager extends Disposable {
 	 * @param imageUrl The URL the avatar can be downloaded from.
 	 * @returns A promise that resolves to the image name of the avatar on disk, or NULL if downloading failed.
 	 */
-	private downloadAvatarImage(email: string, imageUrl: string) {
+	private downloadAvatarImage(email: string, imageUrl: string, redirectsRemaining: number = AVATAR_MAX_REDIRECTS): Promise<string | null> {
+		this.inFlightDownloads++;
 		return (new Promise<string | null>((resolve) => {
+			let imgUrl: URL;
+			try {
+				imgUrl = new URL(imageUrl);
+			} catch (_) {
+				resolve(null);
+				return;
+			}
+			if (imgUrl.protocol !== 'https:') {
+				resolve(null);
+				return;
+			}
 			const hash = crypto.createHash('md5').update(email).digest('hex');
-			const imgUrl = new URL(imageUrl);
 
 			let completed = false;
 			const complete = (fileName: string | null = null) => {
@@ -498,42 +554,108 @@ export class AvatarManager extends Disposable {
 				}
 			};
 
-			https.get({
-				hostname: imgUrl.hostname, path: imgUrl.pathname + imgUrl.search,
-				headers: { 'User-Agent': 'git-graph-rs' },
-				agent: false, timeout: 15000
-			}, (res) => {
-				let imageBufferArray: Buffer[] = [];
-				res.on('data', (chunk: Buffer) => { imageBufferArray.push(chunk); });
-				res.on('end', () => {
-					if (res.statusCode === 200) { // If success response, save the image to the avatar folder
-						const contentType = res.headers['content-type'];
-						// Only accept recognised image content types, so that the file extension is a
-						// known image format. Parameters after the type (`image/png; charset=binary`)
-						// are stripped first, or they would end up inside the format and fail the
-						// whitelist below.
-						let format = typeof contentType === 'string' ? contentType.split(';')[0].trim().split('/')[1] : undefined;
-						if (format !== undefined && ['jpeg', 'jpg', 'png', 'gif', 'webp', 'x-ms-bmp', 'svg+xml'].indexOf(format) > -1) {
-							format = format === 'svg+xml' ? 'svg' : (format === 'x-ms-bmp' ? 'bmp' : format);
-							fs.writeFile(this.avatarStorageFolder + '/' + hash + '.' + format, Buffer.concat(imageBufferArray), err => {
-								complete(err ? null : hash + '.' + format);
-							});
-						} else {
-							this.logger.log('Avatar from ' + imgUrl.hostname + ' had an unsupported content type "' + contentType + '" for ' + maskEmail(email));
+			const lookupHost = imgUrl.hostname.replace(/^\[|\]$/g, '');
+			if (isPrivateHostnameOrIp(lookupHost)) {
+				complete();
+				return;
+			}
+
+			const checkHost = net.isIP(lookupHost) !== 0
+				? Promise.resolve(!isPrivateIp(lookupHost))
+				: new Promise<boolean>((res) => {
+					dns.lookup(lookupHost, { all: true }, (err, addresses) => {
+						if (err || !addresses || addresses.length === 0) res(false);
+						else res(addresses.every((addr) => !isPrivateIp(addr.address)));
+					});
+				});
+
+			checkHost.then((allowed) => {
+				if (!allowed) {
+					complete();
+					return;
+				}
+				const req = https.get({
+					hostname: lookupHost,
+					port: imgUrl.port ? parseInt(imgUrl.port, 10) : 443,
+					path: imgUrl.pathname + imgUrl.search,
+					headers: { 'User-Agent': 'git-graph-rs' },
+					agent: false, timeout: 15000
+				}, (res) => {
+					if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && typeof res.headers.location === 'string') {
+						res.resume();
+						if (redirectsRemaining <= 0) {
 							complete();
+							return;
 						}
-					} else {
-						complete();
+						let nextUrl: string;
+						try {
+							nextUrl = new URL(res.headers.location, imgUrl.href).toString();
+						} catch (_) {
+							complete();
+							return;
+						}
+						this.downloadAvatarImage(email, nextUrl, redirectsRemaining - 1).then(complete, () => complete());
+						return;
 					}
-				});
-				res.on('error', () => complete());
-			}).on('error', () => complete())
-				// The timeout option only emits an event — without a listener the request is never
-				// torn down, and a stalled connection would hold this avatar's queue slot forever
-				.on('timeout', function (this: http.ClientRequest) {
-					this.destroy(new Error('avatar request timed out'));
-				});
-		})).catch(() => null);
+					const contentType = res.headers['content-type'];
+					if (res.statusCode !== 200) {
+						res.resume();
+						complete();
+						return;
+					}
+					const mimeParts = typeof contentType === 'string' ? contentType.split(';')[0].trim().toLowerCase().split('/') : [];
+					let format = mimeParts.length === 2 && mimeParts[0] === 'image' ? mimeParts[1] : undefined;
+					if (format === undefined || ['jpeg', 'jpg', 'png', 'gif', 'webp', 'x-ms-bmp', 'svg+xml'].indexOf(format) === -1) {
+						res.resume();
+						this.logger.log('Avatar from ' + imgUrl.hostname + ' had an unsupported content type "' + contentType + '" for ' + maskEmail(email));
+						complete();
+						return;
+					}
+					format = format === 'svg+xml' ? 'svg' : (format === 'x-ms-bmp' ? 'bmp' : format);
+
+					const imageBufferArray: Buffer[] = [];
+					let totalBytes = 0;
+					let aborted = false;
+					res.on('data', (chunk: Buffer) => {
+						totalBytes += chunk.length;
+						if (totalBytes > AVATAR_MAX_BYTES) {
+							aborted = true;
+							req.destroy(new Error('avatar image too large'));
+							complete();
+							return;
+						}
+						imageBufferArray.push(chunk);
+					});
+					res.on('end', () => {
+						if (aborted) return;
+						const fileName = hash + '.' + format;
+						const targetPath = path.join(this.avatarStorageFolder, fileName);
+						const tempPath = targetPath + '.' + process.pid + '.' + Date.now() + '.tmp';
+						fs.writeFile(tempPath, Buffer.concat(imageBufferArray), (writeErr) => {
+							if (writeErr) {
+								fs.unlink(tempPath, () => { });
+								complete();
+								return;
+							}
+							fs.rename(tempPath, targetPath, (renameErr) => {
+								if (renameErr) {
+									fs.unlink(tempPath, () => { });
+									complete();
+								} else {
+									complete(fileName);
+								}
+							});
+						});
+					});
+					res.on('error', () => complete());
+				}).on('error', () => complete())
+					.on('timeout', function (this: http.ClientRequest) {
+						this.destroy(new Error('avatar request timed out'));
+					});
+			}, () => complete());
+		})).catch(() => null).finally(() => {
+			this.inFlightDownloads--;
+		});
 	}
 
 	/**
@@ -568,16 +690,21 @@ export class AvatarManager extends Disposable {
 	 * @param identicon Whether this avatar is an identicon.
 	 */
 	private saveAvatar(email: string, image: string, identicon: boolean) {
-		if (typeof this.avatars[email] !== 'undefined') {
+		if (hasOwn.call(this.avatars, email)) {
+			const previousImage = this.avatars[email].image;
 			if (!identicon || this.avatars[email].identicon) {
 				this.avatars[email].image = image;
 				this.avatars[email].identicon = identicon;
+				if (previousImage && previousImage !== image && path.basename(previousImage) === previousImage) {
+					fs.unlink(this.avatarStorageFolder + '/' + previousImage, () => { });
+				}
 			}
 			this.avatars[email].timestamp = (new Date()).getTime();
 		} else {
 			this.avatars[email] = { image: image, timestamp: (new Date()).getTime(), identicon: identicon };
 		}
 		this.extensionState.saveAvatar(email, this.avatars[email]);
+		this.trimAvatarCache();
 		this.logger.log('Saved Avatar for ' + maskEmail(email));
 		this.emitAvatar(email).then(
 			(sent) => this.logger.log(sent
@@ -586,6 +713,18 @@ export class AvatarManager extends Disposable {
 			),
 			() => this.logger.log('Failed to Send Avatar for ' + maskEmail(email) + ' to the Git Graph View')
 		);
+	}
+
+	private trimAvatarCache() {
+		const keys = Object.keys(this.avatars);
+		if (keys.length <= AVATAR_CACHE_MAX_ENTRIES) return;
+		keys.sort((a, b) => this.avatars[a].timestamp - this.avatars[b].timestamp);
+		const evict = keys.slice(0, keys.length - AVATAR_CACHE_MAX_ENTRIES);
+		for (const email of evict) {
+			this.deleteAvatarImage(this.avatars[email]);
+			delete this.avatars[email];
+		}
+		this.extensionState.removeAvatarsFromCache(evict);
 	}
 }
 
@@ -688,7 +827,29 @@ class AvatarRequestQueue {
  * @returns The masked email address.
  */
 function maskEmail(email: string) {
-	return email.substring(0, email.indexOf('@')) + '@*****';
+	const at = email.indexOf('@');
+	return (at >= 0 ? email.substring(0, at) : '') + '@*****';
+}
+
+function isPrivateHostnameOrIp(hostname: string): boolean {
+	const lower = hostname.toLowerCase();
+	if (lower === 'localhost' || lower.endsWith('.localhost') || lower.endsWith('.local')) return true;
+	return net.isIP(lower) !== 0 && isPrivateIp(lower);
+}
+
+function isPrivateIp(address: string): boolean {
+	const normalized = address.toLowerCase().startsWith('::ffff:') ? address.substring(7) : address.toLowerCase();
+	if (net.isIPv4(normalized)) {
+		const parts = normalized.split('.').map((n) => parseInt(n, 10));
+		return parts[0] === 0 || parts[0] === 10 || parts[0] === 127
+			|| (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127)
+			|| (parts[0] === 169 && parts[1] === 254)
+			|| (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31)
+			|| (parts[0] === 192 && parts[1] === 168);
+	}
+	return normalized === '::1' || normalized === '::'
+		|| normalized.startsWith('fc') || normalized.startsWith('fd')
+		|| normalized.startsWith('fe80:');
 }
 
 export interface Avatar {

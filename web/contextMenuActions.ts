@@ -1532,7 +1532,10 @@ function getViewIssueAction(view: GitGraphView, refName: string, visible: boolea
 
 	let issueLinking: IssueLinking | null, match: RegExpExecArray | null;
 
-	if (visible && (issueLinking = parseIssueLinkingConfig(view.gitRepos[view.currentRepo].issueLinkingConfig)) !== null) {
+	const repoIssueLinkingConfig = view.gitRepos[view.currentRepo].issueLinkingConfig;
+	const effectiveIssueLinkingConfig = repoIssueLinkingConfig !== null ? repoIssueLinkingConfig : globalState.issueLinkingConfig;
+
+	if (visible && (issueLinking = parseIssueLinkingConfig(effectiveIssueLinkingConfig)) !== null) {
 
 		issueLinking.regexp.lastIndex = 0;
 
@@ -1540,9 +1543,12 @@ function getViewIssueAction(view: GitGraphView, refName: string, visible: boolea
 
 			if (match[0].length === 0) break;
 
+			const url = generateIssueLinkFromMatch(match, issueLinking);
+			if (!isSafeHttpUrl(url)) continue;
+
 			issueLinks.push({
 
-				url: generateIssueLinkFromMatch(match, issueLinking),
+				url: url,
 
 				displayText: match[0]
 

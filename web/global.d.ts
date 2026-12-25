@@ -72,7 +72,7 @@ declare global {
 		 */
 		fileListRows: FileListRow[] | null;
 		/** The row range of list mode currently in the DOM, so a scroll only rebuilds on change. */
-		fileListWindow: { start: number, end: number } | null;
+		fileListWindow: { start: number, end: number, filterQuery: string } | null;
 		scrollTop: {
 			summary: number,
 			fileView: number
@@ -95,8 +95,12 @@ declare global {
 		byPath: Map<string, number> | null;
 		/** True while a background batch is in flight. */
 		chunkInFlight: boolean;
+		/** The first path of the in-flight background batch, so scroll-triggered replies do not clear it. */
+		chunkFirstPath: string | null;
 		/** The debounce timer of a scroll-triggered viewport request. */
 		scrollTimer: number;
+		/** The delayed timer kicking off the first background line-counts batch. */
+		chunkTimer: number;
 	}
 
 	interface WebViewState {

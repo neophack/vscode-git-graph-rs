@@ -276,17 +276,20 @@ describe('Logger', () => {
 		logger.log('hello');
 		logger.logCmd('git', ['log', '--format=%H', 'a b', 'say "hi"', ''], 12);
 		logger.logCmd('git', ['status']);
+		logger.logCmd('git', ['clone', 'https://alice:s3cret@example.com/repo.git']);
 		logger.logError('bad');
-		assert.equal(channel.lines.length, 4);
+		assert.equal(channel.lines.length, 5);
 		assert.match(channel.lines[0], /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\] hello$/);
 		assert.ok(channel.lines[1].endsWith('] > git log --format=... "a b" "say \\"hi\\"" "" (12 ms)'), channel.lines[1]);
 		assert.ok(channel.lines[2].endsWith('] > git status'));
-		assert.ok(channel.lines[3].endsWith('] ERROR: bad'));
+		assert.ok(!channel.lines[3].includes('s3cret'), channel.lines[3]);
+		assert.ok(channel.lines[3].includes('***'), channel.lines[3]);
+		assert.ok(channel.lines[4].endsWith('] ERROR: bad'));
 		assert.equal(fs.readFileSync(logFile, 'utf8'), channel.lines.join('\n') + '\n');
 
 		logger.setEnabled(false);
 		logger.log('not recorded');
-		assert.equal(channel.lines.length, 4);
+		assert.equal(channel.lines.length, 5);
 		assert.equal(logger.getLogFile(), null);
 
 		// Re-enabling starts a fresh file
@@ -346,6 +349,33 @@ describe('DiffDocProvider', () => {
 		provider.dispose();
 	});
 
+	it('avoids cache collisions when given plain JSON-deserialized URI objects (e.g. GGS host)', async () => {
+		let fetches = 0;
+		const dataSource = { getCommitFile: async (repo, commit, filePath) => { fetches++; return `${repo}@${commit}:${filePath}`; } };
+		const provider = new DiffDocProvider(dataSource);
+		const uri1 = encodeDiffDocUri('/r', 'dir/f.txt', 'abc', 'M', 0);
+		const uri2 = encodeDiffDocUri('/r', 'dir/f.txt', 'def', 'M', 1);
+		const plain1 = JSON.parse(JSON.stringify(uri1));
+		const plain2 = JSON.parse(JSON.stringify(uri2));
+		assert.equal(plain1.toString(), '[object Object]');
+		assert.equal(plain2.toString(), '[object Object]');
+
+		assert.equal(await provider.provideTextDocumentContent(plain1), '/r@abc:dir/f.txt');
+		assert.equal(await provider.provideTextDocumentContent(plain2), '/r@def:dir/f.txt');
+		assert.equal(fetches, 2);
+
+		// Re-fetching plain1 hits the cache
+		assert.equal(await provider.provideTextDocumentContent(plain1), '/r@abc:dir/f.txt');
+		assert.equal(fetches, 2);
+
+		// Closing via a real vscode.Uri evicts the entry cached via the plain object
+		vscode.emitters.onDidCloseTextDocument.fire({ uri: uri1 });
+		assert.equal(await provider.provideTextDocumentContent(plain1), '/r@abc:dir/f.txt');
+		assert.equal(fetches, 3);
+
+		provider.dispose();
+	});
+
 	it('returns empty content for a side that does not exist, and the DataSource error otherwise', async () => {
 		const provider = new DiffDocProvider({ getCommitFile: async () => { throw 'no such object'; } });
 		const missing = encodeDiffDocUri('/r', 'f.txt', 'abc', 'A', 0);
@@ -364,6 +394,19 @@ describe('DiffDocProvider', () => {
 		assert.equal(encodeDiffDocUri('/r', 'f.txt', '*', 'M', 1).scheme, 'file');
 		assert.equal(encodeDiffDocUri('/r', 'f.txt', '*', 'D', 1).scheme, 'git-graph-rs');
 		assert.throws(() => decodeDiffDocUri(vscode.Uri.file('/x').with({ query: '%%%' })), new RegExp(t('malformedDiffDocUri').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+		// base64url round-trip (no '+', '/', '=' in encoded query)
+		const payloadUri = encodeDiffDocUri('/repo+a/b?c', 'dir/file~1.txt', '0123456789abcdef', 'M', 1);
+		assert.ok(!/[+/=]/.test(payloadUri.query), `expected base64url query, got: ${payloadUri.query}`);
+		assert.deepEqual(decodeDiffDocUri(payloadUri), { filePath: 'dir/file~1.txt', commit: '0123456789abcdef', repo: '/repo+a/b?c', exists: true });
+
+		// Legacy standard base64 query still decodes
+		const legacyQuery = Buffer.from(JSON.stringify({ filePath: 'a.txt', commit: 'abc123', repo: '/r', exists: true }), 'utf8').toString('base64');
+		assert.deepEqual(decodeDiffDocUri(vscode.Uri.file('/x').with({ scheme: 'git-graph-rs', query: legacyQuery })), { filePath: 'a.txt', commit: 'abc123', repo: '/r', exists: true });
+
+		// Wrong field types are rejected
+		const badFields = Buffer.from(JSON.stringify({ filePath: 123, commit: 'abc', repo: '/r', exists: true }), 'utf8').toString('base64url');
+		assert.throws(() => decodeDiffDocUri(vscode.Uri.file('/x').with({ scheme: 'git-graph-rs', query: badFields })), new RegExp(t('malformedDiffDocUri').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 	});
 });
 
@@ -518,15 +561,17 @@ describe('askpass bridge', () => {
 		assert.match(failed.stderr, /Bad status code: 500/);
 	});
 
-	it('the server rejects malformed requests', async () => {
+	it('the server rejects unauthorized and malformed requests', async () => {
 		const http = await import('node:http');
-		const post = (body) => new Promise((resolve, reject) => {
-			const req = http.request({ socketPath: manager.getEnv().VSCODE_GIT_GRAPH_ASKPASS_HANDLE, path: '/', method: 'POST' }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+		const post = (body, headers = {}) => new Promise((resolve, reject) => {
+			const req = http.request({ socketPath: manager.getEnv().VSCODE_GIT_GRAPH_ASKPASS_HANDLE, path: '/', method: 'POST', headers }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
 			req.on('error', reject);
 			req.end(body);
 		});
-		assert.equal(await post('not json'), 400);
-		assert.equal(await post(JSON.stringify({ request: 1, host: 'x' })), 400);
+		const authHeaders = { 'X-Askpass-Token': manager.getEnv().VSCODE_GIT_GRAPH_ASKPASS_TOKEN };
+		assert.equal(await post(JSON.stringify({ request: 'Password', host: 'x' })), 403);
+		assert.equal(await post('not json', authHeaders), 400);
+		assert.equal(await post(JSON.stringify({ request: 1, host: 'x' }), authHeaders), 400);
 	});
 });
 

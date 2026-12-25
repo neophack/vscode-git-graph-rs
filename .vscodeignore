@@ -1,4 +1,13 @@
- .vscode/**
+.vscode/**
+.ggs/**
+coverage/**
+docs/**
+third_party/**
+build-*.bat
+build-*.sh
+.gitattributes
+package-lock.json
+out/**/*.js.map
 resources/upstream/**
 resources/rust-crab.svg
 resources/notification/*.svg

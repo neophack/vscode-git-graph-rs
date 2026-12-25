@@ -46,11 +46,12 @@ export class EventEmitter<T> implements vscode.Disposable {
 	 * @param event The event to emit.
 	 */
 	public emit(event: T) {
-		this.listeners.forEach((listener) => {
+		const snapshot = this.listeners.slice();
+		for (let i = 0; i < snapshot.length; i++) {
 			try {
-				listener(event);
+				snapshot[i](event);
 			} catch (_) { }
-		});
+		}
 	}
 
 	/**

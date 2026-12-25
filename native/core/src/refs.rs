@@ -21,7 +21,12 @@ use crate::types::{GitRef, GitRefData, GitTagRef, RefReadOptions, RefSnapshot};
 /// and tag name lists the dropdowns are populated from, so that `loadRepoInfo` and `loadCommits`
 /// share a single scan.
 pub fn read_refs(repo: &Repo, options: &RefReadOptions) -> Result<RefSnapshot> {
-    let git = repo.borrow_uncached();
+    let git = repo.borrow();
+    read_refs_in(&git, options)
+}
+
+/// Read every ref against an already-borrowed warm repository handle.
+pub(crate) fn read_refs_in(git: &gix::Repository, options: &RefReadOptions) -> Result<RefSnapshot> {
     let mut ref_data = GitRefData::default();
     let mut branches: Vec<String> = Vec::new();
     let mut tag_names: Vec<String> = Vec::new();
@@ -36,8 +41,9 @@ pub fn read_refs(repo: &Repo, options: &RefReadOptions) -> Result<RefSnapshot> {
             .map(bstr_to_string)
     });
 
-    /* Local branches */
     let platform = git.references().git_ctx("Could not read references")?;
+
+    /* Local branches */
     for reference in platform
         .prefixed("refs/heads/")
         .git_ctx("Could not read branches")?
@@ -69,7 +75,6 @@ pub fn read_refs(repo: &Repo, options: &RefReadOptions) -> Result<RefSnapshot> {
     // Both records `git show-ref --tags -d` prints are reproduced: the tag ref itself, and — for an
     // annotated tag — the peeled record pointing at the commit. The graph attaches a tag label by
     // matching hashes, so an annotated tag only finds its commit through the peeled record.
-    let platform = git.references().git_ctx("Could not read references")?;
     for mut reference in platform
         .prefixed("refs/tags/")
         .git_ctx("Could not read tags")?
@@ -107,7 +112,7 @@ pub fn read_refs(repo: &Repo, options: &RefReadOptions) -> Result<RefSnapshot> {
 
     /* Remote-tracking refs */
     if options.show_remote_branches {
-        read_remote_refs(&git, options, &mut ref_data, &mut branches)?;
+        read_remote_refs(git, &platform, options, &mut ref_data, &mut branches)?;
     }
 
     /* The checked-out branch is listed first, as `git branch` lists it */
@@ -137,6 +142,7 @@ pub fn read_refs(repo: &Repo, options: &RefReadOptions) -> Result<RefSnapshot> {
 /// Scan `refs/remotes/`, the one unavoidably broad pass, and classify each ref.
 fn read_remote_refs(
     git: &gix::Repository,
+    platform: &gix::reference::iter::Platform<'_>,
     options: &RefReadOptions,
     ref_data: &mut GitRefData,
     branches: &mut Vec<String>,
@@ -144,14 +150,14 @@ fn read_remote_refs(
     // Refs that need peeling are collected and peeled at the end, so the common case — a
     // repository with no remote tag refs at all — pays nothing for them.
     let mut remote_tags_to_peel: Vec<(usize, String)> = Vec::new();
-    // Apply hidden branch patterns to every remote, mirroring `git log --exclude=*/<pattern>`.
-    let hide_branches: Vec<String> = options
-        .hide_branches
-        .iter()
-        .map(|pattern| format!("*/{pattern}"))
+    // Match remotes longest-first so a remote named `origin/foo` is stripped before `origin`.
+    let mut remotes: Vec<String> = git
+        .remote_names()
+        .into_iter()
+        .map(|name| name.to_string())
         .collect();
+    remotes.sort_by_key(|r| std::cmp::Reverse(r.len()));
 
-    let platform = git.references().git_ctx("Could not read references")?;
     for mut reference in platform
         .prefixed("refs/remotes/")
         .git_ctx("Could not read remote branches")?
@@ -162,17 +168,18 @@ fn read_remote_refs(
             continue;
         };
 
-        if options
-            .hide_remotes
-            .iter()
-            .any(|remote| remote_ref.starts_with(&format!("{remote}/")))
-        {
+        if options.hide_remotes.iter().any(|remote| {
+            remote_ref
+                .strip_prefix(remote.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        }) {
             continue;
         }
-        if is_hidden(&hide_branches, remote_ref) {
+        let (remote_name, branch_part) = split_remote_ref(remote_ref, &remotes);
+        if is_hidden(&options.hide_branches, branch_part) {
             continue;
         }
-        if !options.show_remote_heads && remote_ref.ends_with("/HEAD") {
+        if !options.show_remote_heads && branch_part == "HEAD" {
             continue;
         }
         let hash = match direct_target(&reference) {
@@ -195,23 +202,16 @@ fn read_remote_refs(
 
         // Only `tags/` directly below the remote's name marks a tag: a branch pushed as
         // `feature/tags/cleanup` also carries a `/tags/` further down, and is still a branch.
-        let tags_index = remote_ref
-            .find('/')
-            .filter(|&slash| remote_ref[slash + 1..].starts_with("tags/"));
-        if let Some(tags_index) = tags_index {
+        if let Some(tag_rest) = branch_part.strip_prefix("tags/") {
             // `refs/remotes/<remote>/tags/<tag>` is displayed as the tag `<remote>/<tag>`.
-            let name = format!(
-                "{}/{}",
-                &remote_ref[..tags_index],
-                &remote_ref[tags_index + 6..]
-            );
+            let name = format!("{remote_name}/{tag_rest}");
             remote_tags_to_peel.push((ref_data.tags.len(), full_name.clone()));
             ref_data.tags.push(GitTagRef {
                 hash,
                 name,
                 annotated: false,
             });
-        } else if remote_ref.contains("/changes/") {
+        } else if is_gerrit_change_ref(remote_ref) {
             // A Gerrit change ref, shown as a remote branch ref when "Show Refs" is enabled (the
             // NoteDb meta refs never are). They are deliberately never offered as branches: a
             // Gerrit repository can hold tens of thousands of them, which would swamp the
@@ -262,6 +262,47 @@ fn direct_target(reference: &gix::Reference<'_>) -> Option<String> {
     match reference.target() {
         gix::refs::TargetRef::Object(id) => Some(id.to_string()),
         gix::refs::TargetRef::Symbolic(_) => None,
+    }
+}
+
+/// Matches `<remote>/changes/<2d>/<digits>/(<digits>|meta)`.
+pub(crate) fn is_gerrit_change_ref(remote_ref: &str) -> bool {
+    let Some((remote, rest)) = remote_ref.rsplit_once("/changes/") else {
+        return false;
+    };
+    if remote.is_empty() {
+        return false;
+    }
+    let mut parts = rest.split('/');
+    let (Some(shard), Some(change), Some(patchset), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    shard.len() == 2
+        && shard.bytes().all(|b| b.is_ascii_digit())
+        && !change.is_empty()
+        && change.bytes().all(|b| b.is_ascii_digit())
+        && (patchset == "meta"
+            || (!patchset.is_empty() && patchset.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// Split `<remote>/<branch>` using configured remotes sorted longest-first, falling back to the
+/// first slash when no configured remote matches.
+fn split_remote_ref<'a>(
+    remote_ref: &'a str,
+    remotes_longest_first: &[String],
+) -> (&'a str, &'a str) {
+    for remote in remotes_longest_first {
+        if let Some(rest) = remote_ref.strip_prefix(remote.as_str()) {
+            if let Some(branch) = rest.strip_prefix('/') {
+                return (&remote_ref[..remote.len()], branch);
+            }
+        }
+    }
+    match remote_ref.find('/') {
+        Some(slash) => (&remote_ref[..slash], &remote_ref[slash + 1..]),
+        None => (remote_ref, ""),
     }
 }
 

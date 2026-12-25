@@ -26,6 +26,7 @@ import {
 	GitLineCounts,
 	GitRefData,
 	GitRepoInfo,
+	GitRepoStatistics,
 	GitSignature,
 	GitStash,
 	GitSubmoduleNode,
@@ -253,6 +254,10 @@ class FallbackBackend implements GitBackend {
 
 	public getActivityHeatmap(repo: string): Promise<ReadonlyArray<GitActivityCell>> {
 		return this.attempt('getActivityHeatmap', (backend) => backend.getActivityHeatmap(repo));
+	}
+
+	public getRepoStatistics(repo: string): Promise<GitRepoStatistics> {
+		return this.attempt('getRepoStatistics', (backend) => backend.getRepoStatistics(repo));
 	}
 
 	public getConfigList(repo: string, location: 'local' | 'global'): Promise<{ [key: string]: string }> {

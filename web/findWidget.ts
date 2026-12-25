@@ -16,6 +16,7 @@ class FindWidget {
 	private matches: { hash: string, elem: HTMLElement }[] = [];
 	private position: number = -1;
 	private visible: boolean = false;
+	private keyupTimeout: NodeJS.Timeout | null = null;
 
 	private readonly widgetElem: HTMLElement;
 	private readonly inputElem: HTMLInputElement;
@@ -38,25 +39,27 @@ class FindWidget {
 		document.body.appendChild(this.widgetElem);
 
 		this.inputElem = <HTMLInputElement>document.getElementById('findInput')!;
-		let keyupTimeout: NodeJS.Timeout | null = null;
-		const scheduleSearch = () => {
-			if (keyupTimeout !== null) clearTimeout(keyupTimeout);
-			keyupTimeout = setTimeout(() => {
-				keyupTimeout = null;
-				if (this.text !== this.inputElem.value) {
-					this.text = this.inputElem.value;
-					// Matching only sees rows that are in the DOM, so leave windowed rendering
-					// before scanning (a no-op unless the view is currently windowed)
-					this.view.exitWindowedRender();
-					this.clearMatches();
-					this.findMatches(this.getCurrentHash(), true);
-					this.openCommitDetailsViewForCurrentMatchIfEnabled();
-					if (this.text === '') {
-						// The query is gone: windowed rendering may resume (a no-op unless a
-						// query had forced the full render)
-						this.view.updateVirtualWindow();
-					}
+		const runSearch = () => {
+			if (this.text !== this.inputElem.value) {
+				this.text = this.inputElem.value;
+				// Matching only sees rows that are in the DOM, so leave windowed rendering
+				// before scanning (a no-op unless the view is currently windowed)
+				this.view.exitWindowedRender();
+				this.clearMatches();
+				this.findMatches(this.getCurrentHash(), true);
+				this.openCommitDetailsViewForCurrentMatchIfEnabled();
+				if (this.text === '') {
+					// The query is gone: windowed rendering may resume (a no-op unless a
+					// query had forced the full render)
+					this.view.updateVirtualWindow();
 				}
+			}
+		};
+		const scheduleSearch = () => {
+			if (this.keyupTimeout !== null) clearTimeout(this.keyupTimeout);
+			this.keyupTimeout = setTimeout(() => {
+				this.keyupTimeout = null;
+				runSearch();
 			}, 200);
 		};
 		this.inputElem.addEventListener('input', () => scheduleSearch());
@@ -68,13 +71,20 @@ class FindWidget {
 			if (e.key === 'Escape' || e.keyCode === 27) {
 				this.close();
 				handledEvent(e);
-			} else if ((e.keyCode ? e.keyCode === 13 : e.key === 'Enter') && this.text !== '') {
-				if (e.shiftKey) {
-					this.prev();
-				} else {
-					this.next();
+			} else if (e.keyCode ? e.keyCode === 13 : e.key === 'Enter') {
+				if (this.keyupTimeout !== null) {
+					clearTimeout(this.keyupTimeout);
+					this.keyupTimeout = null;
+					runSearch();
 				}
-				handledEvent(e);
+				if (this.text !== '') {
+					if (e.shiftKey) {
+						this.prev();
+					} else {
+						this.next();
+					}
+					handledEvent(e);
+				}
 			} else {
 				scheduleSearch();
 			}
@@ -148,6 +158,10 @@ class FindWidget {
 	 */
 	public close() {
 		if (!this.visible) return;
+		if (this.keyupTimeout !== null) {
+			clearTimeout(this.keyupTimeout);
+			this.keyupTimeout = null;
+		}
 		this.visible = false;
 		this.widgetElem.classList.add(CLASS_TRANSITION);
 		this.widgetElem.classList.remove(CLASS_ACTIVE);
@@ -280,17 +294,23 @@ class FindWidget {
 				const commits = this.view.getCommits();
 				for (let i = 0; i < commits.length; i++) {
 					commit = commits[i];
-					let branchLabels = getBranchLabels(commit.heads, commit.remotes);
-					if (commit.hash !== UNCOMMITTED && (
-						(colVisibility.author && findPattern.test(commit.author))
+					if (commit.hash === UNCOMMITTED) continue;
+					// Evaluate cheap scalar fields first and only construct branch labels when the
+					// commit actually carries heads/remotes and hasn't already matched.
+					let matched = findPattern.test(commit.message)
+						|| (colVisibility.author && findPattern.test(commit.author))
 						|| (colVisibility.commit && (commit.hash.search(findPattern) === 0 || findPattern.test(abbrevCommit(commit.hash))))
-						|| findPattern.test(commit.message)
-						|| branchLabels.heads.some(head => findPattern!.test(head.name) || head.remotes.some(remote => findPattern!.test(remote)))
-						|| branchLabels.remotes.some(remote => findPattern!.test(remote.name))
-						|| commit.tags.some(tag => findPattern!.test(tag.name))
-						|| (colVisibility.date && findPattern.test(formatShortDate(commit.date).formatted))
-						|| (commit.stash !== null && findPattern.test(commit.stash.selector))
-					)) {
+						|| (commit.tags.length > 0 && commit.tags.some(tag => findPattern!.test(tag.name)))
+						|| (commit.stash !== null && findPattern.test(commit.stash.selector));
+					if (!matched && (commit.heads.length > 0 || commit.remotes.length > 0)) {
+						const branchLabels = getBranchLabels(commit.heads, commit.remotes);
+						matched = branchLabels.heads.some(head => findPattern!.test(head.name) || head.remotes.some(remote => findPattern!.test(remote)))
+							|| branchLabels.remotes.some(remote => findPattern!.test(remote.name));
+					}
+					if (!matched && colVisibility.date) {
+						matched = findPattern.test(formatShortDate(commit.date).formatted);
+					}
+					if (matched) {
 						let idStr = i.toString();
 						while (j < commitElems.length && commitElems[j].dataset.id !== idStr) j++;
 						if (j === commitElems.length) continue;

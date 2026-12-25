@@ -3,7 +3,8 @@
 // with a curated set of languages covering the large majority of files a diff is likely to touch.
 // Kept separate from the rest of the webview bundle (which esbuild only concatenates, not bundles)
 // because highlight.js's package is authored for bundlers, not for direct <script> use.
-const hljs = require('highlight.js/lib/core');
+const hljsMod = require('highlight.js/lib/core');
+const hljs = hljsMod.default || hljsMod;
 
 const languages = {
 	javascript: require('highlight.js/lib/languages/javascript'),

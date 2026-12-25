@@ -638,3 +638,100 @@ fn replacement_objects_hand_the_graph_to_git() {
         ErrorKind::Unsupported
     );
 }
+
+#[test]
+fn uncommitted_changes_omits_staged_add_then_deleted_from_worktree() {
+    require_git!();
+    let mut repo = TestRepo::new();
+    repo.commit_file("a.txt", "1\n", "one");
+    repo.write("ephemeral.txt", "temp\n");
+    repo.git(&["add", "ephemeral.txt"]);
+    std::fs::remove_file(repo.path().join("ephemeral.txt")).unwrap();
+
+    let diff_head = repo.git(&["diff", "--name-status", "HEAD"]);
+    assert!(
+        diff_head.trim().is_empty(),
+        "git diff HEAD should omit AD file, got: {diff_head}"
+    );
+
+    let engine = open(&repo);
+    let changes = status::uncommitted_changes(&engine).unwrap();
+    assert!(
+        changes.is_empty(),
+        "uncommitted_changes should omit AD file, got: {changes:?}"
+    );
+}
+
+#[test]
+fn filtered_log_with_clock_skew_rewires_parents_to_surviving_ancestors() {
+    require_git!();
+    let mut repo = TestRepo::new();
+    let commit_with_date =
+        |r: &mut TestRepo, file: &str, body: &str, author: &str, date: &str, msg: &str| {
+            r.write(file, body);
+            r.git(&["add", file]);
+            let output = Command::new("git")
+                .args(["commit", "-q", "-m", msg])
+                .current_dir(r.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", author)
+                .env(
+                    "GIT_AUTHOR_EMAIL",
+                    format!("{}@example.com", author.to_lowercase()),
+                )
+                .env("GIT_COMMITTER_NAME", author)
+                .env(
+                    "GIT_COMMITTER_EMAIL",
+                    format!("{}@example.com", author.to_lowercase()),
+                )
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date)
+                .output()
+                .expect("could not run git commit");
+            assert!(output.status.success(), "git commit failed");
+            r.rev_parse("HEAD")
+        };
+
+    // Older-looking child timestamp sitting on top of a future-dated middle commit.
+    let c1 = commit_with_date(
+        &mut repo,
+        "a.txt",
+        "1\n",
+        "Alice",
+        "2020-01-01T00:00:00Z",
+        "c1",
+    );
+    let _c2 = commit_with_date(
+        &mut repo,
+        "b.txt",
+        "2\n",
+        "Bob",
+        "2030-01-01T00:00:00Z",
+        "c2",
+    );
+    let c3 = commit_with_date(
+        &mut repo,
+        "c.txt",
+        "3\n",
+        "Alice",
+        "2021-01-01T00:00:00Z",
+        "c3",
+    );
+
+    let engine = open(&repo);
+    let options = LogOptions {
+        filter_paths: vec!["a.txt".to_string(), "c.txt".to_string()],
+        max_commits: 10,
+        show_uncommitted_changes: false,
+        show_stashes: false,
+        ..Default::default()
+    };
+    let data = graph::load_commits(&engine, &options).unwrap();
+    let hashes: Vec<&str> = data.commits.iter().map(|c| c.hash.as_str()).collect();
+    assert_eq!(hashes, vec![c3.as_str(), c1.as_str()]);
+    assert_eq!(
+        data.commits[0].parents,
+        vec![c1.clone()],
+        "c3 must be rewired directly to c1 even with clock-skewed timestamps"
+    );
+}

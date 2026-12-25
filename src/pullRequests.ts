@@ -28,9 +28,22 @@ export interface ParsedRemote {
  * @param url The remote URL (e.g. "https://github.com/owner/repo.git" or "git@gitlab.com:group/repo.git").
  * @returns The parsed remote, or NULL if the URL isn't a supported GitHub/GitLab remote.
  */
+const MAX_PR_RESPONSE_BYTES = 5 * 1024 * 1024;
+
+function safeHttpUrl(value: unknown): string {
+	if (typeof value !== 'string' || value === '') return '';
+	try {
+		const parsed = new URL(value);
+		return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? value : '';
+	} catch (_) {
+		return '';
+	}
+}
+
 export function parseRemoteUrl(url: string): ParsedRemote | null {
 	if (typeof url !== 'string' || url === '') return null;
 	let host = '', path = '';
+	let isHttp = false;
 	const httpsMatch = /^https?:\/\/([^\/]+)\/(.+)$/.exec(url.trim());
 	const sshMatch = /^git@([^:]+):(.+)$/.exec(url.trim());
 	// Any user, any port: `ssh://git@…` and `ssh://deploy@host:2222/…` are both remote forms
@@ -38,6 +51,7 @@ export function parseRemoteUrl(url: string): ParsedRemote | null {
 	if (httpsMatch !== null) {
 		host = httpsMatch[1].toLowerCase();
 		path = httpsMatch[2];
+		isHttp = true;
 	} else if (sshMatch !== null) {
 		host = sshMatch[1].toLowerCase();
 		path = sshMatch[2];
@@ -47,20 +61,23 @@ export function parseRemoteUrl(url: string): ParsedRemote | null {
 	} else {
 		return null;
 	}
-	// The host capture can carry credentials and a port (`https://user:token@github.com:443/…` —
-	// how `git remote -v` reports some checkouts): strip both, or github.com remotes in that
-	// shape would fall through to the GitLab branch and query a bogus API base.
-	const authority = host.replace(/^[^@]*@/, '').replace(/:\d+$/, '');
+	// Strip credentials; strip port only for SSH remotes (where port is the SSH port) or default HTTPS port.
+	const withoutCreds = host.replace(/^[^@]*@/, '');
+	const hostname = withoutCreds.replace(/:\d+$/, '');
+	const authority = isHttp ? withoutCreds.replace(/:443$/, '') : hostname;
 	path = path.replace(/\/+$/, '').replace(/\.git$/, '');
 	// Strip Gerrit's authenticated prefix and GitLab's nested groups down to owner/repo
 	// (GitLab projects in subgroups keep their full path for the API, GitHub takes owner/repo)
 	const segments = path.split('/').filter((segment) => segment !== '');
 	if (segments.length < 2) return null;
-	if (authority === 'github.com') {
+	if (hostname === 'github.com') {
 		return { platform: 'github', apiBase: 'https://api.github.com', owner: segments[0], repo: segments[1] };
 	}
-	// GitLab (gitlab.com or a self-hosted instance): the full project path is url-encoded
-	return { platform: 'gitlab', apiBase: 'https://' + authority + '/api/v4', owner: segments[0], repo: segments.join('/') };
+	// GitLab (gitlab.com or a self-hosted instance whose host contains a `gitlab` label)
+	if (/(?:^|[.-])gitlab(?:[.-]|$)/i.test(hostname)) {
+		return { platform: 'gitlab', apiBase: 'https://' + authority + '/api/v4', owner: segments[0], repo: segments.join('/') };
+	}
+	return null;
 }
 
 /**
@@ -72,13 +89,13 @@ export function parseGithubPulls(body: any): PullRequestInfo[] {
 	if (!Array.isArray(body)) return [];
 	const pulls: PullRequestInfo[] = [];
 	for (const pr of body) {
-		if (pr === null || typeof pr !== 'object' || typeof pr.number !== 'number' || typeof pr.title !== 'string') continue;
+		if (pr === null || typeof pr !== 'object' || !Number.isInteger(pr.number) || pr.number <= 0 || typeof pr.title !== 'string') continue;
 		pulls.push({
 			number: pr.number,
 			title: pr.title,
 			state: githubState(pr),
 			author: pr.user && typeof pr.user.login === 'string' ? pr.user.login : '',
-			url: typeof pr.html_url === 'string' ? pr.html_url : '',
+			url: safeHttpUrl(pr.html_url),
 			sourceBranch: pr.head && typeof pr.head.ref === 'string' ? pr.head.ref : '',
 			targetBranch: pr.base && typeof pr.base.ref === 'string' ? pr.base.ref : '',
 			headHash: pr.head && typeof pr.head.sha === 'string' ? pr.head.sha : '',
@@ -108,13 +125,13 @@ export function parseGitlabMergeRequests(body: any): PullRequestInfo[] {
 	if (!Array.isArray(body)) return [];
 	const mrs: PullRequestInfo[] = [];
 	for (const mr of body) {
-		if (mr === null || typeof mr !== 'object' || typeof mr.iid !== 'number' || typeof mr.title !== 'string') continue;
+		if (mr === null || typeof mr !== 'object' || !Number.isInteger(mr.iid) || mr.iid <= 0 || typeof mr.title !== 'string') continue;
 		mrs.push({
 			number: mr.iid,
 			title: mr.title,
 			state: gitlabState(mr),
 			author: mr.author && typeof mr.author.name === 'string' ? mr.author.name : (mr.author && typeof mr.author.username === 'string' ? mr.author.username : ''),
-			url: typeof mr.web_url === 'string' ? mr.web_url : '',
+			url: safeHttpUrl(mr.web_url),
 			sourceBranch: typeof mr.source_branch === 'string' ? mr.source_branch : '',
 			targetBranch: typeof mr.target_branch === 'string' ? mr.target_branch : '',
 			headHash: typeof mr.sha === 'string' ? mr.sha : '',
@@ -176,7 +193,7 @@ export function findStalePullRequestRefs(existingRefs: ReadonlyArray<string>, re
 	const stale: string[] = [];
 	for (const ref of existingRefs) {
 		const number = ref.startsWith(prefix) ? ref.substring(prefix.length) : '';
-		if (number === '' || parseInt(number, 10) < oldestJudged) continue;
+		if (!/^\d+$/.test(number) || parseInt(number, 10) < oldestJudged) continue;
 		if (!openOrMerged.has(number)) stale.push(ref);
 	}
 	return stale;
@@ -251,7 +268,17 @@ export function fetchJson(url: string, headers: { [name: string]: string }, time
 				return;
 			}
 			const chunks: Buffer[] = [];
-			response.on('data', (chunk: Buffer) => chunks.push(chunk));
+			let total = 0;
+			response.on('data', (chunk: Buffer) => {
+				total += chunk.length;
+				if (total > MAX_PR_RESPONSE_BYTES) {
+					response.destroy();
+					request.destroy();
+					settle(() => reject('response exceeds size limit'));
+					return;
+				}
+				chunks.push(chunk);
+			});
 			response.on('end', () => settle(() => {
 				try {
 					resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
@@ -297,7 +324,7 @@ export class PullRequestDataSource {
 				const token = process.env.GITHUB_TOKEN;
 				const headers: { [name: string]: string } = { 'Accept': 'application/vnd.github+json', 'User-Agent': 'git-graph-rs' };
 				if (token) headers['Authorization'] = 'Bearer ' + token;
-				return await this.fetchAllPages(remote.apiBase + '/repos/' + remote.owner + '/' + remote.repo + '/pulls?state=all&per_page=100', headers, parseGithubPulls);
+				return await this.fetchAllPages(remote.apiBase + '/repos/' + encodeURIComponent(remote.owner) + '/' + encodeURIComponent(remote.repo) + '/pulls?state=all&per_page=100', headers, parseGithubPulls);
 			}
 			const token = process.env.GITLAB_TOKEN;
 			const headers: { [name: string]: string } = { 'User-Agent': 'git-graph-rs' };

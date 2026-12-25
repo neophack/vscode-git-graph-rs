@@ -40,6 +40,8 @@ class ReflogView {
 	private lastEntries: ReadonlyArray<GG.GitReflogEntry> = [];
 	private lastMoreAvailable: boolean = false;
 	private limit: number = REFLOG_PAGE_SIZE;
+	private nextRequestId: number = 0;
+	private activeRequestId: number = 0;
 
 	constructor(view: GitGraphView) {
 		this.view = view;
@@ -87,7 +89,18 @@ class ReflogView {
 
 	/** Re-request the currently shown page, e.g. after a refresh-triggering action. */
 	public refresh() {
-		if (this.isOpen) this.load();
+		if (this.isOpen) {
+			this.refreshRefSelect();
+			this.load();
+		}
+	}
+
+	private refreshRefSelect() {
+		const refSelect = <HTMLSelectElement | null>document.getElementById('reflogRefSelect');
+		if (refSelect === null) return;
+		const refs = ['HEAD', ...this.view.gitBranches.filter((b) => !b.startsWith('remotes/'))];
+		if (!refs.includes(this.ref)) refs.push(this.ref);
+		refSelect.innerHTML = refs.map((r) => '<option value="' + escapeHtml(r) + '"' + (r === this.ref ? ' selected' : '') + '>' + escapeHtml(r) + '</option>').join('');
 	}
 
 	private renderControls() {
@@ -117,11 +130,13 @@ class ReflogView {
 
 	private load() {
 		this.contentElem.innerHTML = '<div class="reflogLoading">' + SVG_ICONS.loading + '</div>';
-		sendMessage({ command: 'reflog', repo: this.view.currentRepo, ref: this.ref, limit: this.limit });
+		this.activeRequestId = ++this.nextRequestId;
+		sendMessage({ command: 'reflog', repo: this.view.currentRepo, ref: this.ref, limit: this.limit, requestId: this.activeRequestId });
 	}
 
 	public processResponse(msg: GG.ResponseReflog) {
 		if (!this.isOpen || (msg.repo !== undefined && msg.repo !== this.view.currentRepo) || msg.ref !== this.ref) return;
+		if (msg.requestId !== undefined && msg.requestId !== this.activeRequestId) return;
 		if (msg.error !== null) {
 			this.contentElem.innerHTML = '<div class="reflogError">' + escapeHtml(msg.error) + '</div>';
 			return;

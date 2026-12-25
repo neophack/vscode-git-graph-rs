@@ -35,6 +35,7 @@ import {
 	GitRefData,
 	GitRemoteConfig,
 	GitRepoInfo,
+	GitRepoStatistics,
 	GitSignatureStatus,
 	GitStash,
 	GitSubmoduleNode,
@@ -100,12 +101,19 @@ export class CliBackend implements GitBackend {
 		return root.trim();
 	}
 
-	public closeRepository(): void {
-		/* Nothing is held open. */
+	public closeRepository(repo?: string): void {
+		if (repo === undefined) {
+			this.numStatCache = null;
+			this.emptyTrees.clear();
+		} else {
+			if (this.numStatCache !== null && this.numStatCache.repo === repo) this.numStatCache = null;
+			this.emptyTrees.delete(repo);
+		}
 	}
 
 	public closeAllRepositories(): void {
-		/* Nothing is held open. */
+		this.numStatCache = null;
+		this.emptyTrees.clear();
 	}
 
 	/* ---------- Reads ---------- */
@@ -164,7 +172,7 @@ export class CliBackend implements GitBackend {
 				this.getLog(
 					repo,
 					options,
-					options.branches === undefined ? Array.from(new Set(stashes.map((stash) => stash.baseHash))) : []
+					options.branches == null ? Array.from(new Set(stashes.map((stash) => stash.baseHash))) : []
 				)
 			);
 			const refsPromise = this.readRefs(repo, {
@@ -269,10 +277,11 @@ export class CliBackend implements GitBackend {
 					if (index !== undefined) nodes[index].tags.push({ name: tag.name, annotated: tag.annotated });
 				}
 			}
+			const remotesLongestFirst = [...(options.remotes ?? [])].sort((a, b) => b.length - a.length);
 			for (const ref of refs.refData.remotes) {
 				const index = lookup.get(ref.hash);
 				if (index === undefined) continue;
-				const owner = (options.remotes ?? []).find((remote) => ref.name.startsWith(remote + '/'));
+				const owner = remotesLongestFirst.find((remote) => ref.name.startsWith(remote + '/'));
 				nodes[index].remotes.push({ name: ref.name, remote: owner ?? null });
 			}
 
@@ -438,7 +447,7 @@ export class CliBackend implements GitBackend {
 		const args = ['diff', '--numstat', '--find-renames', '-z', base];
 		if (to !== '') args.push(to);
 		const numStat = await this.run(args, repo);
-		const counts: { [path: string]: GitLineCounts } = {};
+		const counts: { [path: string]: GitLineCounts } = Object.create(null);
 
 		const fields = numStat.split('\0');
 		for (let i = 0; i < fields.length && fields[i] !== ''; ) {
@@ -534,6 +543,9 @@ export class CliBackend implements GitBackend {
 	 * contents are then omitted.
 	 */
 	public async getCommitFile(repo: string, hash: string, file: string): Promise<GitCommitFile> {
+		if (hash === '' || hash.startsWith('-')) {
+			throw new GitBackendError('InvalidArgument', `Invalid revision: ${hash}`);
+		}
 		const stdout = await new Promise<Buffer>((resolve, reject) => {
 			execFile(
 				this.gitPath,
@@ -565,6 +577,9 @@ export class CliBackend implements GitBackend {
 	 * file with an unrelated deletion.
 	 */
 	public async getCommitFileDiff(repo: string, hash: string, file: string): Promise<string> {
+		if (hash === '' || hash.startsWith('-')) {
+			throw new GitBackendError('InvalidArgument', `Invalid revision: ${hash}`);
+		}
 		// A root commit has no first parent: git diff would fail on `hash^`, so the empty tree —
 		// resolved per repository, since its hash depends on the object format — stands in as the
 		// base, exactly as `git show <root>` diffs against it. `core.quotepath=false` keeps non-ASCII paths raw in
@@ -584,7 +599,7 @@ export class CliBackend implements GitBackend {
 			.split(/(?=^diff --git )/m)
 			.filter((section) => diffSectionNewPath(section) === file)
 			.join('')
-			.replace(/\n$/m, '');
+			.replace(/\n$/, '');
 	}
 
 	/* ---------- On-demand reads ---------- */
@@ -594,8 +609,13 @@ export class CliBackend implements GitBackend {
 		// With no hashes there is nothing to ask for — and `git log --no-walk` with no revisions
 		// would silently default to HEAD, answering a question nobody asked.
 		if (hashes.length === 0) return {};
+		for (const hash of hashes) {
+			if (hash === '' || hash.startsWith('-')) {
+				throw new GitBackendError('InvalidArgument', `Invalid revision: ${hash}`);
+			}
+		}
 		const out = await this.run(
-			['-c', 'log.showSignature=false', 'log', '--no-walk', '--format=%H%x1f%B%x1e', ...hashes],
+			['-c', 'log.showSignature=false', 'log', '--no-walk', '--format=%H%x1f%B%x1e', ...hashes, '--'],
 			repo
 		);
 		const bodies: { [hash: string]: string } = {};
@@ -624,8 +644,13 @@ export class CliBackend implements GitBackend {
 	): Promise<{ [hash: string]: GitCommitSummary }> {
 		// With no hashes, `git show` would fall back to HEAD and invent a summary for it.
 		if (hashes.length === 0) return {};
+		for (const hash of hashes) {
+			if (hash === '' || hash.startsWith('-')) {
+				throw new GitBackendError('InvalidArgument', `Invalid revision: ${hash}`);
+			}
+		}
 		const out = await this.run(
-			['-c', 'log.showSignature=false', 'show', '--quiet', '--format=%H%x1f%an%x1f%ae%x1f%at%x1f%B%x1e', ...hashes],
+			['-c', 'log.showSignature=false', 'show', '--quiet', '--format=%H%x1f%an%x1f%ae%x1f%at%x1f%B%x1e', ...hashes, '--'],
 			repo
 		);
 		const summaries: { [hash: string]: GitCommitSummary } = {};
@@ -746,8 +771,11 @@ export class CliBackend implements GitBackend {
 		commitHash: string,
 		oldFilePath: string
 	): Promise<string | null> {
+		if (commitHash === '' || commitHash.startsWith('-')) {
+			throw new GitBackendError('InvalidArgument', `Invalid revision: ${commitHash}`);
+		}
 		const out = await this.run(
-			['diff', '--name-status', '--find-renames', '--diff-filter=R', '-z', commitHash],
+			['diff', '--name-status', '--find-renames', '--diff-filter=R', '-z', commitHash, '--'],
 			repo
 		);
 		const fields = out.split('\0');
@@ -795,18 +823,23 @@ export class CliBackend implements GitBackend {
 						// path exists but holds no `.git`, `rev-parse` walks up and resolves to the
 						// parent repository itself — that root is dropped instead of listed, or the
 						// parent would be its own submodule.
+						const targetDir = path.resolve(repo, match[1].trim());
+						const resolvedRepo = path.resolve(repo);
+						const rel = path.relative(resolvedRepo, targetDir);
+						if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
 						try {
 							const root = await this.run(
 								['rev-parse', '--show-toplevel'],
-								path.join(repo, match[1].trim())
+								targetDir
 							);
 							const normalised = path.normalize(root.trim());
 							const resolvedNormalised = path.resolve(normalised);
-							const resolvedRepo = path.resolve(repo);
 							const sameAsParent = process.platform === 'win32'
 								? resolvedNormalised.toLowerCase() === resolvedRepo.toLowerCase()
 								: resolvedNormalised === resolvedRepo;
 							if (sameAsParent) continue;
+							const relRoot = path.relative(resolvedRepo, resolvedNormalised);
+							if (relRoot.startsWith('..') || path.isAbsolute(relRoot)) continue;
 							if (!submodules.includes(normalised)) submodules.push(normalised);
 						} catch {
 							/* not initialised (or no longer present): nothing to list */
@@ -965,8 +998,16 @@ export class CliBackend implements GitBackend {
 		showRemoteBranches: boolean,
 		includeCommitsMentionedByReflogs: boolean
 	): Promise<number> {
+		if (hash === '' || hash.startsWith('-')) {
+			throw new GitBackendError('InvalidArgument', `Invalid revision: ${hash}`);
+		}
 		const args = ['rev-list', '--count'];
 		if (branches !== null) {
+			for (const branch of branches) {
+				if (branch === '' || (branch.startsWith('-') && !branch.startsWith('--glob='))) {
+					throw new GitBackendError('InvalidArgument', `Invalid branch selector: ${branch}`);
+				}
+			}
 			args.push(...branches);
 		} else {
 			args.push('--branches', '--tags');
@@ -1029,7 +1070,7 @@ export class CliBackend implements GitBackend {
 		}
 		// The list itself is sorted by name; the count ordering only decided which spelling of a
 		// repeated name wins.
-		authors.sort((a, b) => (a.name > b.name ? 1 : -1));
+		authors.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 		return authors;
 	}
 
@@ -1087,6 +1128,15 @@ export class CliBackend implements GitBackend {
 		return cells;
 	}
 
+	/** Both Statistics view series computed concurrently over the CLI. */
+	public async getRepoStatistics(repo: string): Promise<GitRepoStatistics> {
+		const [authors, activity] = await Promise.all([
+			this.getAuthorStatistics(repo),
+			this.getActivityHeatmap(repo)
+		]);
+		return { authors, activity };
+	}
+
 	/** The config entries of one location, last value per key. */
 	public async getConfigList(repo: string, location: 'local' | 'global'): Promise<{ [key: string]: string }> {
 		const out = await this.run(
@@ -1122,7 +1172,11 @@ export class CliBackend implements GitBackend {
 	/* ---------- Internals ---------- */
 
 	private async getLog(repo: string, options: LogOptions, stashBaseTips: ReadonlyArray<string> = []): Promise<LogRecord[]> {
-		const order = options.commitOrdering ?? 'date';
+		if (options.branches != null && options.branches.length === 0 && (options.gerritRefs == null || options.gerritRefs.length === 0)) {
+			return [];
+		}
+		const rawOrder = options.commitOrdering ?? 'date';
+		const order = rawOrder === 'author-date' || rawOrder === 'topo' ? rawOrder : 'date';
 		const format = ['%H', '%P', '%an', '%ae', '%ct', '%s'].join(SEPARATOR);
 		// One extra commit, so that the caller can tell whether the page was truncated.
 		const args = [
@@ -1295,7 +1349,7 @@ export class CliBackend implements GitBackend {
 		const branches: string[] = [];
 		const tagNames: string[] = [];
 
-		const hiddenBranches = (options.hideBranches ?? []).map(wildmatchRegExp);
+		const hiddenBranches = (options.hideBranches ?? []).map((pattern) => (value: string) => wildmatch(pattern, value));
 		for (const line of local.split(EOL)) {
 			const separator = line.indexOf(' ');
 			if (separator === -1) continue;
@@ -1305,7 +1359,7 @@ export class CliBackend implements GitBackend {
 			if (ref.startsWith('refs/heads/')) {
 				const name = ref.slice(11);
 				// Never hide the checked-out branch (HEAD is always walked).
-				if (name !== branchHead && hiddenBranches.some((pattern) => pattern.test(name))) continue;
+				if (name !== branchHead && hiddenBranches.some((matches) => matches(name))) continue;
 				refData.heads.push({ hash, name });
 				branches.push(name);
 			} else if (ref.startsWith('refs/tags/')) {
@@ -1319,7 +1373,7 @@ export class CliBackend implements GitBackend {
 		}
 
 		const hidden = (options.hideRemotes ?? []).map((name) => `refs/remotes/${name}/`);
-		const hiddenRemoteBranches = (options.hideBranches ?? []).map((pattern) => wildmatchRegExp(`*/${pattern}`));
+		const hiddenRemoteBranches = (options.hideBranches ?? []).map((pattern) => (value: string) => wildmatch(`*/${pattern}`, value));
 		for (const line of remote.split(EOL)) {
 			const separator = line.indexOf(' ');
 			if (separator === -1) continue;
@@ -1330,7 +1384,7 @@ export class CliBackend implements GitBackend {
 			if (!options.showRemoteHeads && ref.endsWith('/HEAD')) continue;
 
 			const name = ref.slice(13);
-			if (hiddenRemoteBranches.some((pattern) => pattern.test(name))) continue;
+			if (hiddenRemoteBranches.some((matches) => matches(name))) continue;
 			// Only `tags/` directly below the remote's name marks a tag (see refs.rs): a branch
 			// pushed as `feature/tags/cleanup` also carries a `/tags/` further down.
 			const slash = name.indexOf('/');
@@ -1342,7 +1396,7 @@ export class CliBackend implements GitBackend {
 					name: name.slice(0, tagsIndex) + '/' + name.slice(tagsIndex + 6),
 					annotated: peeledHash !== undefined
 				});
-			} else if (name.includes('/changes/')) {
+			} else if (isGerritChangeRef(name)) {
 				// Never offered as branches, however they are displayed.
 				if (options.showChangeRefs && !name.endsWith('/meta')) refData.remotes.push({ hash, name });
 			} else {
@@ -1447,9 +1501,8 @@ export class CliBackend implements GitBackend {
 				(error, stdout, stderr) => {
 					if (error) {
 						const text = (stderr || stdout || error.message).trim();
-						// A missing `git` is the one failure worth distinguishing: it means this
-						// backend cannot answer anything, not that this call failed.
-						const kind = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'Unsupported' : 'Git';
+						// Only treat ENOENT as a missing `git` binary when `cwd` itself still exists.
+						const kind = (error as NodeJS.ErrnoException).code === 'ENOENT' && fs.existsSync(cwd) ? 'Unsupported' : 'Git';
 						reject(new GitBackendError(kind, text));
 					} else {
 						resolve(stdout);
@@ -1476,7 +1529,10 @@ export class CliBackend implements GitBackend {
 				.catch(() =>
 					this.run(['rev-parse', '--verify', '--quiet', EMPTY_TREE_SHA256 + '^{tree}'], repo)
 						.then(() => EMPTY_TREE_SHA256)
-						.catch(() => EMPTY_TREE)
+						.catch(() => {
+							this.emptyTrees.delete(repo);
+							return EMPTY_TREE;
+						})
 				);
 			this.emptyTrees.set(repo, emptyTree);
 		}
@@ -1711,18 +1767,64 @@ function unique(values: ReadonlyArray<string>): string[] {
 	return Array.from(new Set(values));
 }
 
+function isGerritChangeRef(remoteRef: string): boolean {
+	return /^.+\/changes\/\d{2}\/\d+\/(?:\d+|meta)$/.test(remoteRef);
+}
+
 /**
- * Converts a branch glob pattern to a RegExp matching git's `--exclude` rules (`*` matches `/`).
- * Escapes and `[:class:]` names are omitted because git branch names cannot contain `\`, `*`, `?`, or `[`.
+ * Matches `text` against a git `--exclude` glob pattern (`*` matches `/`, `?` matches any char,
+ * `[...]` character classes) in linear/polynomial time without RegExp backtracking.
  */
-function wildmatchRegExp(pattern: string): RegExp {
-	const source = pattern.replace(/\*+|\?|\[!?[^\]]*\]|[$()+.^{|}\\[\]]/g, (token) => {
-		if (token[0] === '*') return '.*';
-		if (token === '?') return '.';
-		if (token.length > 1) return token.replace('[!', '[^');
-		return '\\' + token;
-	});
-	return new RegExp(`^${source}$`);
+function wildmatch(pattern: string, text: string): boolean {
+	let pi = 0, ti = 0, starPi = -1, starTi = 0;
+	while (ti < text.length) {
+		if (pi < pattern.length && pattern[pi] === '*') {
+			starPi = pi++;
+			starTi = ti;
+		} else if (pi < pattern.length && (pattern[pi] === '?' || pattern[pi] === text[ti])) {
+			pi++;
+			ti++;
+		} else if (pi < pattern.length && pattern[pi] === '[') {
+			const end = pattern.indexOf(']', pi + 1);
+			if (end > pi) {
+				let cls = pattern.slice(pi + 1, end);
+				const negate = cls[0] === '!' || cls[0] === '^';
+				if (negate) cls = cls.slice(1);
+				const ch = text[ti];
+				let matched = false;
+				for (let k = 0; k < cls.length; k++) {
+					if (k + 2 < cls.length && cls[k + 1] === '-') {
+						if (ch >= cls[k] && ch <= cls[k + 2]) matched = true;
+						k += 2;
+					} else if (cls[k] === ch) {
+						matched = true;
+					}
+				}
+				if (matched !== negate) {
+					pi = end + 1;
+					ti++;
+					continue;
+				}
+			} else if (pattern[pi] === text[ti]) {
+				pi++;
+				ti++;
+				continue;
+			}
+			if (starPi !== -1) {
+				pi = starPi + 1;
+				ti = ++starTi;
+			} else {
+				return false;
+			}
+		} else if (starPi !== -1) {
+			pi = starPi + 1;
+			ti = ++starTi;
+		} else {
+			return false;
+		}
+	}
+	while (pi < pattern.length && pattern[pi] === '*') pi++;
+	return pi === pattern.length;
 }
 
 /** Remove the trailing blank lines of a message before showing it, as the original did. */

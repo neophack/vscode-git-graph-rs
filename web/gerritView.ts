@@ -120,7 +120,7 @@ function showGerritDialog(view: GitGraphView, state: GG.GerritChangeState) {
 		(owner !== null ? '<span class="gg-meta-item">' + formatStr(strings.gerritOwnerLabel, escapeHtml(owner)) + '</span>' : '') +
 		'</div>' +
 		'</div>' +
-		(state.url !== null
+		(state.url !== null && isSafeHttpUrl(state.url)
 			? '<a class="gg-open-btn ' + CLASS_EXTERNAL_URL + '" href="' + escapeHtml(state.url) + '" tabindex="-1">' + SVG_ICONS.linkExternal + strings.gerritOpenInGerrit + '</a>'
 			: '') +
 		'</div>' +

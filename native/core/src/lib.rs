@@ -22,6 +22,7 @@ pub mod error;
 pub mod gerrit;
 pub mod graph;
 pub mod log;
+pub mod reflog;
 pub mod refs;
 pub mod repository;
 pub mod stash;
@@ -30,6 +31,7 @@ pub mod status;
 pub mod submodule;
 pub mod text;
 pub mod types;
+pub mod worktree;
 
 pub use api::{Engine, GraphOptions};
 pub use error::{Error, ErrorKind, Result};

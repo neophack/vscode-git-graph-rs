@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { SuiteReport } from './suiteRunner';
+import { getNonce } from '../utils/format';
 
 /**
  * The Automation Test report page: a self-contained webview panel the suite run opens when it
@@ -51,6 +52,7 @@ function suiteTable(suite: SuiteReport['suites'][0]): string {
 
 /** Render the report as a standalone interactive HTML document (also what "Save HTML" writes). */
 export function renderReportHtml(report: SuiteReport): string {
+	const nonce = getNonce();
 	const t = report.totals;
 	const skippedNote = report.writeSuiteIncluded
 		? ''
@@ -62,7 +64,7 @@ export function renderReportHtml(report: SuiteReport): string {
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-report';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Git Graph Automation Report</title>
 <style>
@@ -126,11 +128,11 @@ export function renderReportHtml(report: SuiteReport): string {
 	${generatedNote}${skippedNote}
 	${report.suites.map(suiteTable).join('')}
 	${t.actions === 0 ? '<p class="empty">No actions ran (the catalog filter matched nothing).</p>' : ''}
-	<script nonce="report">
+	<script nonce="${nonce}">
 		(function () {
-			var vscode = acquireVsCodeApi();
-			document.getElementById('saveHtml').addEventListener('click', function () { vscode.postMessage({ command: 'saveReport', format: 'html' }); });
-			document.getElementById('saveJson').addEventListener('click', function () { vscode.postMessage({ command: 'saveReport', format: 'json' }); });
+			var vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
+			document.getElementById('saveHtml').addEventListener('click', function () { if (vscode) vscode.postMessage({ command: 'saveReport', format: 'html' }); });
+			document.getElementById('saveJson').addEventListener('click', function () { if (vscode) vscode.postMessage({ command: 'saveReport', format: 'json' }); });
 			var rows = Array.prototype.slice.call(document.querySelectorAll('tbody tr'));
 			var shown = document.getElementById('shown');
 			function apply() {
@@ -157,11 +159,11 @@ export function showAutomationReport(report: SuiteReport): void {
 		'git-graph-rs-automation-report',
 		'Automation Report',
 		vscode.ViewColumn.Beside,
-		{ enableScripts: true, retainContextWhenHidden: true }
+		{ enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
 	);
 	panel.webview.html = renderReportHtml(report);
-	panel.webview.onDidReceiveMessage((message: { command?: string; format?: 'html' | 'json' }) => {
-		if (message.command !== 'saveReport') return;
+	const messageSubscription = panel.webview.onDidReceiveMessage((message: { command?: string; format?: 'html' | 'json' }) => {
+		if (!message || message.command !== 'saveReport') return;
 		const stamp = report.finishedAt.replace(/[:.]/g, '-');
 		const extension = message.format === 'json' ? 'json' : 'html';
 		vscode.window.showSaveDialog({
@@ -181,6 +183,11 @@ export function showAutomationReport(report: SuiteReport): void {
 					void vscode.window.showInformationMessage('Automation report saved to ' + uri.fsPath);
 				}
 			});
+		}, (error) => {
+			void vscode.window.showErrorMessage('Unable to open the save dialog: ' + (error instanceof Error ? error.message : String(error)));
 		});
+	});
+	panel.onDidDispose(() => {
+		messageSubscription.dispose();
 	});
 }

@@ -144,15 +144,31 @@ pub fn submodules(repo: &Repo) -> Result<Vec<String>> {
     Ok(roots)
 }
 
-/// The repository root of one submodule path, or `None` when the submodule is not initialised.
+/// The repository root of one submodule path, or `None` when the submodule is not initialised
+/// or escapes the parent working tree.
 fn submodule_root(root: &Path, path: &str) -> Option<String> {
+    let rel = Path::new(path);
+    if rel.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
     // A `.git` below the path is what marks a submodule as initialised (a directory, or the gitfile
     // a submodule cloned with `git submodule` writes).
-    let dir = root.join(path);
+    let dir = root.join(rel);
     if !dir.join(".git").exists() {
         return None;
     }
+    let canon_root = std::fs::canonicalize(root).ok()?;
     let canonical = std::fs::canonicalize(&dir).ok()?;
+    if !canonical.starts_with(&canon_root) {
+        return None;
+    }
     // Windows prefixes canonical paths with `\\?\`, which nothing comparing these strings
     // expects. A UNC path (a submodule on a network share) keeps the drive-less `\\server\share`
     // spelling rather than the invalid `UNC\server\share` the plain prefix strip would leave.
@@ -203,59 +219,75 @@ pub fn config_list(
     repo: &Repo,
     location: ConfigLocation,
 ) -> Result<std::collections::BTreeMap<String, String>> {
-    let path = match location {
+    let paths = match location {
         // The local configuration lives in the *common* directory, not this worktree's own git
-        // directory: a linked worktree keeps its config in `.git/worktrees/<name>`, which holds
-        // no `config` file — the entries `git config --local` lists are the main `.git`'s.
-        ConfigLocation::Local => repo.common_dir().join("config"),
-        ConfigLocation::Global => global_config_path()?,
+        // directory; when `extensions.worktreeConfig` is enabled, `<git_dir>/config.worktree`
+        // layers on top of it.
+        ConfigLocation::Local => {
+            let mut list = vec![repo.common_dir().join("config")];
+            let worktree_cfg = repo.git_dir().join("config.worktree");
+            if repo.git_dir() != repo.common_dir() || worktree_cfg.is_file() {
+                let wt_enabled = repo
+                    .borrow_uncached()
+                    .config_snapshot()
+                    .boolean("extensions.worktreeConfig")
+                    == Some(true);
+                if wt_enabled && worktree_cfg.is_file() {
+                    list.push(worktree_cfg);
+                }
+            }
+            list
+        }
+        ConfigLocation::Global => global_config_paths()?,
     };
-    if !path.is_file() {
-        // `git config --list --global` on a machine without the file fails, which the caller
-        // has always treated as "no entries"; an absent local file means the same.
-        return Ok(std::collections::BTreeMap::new());
-    }
-
-    let file = gix::config::File::from_path_no_includes(path, gix::config::Source::Local)
-        .map_err(|e| Error::git(format!("Could not read the configuration: {e}")))?;
-    if file.sections_by_name("include").is_some() || file.sections_by_name("includeif").is_some() {
-        return Err(Error::unsupported(
-            "The configuration file contains include directives",
-        ));
-    }
 
     let mut entries = std::collections::BTreeMap::new();
-    for section in file.sections() {
-        let header = section.header();
-        let name = String::from_utf8_lossy(header.name()).to_lowercase();
-        for key in section.value_names() {
-            // A repeated key keeps its last value, which is git's own resolution; a section
-            // seen later in the file overwrites an earlier one for the same full key.
-            if let Some(value) = section.values(&key).pop() {
-                // Key names are case-insensitive like the section, and `git config --list`
-                // spells both lower-cased however the file spells them; only a subsection's
-                // case is significant, so that is kept as written.
-                let key = key.to_lowercase();
-                let full_key = match header.subsection_name() {
-                    Some(subsection) => {
-                        format!("{name}.{}.{key}", String::from_utf8_lossy(subsection))
-                    }
-                    None => format!("{name}.{key}"),
-                };
-                entries.insert(full_key, value.to_string());
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let file = gix::config::File::from_path_no_includes(path, gix::config::Source::Local)
+            .map_err(|e| Error::git(format!("Could not read the configuration: {e}")))?;
+        if file.sections_by_name("include").is_some()
+            || file.sections_by_name("includeif").is_some()
+        {
+            return Err(Error::unsupported(
+                "The configuration file contains include directives",
+            ));
+        }
+
+        for section in file.sections() {
+            let header = section.header();
+            let name = String::from_utf8_lossy(header.name()).to_lowercase();
+            for key in section.value_names() {
+                // A repeated key keeps its last value, which is git's own resolution; a section
+                // seen later in the file (or a higher-precedence file) overwrites an earlier one.
+                if let Some(value) = section.values(&key).pop() {
+                    // Key names are case-insensitive like the section, and `git config --list`
+                    // spells both lower-cased however the file spells them; only a subsection's
+                    // case is significant, so that is kept as written.
+                    let key = key.to_lowercase();
+                    let full_key = match header.subsection_name() {
+                        Some(subsection) => {
+                            format!("{name}.{}.{key}", String::from_utf8_lossy(subsection))
+                        }
+                        None => format!("{name}.{key}"),
+                    };
+                    entries.insert(full_key, value.to_string());
+                }
             }
         }
     }
     Ok(entries)
 }
 
-/// The file the `--global` location resolves to: `$GIT_CONFIG_GLOBAL` when set, else the user's
-/// `~/.gitconfig`, else the XDG one — git's own order.
-fn global_config_path() -> Result<std::path::PathBuf> {
+/// The files the `--global` location resolves to in ascending precedence:
+/// `$GIT_CONFIG_GLOBAL` alone when set; otherwise XDG config first, then `~/.gitconfig`.
+fn global_config_paths() -> Result<Vec<std::path::PathBuf>> {
     use std::path::PathBuf;
     if let Ok(explicit) = std::env::var("GIT_CONFIG_GLOBAL") {
         if !explicit.is_empty() {
-            return Ok(PathBuf::from(explicit));
+            return Ok(vec![PathBuf::from(explicit)]);
         }
     }
     // `HOME` can be set to the empty string (a common Windows arrangement), which is no home at
@@ -266,14 +298,13 @@ fn global_config_path() -> Result<std::path::PathBuf> {
         .or_else(|| std::env::var("USERPROFILE").ok())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Error::new(ErrorKind::Io, "Neither HOME nor USERPROFILE is set"))?;
-    let home_config = PathBuf::from(&home).join(".gitconfig");
-    if home_config.is_file() {
-        return Ok(home_config);
-    }
     let xdg = std::env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(home).join(".config"));
-    Ok(xdg.join("git").join("config"))
+        .unwrap_or_else(|| PathBuf::from(&home).join(".config"));
+    Ok(vec![
+        xdg.join("git").join("config"),
+        PathBuf::from(home).join(".gitconfig"),
+    ])
 }

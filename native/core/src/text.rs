@@ -11,33 +11,46 @@
 //!   paragraph's lines with spaces, each trimmed of trailing whitespace. gix's `summary()` does not
 //!   skip leading blank lines, so such a message has an empty subject there.
 
+use std::borrow::Cow;
+
 use gix::bstr::ByteSlice;
 
 /// The encoding a commit's text is stored in, or `None` for UTF-8 (the default, and the only
 /// encoding that needs no conversion).
+#[derive(Debug, Clone, Copy)]
 pub struct CommitEncoding(Option<&'static encoding_rs::Encoding>);
 
 impl CommitEncoding {
     /// Read the commit's `encoding` header. A label git knows but this decoder does not is treated
     /// as UTF-8, which is what the text most likely is anyway.
     pub fn of(commit: &gix::Commit<'_>) -> CommitEncoding {
-        let label = commit
-            .decode()
-            .ok()
-            .and_then(|decoded| decoded.encoding.map(|label| label.to_owned()));
+        match commit.decode() {
+            Ok(decoded) => CommitEncoding::from_decoded(&decoded),
+            Err(_) => CommitEncoding(None),
+        }
+    }
+
+    /// Derive the encoding directly from an already-decoded commit without re-parsing its buffer.
+    pub fn from_decoded(decoded: &gix::objs::CommitRef<'_>) -> CommitEncoding {
         CommitEncoding(
-            label
+            decoded
+                .encoding
                 .and_then(|label| encoding_rs::Encoding::for_label(label.trim()))
                 .filter(|encoding| *encoding != encoding_rs::UTF_8),
         )
     }
 
+    /// Decode text of this commit without allocating when it is already valid UTF-8.
+    pub fn decode_cow<'a>(&self, bytes: &'a [u8]) -> Cow<'a, str> {
+        match self.0 {
+            Some(encoding) => encoding.decode_without_bom_handling(bytes).0,
+            None => String::from_utf8_lossy(bytes),
+        }
+    }
+
     /// Decode text of this commit (an identity or its message) to a string.
     pub fn decode(&self, bytes: &[u8]) -> String {
-        match self.0 {
-            Some(encoding) => encoding.decode_without_bom_handling(bytes).0.into_owned(),
-            None => String::from_utf8_lossy(bytes).into_owned(),
-        }
+        self.decode_cow(bytes).into_owned()
     }
 }
 
@@ -63,10 +76,20 @@ pub fn subject(message: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A commit's subject, decoded — the one call most readers need.
+/// A commit's subject from its raw message bytes, decoded first so multibyte encodings (e.g.
+/// Shift-JIS, UTF-16) are never split on stray ASCII bytes before transcoding.
+pub fn commit_subject_from_bytes(raw_message: &[u8], encoding: &CommitEncoding) -> String {
+    let message = encoding.decode_cow(raw_message);
+    let subj = subject(message.as_bytes());
+    // `message` is already valid UTF-8 and `subject` only splits on ASCII newlines/whitespace,
+    // so `subj` is guaranteed valid UTF-8.
+    String::from_utf8(subj).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// A commit's subject, decoded first so multibyte encodings (e.g. Shift-JIS, UTF-16) are never
+/// split on stray ASCII bytes before transcoding.
 pub fn commit_subject(commit: &gix::Commit<'_>, encoding: &CommitEncoding) -> String {
-    let message = commit.message_raw_sloppy();
-    encoding.decode(&subject(message))
+    commit_subject_from_bytes(commit.message_raw_sloppy(), encoding)
 }
 
 #[cfg(test)]

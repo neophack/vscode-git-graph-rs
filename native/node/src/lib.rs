@@ -27,7 +27,6 @@ fn init_runtime() {
         .worker_threads(1)
         .max_blocking_threads(4)
         .thread_keep_alive(std::time::Duration::from_secs(15))
-        .enable_all()
         .build()
     {
         napi::bindgen_prelude::create_custom_tokio_runtime(rt);
@@ -37,8 +36,8 @@ fn init_runtime() {
 use git_graph_core::dispatch::RefOptionsPayload;
 use git_graph_core::types::LogOptions;
 use git_graph_core::{
-    blob, config, details, diff, gerrit, graph, log, refs, stash, stats, status, submodule, Error,
-    RepoManager,
+    blob, config, details, diff, gerrit, graph, log, reflog, refs, stash, stats, status, submodule,
+    worktree, Error, RepoManager,
 };
 
 /// Open a repository and keep it open.
@@ -414,6 +413,71 @@ pub async fn activity_heatmap(path: String) -> Result<String> {
     run(move || {
         let repo = RepoManager::global().get(&path)?;
         encode(&stats::activity_heatmap(&repo)?)
+    })
+    .await
+}
+
+/// Both Statistics view series (`authors` and `activity`) computed in a single history walk.
+#[napi]
+pub async fn repo_statistics(path: String) -> Result<String> {
+    run(move || {
+        let repo = RepoManager::global().get(&path)?;
+        encode(&stats::repo_statistics(&repo)?)
+    })
+    .await
+}
+
+/// One page of a reference's reflog, newest first, as JSON.
+#[napi]
+pub async fn load_reflog(path: String, ref_name: String, limit: u32) -> Result<String> {
+    run(move || {
+        let repo = RepoManager::global().get(&path)?;
+        encode(&reflog::read_reflog(&repo, &ref_name, limit as usize)?)
+    })
+    .await
+}
+
+/// All worktrees (main and linked) of a repository, as a JSON array.
+#[napi]
+pub async fn list_worktrees(path: String) -> Result<String> {
+    run(move || {
+        let repo = RepoManager::global().get(&path)?;
+        encode(&worktree::list_worktrees(&repo)?)
+    })
+    .await
+}
+
+/// The byte size of one file at a commit (or `:index` for the staged copy), or NULL when absent.
+#[napi]
+pub async fn blob_size(path: String, revision: String, file_path: String) -> Result<Option<i64>> {
+    run(move || {
+        let repo = RepoManager::global().get(&path)?;
+        let size = if revision == ":index" {
+            blob::index_file_size(&repo, &file_path)?
+        } else {
+            blob::commit_file_size(&repo, &revision, &file_path)?
+        };
+        Ok(size.map(|n| n as i64))
+    })
+    .await
+}
+
+/// The raw bytes of one file at a commit (or `:index` for the staged copy) as a native Buffer,
+/// or NULL when absent. Avoids spawning `git cat-file` and skips base64/JSON encoding.
+#[napi]
+pub async fn blob_bytes(
+    path: String,
+    revision: String,
+    file_path: String,
+) -> Result<Option<Buffer>> {
+    run(move || {
+        let repo = RepoManager::global().get(&path)?;
+        let bytes = if revision == ":index" {
+            blob::index_file_bytes(&repo, &file_path)?
+        } else {
+            blob::commit_file_bytes(&repo, &revision, &file_path)?
+        };
+        Ok(bytes.map(Buffer::from))
     })
     .await
 }

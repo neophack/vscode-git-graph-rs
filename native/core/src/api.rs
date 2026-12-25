@@ -37,8 +37,9 @@ use crate::repository::{Repo, RepoManager};
 use crate::status::ScmChange;
 use crate::types::{
     CommitFile, CommitOrdering, ConfigSnapshot, GitActivityCell, GitAuthor, GitAuthorStat,
-    GitCommitData, GitCommitDetails, GitFileChange, GitHistoryMatch, GitRepoInfo, GitStash,
-    GitSubmoduleNode, GitTagDetails, LogOptions, RefReadOptions, RefSnapshot,
+    GitCommitData, GitCommitDetails, GitFileChange, GitHistoryMatch, GitReflogData, GitRepoInfo,
+    GitRepoStatistics, GitStash, GitSubmoduleNode, GitTagDetails, GitWorktree, LogOptions,
+    RefReadOptions, RefSnapshot,
 };
 use serde::Deserialize;
 
@@ -133,12 +134,16 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Wrap an already-open repository handle.
+    pub fn from_repo(repo: Arc<Repo>) -> Engine {
+        Engine { repo }
+    }
+
     /// Open the repository containing `path` (any path inside the working tree, like
     /// `git rev-parse --show-toplevel`). Fails when the path is not inside a git repository.
     pub fn open(path: impl AsRef<Path>) -> Result<Engine> {
-        let root = crate::repository::repo_root(&path.as_ref().to_string_lossy())?;
         Ok(Engine {
-            repo: RepoManager::global().get(root)?,
+            repo: RepoManager::global().get(path.as_ref())?,
         })
     }
 
@@ -299,6 +304,21 @@ impl Engine {
     /// Commits per day, for an activity heat map.
     pub fn activity(&self) -> Result<Vec<GitActivityCell>> {
         crate::stats::activity_heatmap(&self.repo)
+    }
+
+    /// Both Statistics view series computed in one history walk.
+    pub fn statistics(&self) -> Result<GitRepoStatistics> {
+        crate::stats::repo_statistics(&self.repo)
+    }
+
+    /// One page of a reference's reflog, newest first.
+    pub fn reflog(&self, ref_name: &str, limit: usize) -> Result<GitReflogData> {
+        crate::reflog::read_reflog(&self.repo, ref_name, limit)
+    }
+
+    /// All worktrees (main and linked) of the repository.
+    pub fn worktrees(&self) -> Result<Vec<GitWorktree>> {
+        crate::worktree::list_worktrees(&self.repo)
     }
 }
 

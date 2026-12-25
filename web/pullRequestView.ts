@@ -45,7 +45,7 @@ function showPullRequestDetails(view: GitGraphView, hash: string) {
 		(pr.author !== '' ? '<span class="gg-meta-item">' + escapeHtml(formatStr(strings.prAuthorLabel, pr.author)) + '</span>' : '') +
 		'</div>' +
 		'</div>' +
-		(pr.url !== ''
+		(pr.url !== '' && isSafeHttpUrl(pr.url)
 			? '<a class="gg-open-btn ' + CLASS_EXTERNAL_URL + '" href="' + escapeHtml(pr.url) + '" tabindex="-1">' + SVG_ICONS.linkExternal + strings.prOpenOnHost + '</a>'
 			: '') +
 		'</div>' +

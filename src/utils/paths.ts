@@ -33,21 +33,27 @@ export function pathWithTrailingSlash(path: string) {
 	return path.endsWith('/') ? path : path + '/';
 }
 
+function normCase(p: string): string {
+	return process.platform === 'win32' ? p.toLowerCase() : p;
+}
+
 /**
  * Check whether a path is within the current Visual Studio Code Workspace.
  * @param path The path to check.
  * @returns TRUE => Path is in workspace, FALSE => Path isn't in workspace.
  */
 export function isPathInWorkspace(path: string) {
-	let rootsExact = [], rootsFolder = [], workspaceFolders = vscode.workspace.workspaceFolders;
+	const needle = normCase(path);
+	const workspaceFolders = vscode.workspace.workspaceFolders;
 	if (typeof workspaceFolders !== 'undefined') {
 		for (let i = 0; i < workspaceFolders.length; i++) {
-			let tmpPath = getPathFromUri(workspaceFolders[i].uri);
-			rootsExact.push(tmpPath);
-			rootsFolder.push(pathWithTrailingSlash(tmpPath));
+			const root = normCase(getPathFromUri(workspaceFolders[i].uri));
+			if (needle === root || needle.startsWith(pathWithTrailingSlash(root))) {
+				return true;
+			}
 		}
 	}
-	return rootsExact.indexOf(path) > -1 || rootsFolder.findIndex(x => path.startsWith(x)) > -1;
+	return false;
 }
 
 /**
@@ -87,19 +93,21 @@ export function realpath(path: string, native: boolean = false) {
  */
 export async function resolveToSymbolicPath(path: string) {
 	let workspaceFolders = vscode.workspace.workspaceFolders;
+	const needle = normCase(path);
 	if (typeof workspaceFolders !== 'undefined') {
 		for (let i = 0; i < workspaceFolders.length; i++) {
 			let rootSymPath = getPathFromUri(workspaceFolders[i].uri);
 			let rootCanonicalPath = await realpath(rootSymPath);
-			if (path === rootCanonicalPath) {
+			const rootCanonNorm = normCase(rootCanonicalPath);
+			if (needle === rootCanonNorm) {
 				return rootSymPath;
-			} else if (path.startsWith(rootCanonicalPath + '/')) {
+			} else if (needle.startsWith(rootCanonNorm + '/')) {
 				return rootSymPath + path.substring(rootCanonicalPath.length);
-			} else if (rootCanonicalPath.startsWith(path + '/')) {
+			} else if (rootCanonNorm.startsWith(needle + '/')) {
 				let symPath = rootSymPath;
 				let first = symPath.indexOf('/');
 				while (true) {
-					if (path === symPath || path === await realpath(symPath)) return symPath;
+					if (needle === normCase(symPath) || needle === normCase(await realpath(symPath))) return symPath;
 					let next = symPath.lastIndexOf('/');
 					if (first !== next && next > -1) {
 						symPath = symPath.substring(0, next);

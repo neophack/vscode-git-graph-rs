@@ -7,12 +7,13 @@
 //! by [`line_counts`] — so a commit touching ten thousand files renders its file list immediately
 //! and fills the `+N/-M` counts in as they are computed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use bstr::ByteSlice;
 
 use crate::error::{Error, Result, ResultExt};
-use crate::repository::Repo;
+use crate::repository::{CachedDiffPair, Repo};
 use crate::types::{GitFileChange, GitFileStatus, GitLineCounts, GitStatusFiles, UNCOMMITTED};
 
 /// The similarity below which two files are no longer considered a rename. Matches git's default
@@ -30,9 +31,10 @@ pub fn diff_revisions(repo: &Repo, from: &str, to: &str) -> Result<Vec<GitFileCh
     if to.is_empty() || to == UNCOMMITTED {
         return diff_against_worktree(repo, from);
     }
-    let from_id = repo.resolve_commit(from)?;
-    let to_id = repo.resolve_commit(to)?;
-    diff_commits(repo, Some(from_id), to_id)
+    let git = repo.borrow();
+    let from_id = crate::repository::resolve_commit_in(&git, from)?;
+    let to_id = crate::repository::resolve_commit_in(&git, to)?;
+    diff_commits_in(&git, Some(from_id), to_id)
 }
 
 /// Where a file has been renamed to between a commit and the working tree, or `None` when it has
@@ -64,14 +66,13 @@ pub fn new_path_of_renamed_file(
 pub fn diff_commit(repo: &Repo, hash: &str) -> Result<Vec<GitFileChange>> {
     // The same replacement-objects refusal as [`diff_revisions`], whose commit reads this serves.
     repo.reject_replace_refs()?;
-    let id = repo.resolve_commit(hash)?;
     let git = repo.borrow();
-    let commit = git.find_commit(id).git_ctx("Could not read the commit")?;
+    let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
     let parent = crate::repository::Shallow::of(&git)
         .parents(&commit)
         .first()
         .copied();
-    diff_commits(repo, parent, id)
+    diff_commits_in(&git, parent, commit.id)
 }
 
 /// Diff the trees of two commits, `from` being `None` for the empty tree.
@@ -81,6 +82,15 @@ pub fn diff_commits(
     to: gix::ObjectId,
 ) -> Result<Vec<GitFileChange>> {
     let git = repo.borrow();
+    diff_commits_in(&git, from, to)
+}
+
+/// Diff the trees of two commits against an already-borrowed repository handle.
+pub(crate) fn diff_commits_in(
+    git: &gix::Repository,
+    from: Option<gix::ObjectId>,
+    to: gix::ObjectId,
+) -> Result<Vec<GitFileChange>> {
     let to_tree = git
         .find_commit(to)
         .git_ctx("Could not read the commit")?
@@ -161,20 +171,44 @@ fn diff_against_worktree(repo: &Repo, from: &str) -> Result<Vec<GitFileChange>> 
 /// and a file deleted since the revision and now back on disk untracked is both — the deletion
 /// `git diff` reports and the untracked file the status scan lists.
 fn layer_uncommitted(changes: &mut Vec<GitFileChange>, change: GitFileChange) {
-    let Some(existing) = changes
-        .iter_mut()
-        .find(|existing| existing.new_file_path == change.new_file_path)
+    let Some(idx) = changes
+        .iter()
+        .position(|existing| existing.new_file_path == change.new_file_path)
     else {
         changes.push(change);
         return;
     };
-    // The counts described revision → HEAD, not the whole difference any more.
-    existing.additions = None;
-    existing.deletions = None;
-    match (existing.kind, change.kind) {
-        (GitFileStatus::Deleted, GitFileStatus::Untracked) => changes.push(change),
+    let existing_kind = changes[idx].kind;
+    match (existing_kind, change.kind) {
+        // Added since `from` and deleted in the working tree: absent on both sides.
+        (GitFileStatus::Added, GitFileStatus::Deleted) => {
+            changes.remove(idx);
+        }
+        (GitFileStatus::Deleted, GitFileStatus::Untracked) => {
+            changes[idx].additions = None;
+            changes[idx].deletions = None;
+            changes.push(change);
+        }
+        // A rename landing on a path that was deleted since `from`: the destination is now
+        // modified relative to `from`, and the rename's source path is deleted.
+        (GitFileStatus::Deleted, GitFileStatus::Renamed) => {
+            changes[idx].kind = GitFileStatus::Modified;
+            changes[idx].additions = None;
+            changes[idx].deletions = None;
+            let deleted_src = change.old_file_path;
+            changes.push(GitFileChange {
+                old_file_path: deleted_src.clone(),
+                new_file_path: deleted_src,
+                kind: GitFileStatus::Deleted,
+                additions: None,
+                deletions: None,
+            });
+        }
         (_, GitFileStatus::Deleted) => {
+            let existing = &mut changes[idx];
             existing.kind = GitFileStatus::Deleted;
+            existing.additions = None;
+            existing.deletions = None;
             // A rename whose destination the working tree deleted is a deletion overall — of
             // the file the rename started from, which is what `git diff <revision>` reports
             // for one — so the record must not keep naming the vanished destination.
@@ -182,10 +216,24 @@ fn layer_uncommitted(changes: &mut Vec<GitFileChange>, change: GitFileChange) {
                 existing.new_file_path = existing.old_file_path.clone();
             }
         }
-        (GitFileStatus::Added | GitFileStatus::Renamed, _) => {}
+        (GitFileStatus::Added | GitFileStatus::Renamed, _) => {
+            let existing = &mut changes[idx];
+            existing.additions = None;
+            existing.deletions = None;
+        }
         // Deleted since the revision, then added back to the index: the path exists on both sides.
-        (GitFileStatus::Deleted, _) => existing.kind = GitFileStatus::Modified,
-        (_, kind) => existing.kind = kind,
+        (GitFileStatus::Deleted, _) => {
+            let existing = &mut changes[idx];
+            existing.kind = GitFileStatus::Modified;
+            existing.additions = None;
+            existing.deletions = None;
+        }
+        (_, kind) => {
+            let existing = &mut changes[idx];
+            existing.kind = kind;
+            existing.additions = None;
+            existing.deletions = None;
+        }
     }
 }
 
@@ -268,30 +316,18 @@ pub fn line_counts(
         return Ok(BTreeMap::new());
     }
 
-    let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
-    let to_id = repo.resolve_commit(to)?;
     let git = repo.borrow();
-    let to_tree = git
-        .find_commit(to_id)
-        .git_ctx("Could not read the commit")?
-        .tree()
-        .git_ctx("Could not read the commit tree")?;
+    let to_commit = crate::repository::resolve_commit_object_in(&git, to)?;
+    let to_tree = to_commit.tree().git_ctx("Could not read the commit tree")?;
 
     let from_tree = match from {
-        Some(rev) => {
-            let from_id = repo.resolve_commit(rev)?;
-            git.find_commit(from_id)
-                .git_ctx("Could not read the parent commit")?
-                .tree()
-                .git_ctx("Could not read the parent tree")?
-        }
+        Some(rev) => crate::repository::resolve_commit_object_in(&git, rev)?
+            .tree()
+            .git_ctx("Could not read the parent tree")?,
         // `None` is the commit's first parent — or the empty tree for a root commit, so that a
         // repository's initial commit reports its files as added rather than as unaccounted for.
         None => match crate::repository::Shallow::of(&git)
-            .parents(
-                &git.find_commit(to_id)
-                    .git_ctx("Could not read the commit")?,
-            )
+            .parents(&to_commit)
             .first()
             .copied()
         {
@@ -324,60 +360,79 @@ pub fn line_counts(
         _ => 512 * 1024 * 1024,
     };
 
-    let mut changes = from_tree.changes().git_ctx("Could not diff the trees")?;
-    changes.options(|options| {
-        options.track_rewrites(Some(rewrites()));
-    });
-
-    // Collect the wanted pairs first, count them afterwards. Counting inline in the walk would
-    // read the blobs one by one, and a commit that was just created has all of its objects LOOSE
-    // on disk, where each first read costs milliseconds of file-system overhead — a 200-path
-    // batch took ~2s end to end. Read them from a few threads instead: the reads are independent
-    // and mostly waiting, which parallelism flattens, and a packed repository's reads are already
-    // fast and simply overlap.
-    let mut pairs: Vec<PendingCount> = Vec::new();
-    let outcome = changes.for_each_to_obtain_tree(&to_tree, |change| {
-        // `classify` holds the definition of a path the view lists as a file — in particular it
-        // drops the directory-level tree rewrites, which must never settle a folder path here
-        // even if one is asked for.
-        if classify(&change).is_none() {
-            return Ok::<_, gix::Error>(std::ops::ControlFlow::Continue(()));
+    // Tree OIDs are content-addressed and immutable: caching the full `(from_tree.id, to_tree.id)`
+    // path → blob-pair map once eliminates re-walking a 5,000-file commit tree on every 200-path
+    // background chunk.
+    let diff_map = match repo.cached_tree_diff(from_tree.id, to_tree.id) {
+        Some(cached) => cached,
+        None => {
+            let mut changes = from_tree.changes().git_ctx("Could not diff the trees")?;
+            changes.options(|options| {
+                options.track_rewrites(Some(rewrites()));
+            });
+            let mut map: HashMap<String, CachedDiffPair> = HashMap::new();
+            let outcome = changes.for_each_to_obtain_tree(&to_tree, |change| {
+                // `classify` holds the definition of a path the view lists as a file — in
+                // particular it drops directory-level tree rewrites, which must never settle a
+                // folder path here even if one is asked for.
+                if classify(&change).is_none() {
+                    return Ok::<_, gix::Error>(std::ops::ControlFlow::Continue(()));
+                }
+                let counts = gitlink_line_counts(&change);
+                let (old_id, new_id) = match (&counts, &change) {
+                    (Some(_), _) => (None, None),
+                    (_, gix::object::tree::diff::Change::Addition { .. }) => {
+                        (None, Some(change.id().detach()))
+                    }
+                    (_, gix::object::tree::diff::Change::Deletion { .. }) => {
+                        (Some(change.id().detach()), None)
+                    }
+                    (
+                        _,
+                        gix::object::tree::diff::Change::Modification {
+                            previous_id, id, ..
+                        },
+                    ) => (Some(previous_id.detach()), Some(id.detach())),
+                    (_, gix::object::tree::diff::Change::Rewrite { source_id, id, .. }) => {
+                        (Some(source_id.detach()), Some(id.detach()))
+                    }
+                };
+                map.insert(
+                    change.location().to_string(),
+                    CachedDiffPair {
+                        old_id,
+                        new_id,
+                        settled: counts,
+                    },
+                );
+                Ok::<_, gix::Error>(std::ops::ControlFlow::Continue(()))
+            });
+            outcome.map_err(|e| Error::git(format!("Could not diff the trees: {e}")))?;
+            let arc = Arc::new(map);
+            repo.store_tree_diff(from_tree.id, to_tree.id, Arc::clone(&arc));
+            arc
         }
-        if !wanted.contains(change.location().to_str_lossy().as_ref()) {
-            return Ok::<_, gix::Error>(std::ops::ControlFlow::Continue(()));
-        }
-        // A submodule's numstat is the one `Subproject commit <hash>` line, computed from the
-        // modes alone — no blob to read, so its counts are settled right here.
-        let counts = gitlink_line_counts(&change);
-        let (old_id, new_id) = match (&counts, &change) {
-            (Some(_), _) => (None, None),
-            (_, gix::object::tree::diff::Change::Addition { .. }) => {
-                (None, Some(change.id().detach()))
-            }
-            (_, gix::object::tree::diff::Change::Deletion { .. }) => {
-                (Some(change.id().detach()), None)
-            }
-            (
-                _,
-                gix::object::tree::diff::Change::Modification {
-                    previous_id, id, ..
-                },
-            ) => (Some(previous_id.detach()), Some(id.detach())),
-            (_, gix::object::tree::diff::Change::Rewrite { source_id, id, .. }) => {
-                (Some(source_id.detach()), Some(id.detach()))
-            }
-        };
-        pairs.push(PendingCount {
-            path: change.location().to_string(),
-            old_id,
-            new_id,
-            settled: counts,
-        });
-        Ok::<_, gix::Error>(std::ops::ControlFlow::Continue(()))
-    });
-    outcome.map_err(|e| Error::git(format!("Could not diff the trees: {e}")))?;
+    };
 
-    Ok(count_pairs(repo, pairs, algorithm, large_file_threshold))
+    let mut pairs: Vec<PendingCount> = Vec::with_capacity(paths.len());
+    for path in paths {
+        if let Some(entry) = diff_map.get(path.as_str()) {
+            pairs.push(PendingCount {
+                path: path.clone(),
+                old_id: entry.old_id,
+                new_id: entry.new_id,
+                settled: entry.settled,
+            });
+        }
+    }
+
+    Ok(count_pairs(
+        repo,
+        &git,
+        pairs,
+        algorithm,
+        large_file_threshold,
+    ))
 }
 
 /// One requested path whose counts are not settled yet: a submodule's are (they need no blob
@@ -391,28 +446,49 @@ struct PendingCount {
 
 /// The number of threads the counting reads may spread over, bounded so a huge batch does not
 /// queue hundreds of file opens against the file system.
-const COUNT_READ_THREADS: usize = 16;
+const COUNT_READ_THREADS: usize = 8;
 
-/// Read and count every pending pair, spreading the blob reads over [`COUNT_READ_THREADS`] threads.
+/// Below this batch size, spawning OS threads costs more than counting directly on the warm
+/// borrowed handle.
+const INLINE_COUNT_THRESHOLD: usize = 48;
+
+/// Read and count every pending pair, counting small batches inline on the warm handle and
+/// spreading larger batches over worker threads.
 ///
 /// A blob that cannot be read reports `None` counts, exactly as the platform path did.
 fn count_pairs(
     repo: &Repo,
+    git: &gix::Repository,
     pairs: Vec<PendingCount>,
     algorithm: gix::diff::blob::Algorithm,
     large_file_threshold: u64,
 ) -> BTreeMap<String, GitLineCounts> {
     let mut counted: BTreeMap<String, GitLineCounts> = BTreeMap::new();
-    let threads = COUNT_READ_THREADS.min(pairs.len().max(1));
+    if pairs.is_empty() {
+        return counted;
+    }
+    if pairs.len() < INLINE_COUNT_THRESHOLD {
+        for pending in pairs {
+            let counts = pending.settled.unwrap_or_else(|| {
+                blob_counts_by_id(
+                    git,
+                    pending.old_id,
+                    pending.new_id,
+                    algorithm,
+                    large_file_threshold,
+                )
+            });
+            counted.insert(pending.path, counts);
+        }
+        return counted;
+    }
+    let threads = COUNT_READ_THREADS.min(pairs.len().div_ceil(24).max(2));
     let chunk_size = pairs.len().div_ceil(threads);
     std::thread::scope(|scope| {
         let mut results: Vec<std::thread::ScopedJoinHandle<Vec<(String, GitLineCounts)>>> =
             Vec::new();
         for chunk in pairs.chunks(chunk_size.max(1)) {
             results.push(scope.spawn(|| {
-                // Each thread gets its own thread-local view of the shared handle: the
-                // thread-local repositories carry non-Sync caches, the thread-safe handle they
-                // are built from is what makes the sharing sound.
                 let git = repo.borrow_uncached();
                 chunk
                     .iter()
@@ -432,8 +508,10 @@ fn count_pairs(
             }));
         }
         for handle in results {
-            for (path, counts) in handle.join().expect("counting thread") {
-                counted.insert(path, counts);
+            if let Ok(chunk_counts) = handle.join() {
+                for (path, counts) in chunk_counts {
+                    counted.insert(path, counts);
+                }
             }
         }
     });
@@ -459,6 +537,21 @@ fn gitlink_line_counts(
     change: &gix::object::tree::diff::Change<'_, '_, '_>,
 ) -> Option<GitLineCounts> {
     use gix::object::tree::diff::Change;
+    if let Change::Rewrite {
+        entry_mode,
+        source_entry_mode,
+        source_id,
+        id,
+        ..
+    } = change
+    {
+        if source_entry_mode.is_commit() && entry_mode.is_commit() && source_id == id {
+            return Some(GitLineCounts {
+                additions: Some(0),
+                deletions: Some(0),
+            });
+        }
+    }
     let (before, after) = match change {
         Change::Addition { entry_mode, .. } => (false, entry_mode.is_commit()),
         Change::Deletion { entry_mode, .. } => (entry_mode.is_commit(), false),
@@ -504,35 +597,42 @@ fn blob_counts_by_id(
     algorithm: gix::diff::blob::Algorithm,
     large_file_threshold: u64,
 ) -> GitLineCounts {
-    fn read(git: &gix::Repository, id: Option<gix::ObjectId>) -> Option<Vec<u8>> {
-        id.and_then(|id| git.find_object(id).ok())
-            .map(|object| object.data.to_vec())
-    }
-    let old = read(git, old_id);
-    let new = read(git, new_id);
-
-    let binary = |data: Option<&[u8]>| match data {
-        Some(data) => {
-            (large_file_threshold > 0 && data.len() as u64 > large_file_threshold)
-                || data[..data.len().min(BINARY_FIRSTLOOK_BYTES)].contains(&0)
-        }
-        None => false,
-    };
-    let mut counts = GitLineCounts {
+    let unknown = GitLineCounts {
         additions: None,
         deletions: None,
     };
+    // Distinguish "absent side" (`Ok(None)`) from "unreadable or oversized blob" (`Err(())`).
+    let read = |id: Option<gix::ObjectId>| -> std::result::Result<Option<Vec<u8>>, ()> {
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let size = git.find_header(id).map_err(|_| ())?.size();
+        if large_file_threshold > 0 && size >= large_file_threshold {
+            return Err(());
+        }
+        let object = git.find_object(id).map_err(|_| ())?;
+        Ok(Some(object.detach().data))
+    };
+    let (Ok(old), Ok(new)) = (read(old_id), read(new_id)) else {
+        return unknown;
+    };
+
+    let binary = |data: Option<&[u8]>| match data {
+        Some(data) => data[..data.len().min(BINARY_FIRSTLOOK_BYTES)].contains(&0),
+        None => false,
+    };
     if binary(old.as_deref()) || binary(new.as_deref()) {
-        return counts;
+        return unknown;
     }
     let input = gix::diff::blob::InternedInput::new(
         old.as_deref().unwrap_or(&[]),
         new.as_deref().unwrap_or(&[]),
     );
     let diff = gix::diff::blob::Diff::compute(algorithm, &input);
-    counts.additions = Some(diff.count_additions());
-    counts.deletions = Some(diff.count_removals());
-    counts
+    GitLineCounts {
+        additions: Some(diff.count_additions()),
+        deletions: Some(diff.count_removals()),
+    }
 }
 
 /// Turn one tree change into a file change record, or `None` for changes the view does not list.
