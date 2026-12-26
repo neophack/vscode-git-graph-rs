@@ -494,27 +494,74 @@ describe('Visual Studio Code command wrappers', () => {
 		}
 	});
 
-	it('openGitTerminal adds the Git directory to PATH, runs the command and honours the configured shell', () => {
-		const sep = process.platform === 'win32' ? ';' : ':';
-		vscode.terminals.length = 0;
-		utils.openGitTerminal('/repo', '/opt/git/bin/git', 'rebase -i HEAD~3', 'Rebase');
-		let terminal = vscode.terminals[0];
-		assert.equal(terminal.options.cwd, '/repo');
-		assert.equal(terminal.options.name, t('terminalName', 'Rebase'));
-		assert.ok(terminal.options.env.PATH.endsWith(sep + path.dirname('/opt/git/bin/git')), terminal.options.env.PATH);
-		assert.equal(terminal.options.shellPath, undefined);
-		assert.deepEqual(terminal.sent, ['git rebase -i HEAD~3']);
-		assert.equal(terminal.shown, 1);
+	it('isDirInPath normalises separators, quotes and case per platform', () => {
+		// POSIX: case-sensitive, colon-separated, trailing slashes stripped except root
+		assert.equal(utils.isDirInPath('/usr/bin', '/opt/bin:/usr/bin:/bin', false), true);
+		assert.equal(utils.isDirInPath('/usr/bin', '/opt/bin:/usr/bin/:/bin', false), true);
+		assert.equal(utils.isDirInPath('/usr/bin/', '/opt/bin:/usr/bin:/bin', false), true);
+		assert.equal(utils.isDirInPath('/', '/:/usr/bin', false), true);
+		assert.equal(utils.isDirInPath('/Usr/Bin', '/usr/bin:/bin', false), false);
+		assert.equal(utils.isDirInPath('/opt/custom/bin', '/usr/bin:/bin', false), false);
+		assert.equal(utils.isDirInPath('/usr/bin', '', false), false);
 
-		vscode.settings.integratedTerminalShell = '/bin/zsh';
+		// Windows: case-insensitive, semicolon-separated, quotes and slash direction normalised
+		assert.equal(utils.isDirInPath('C:\\Program Files\\Git\\cmd', 'C:\\Windows\\System32;c:\\program files\\git\\cmd\\;', true), true);
+		assert.equal(utils.isDirInPath('C:/Program Files/Git/cmd', '"C:\\Program Files\\Git\\cmd";C:\\Windows', true), true);
+		assert.equal(utils.isDirInPath('C:\\', 'C:\\;C:\\Windows', true), true);
+		assert.equal(utils.isDirInPath('D:\\portable\\git\\cmd', 'C:\\Windows\\System32;C:\\Program Files\\Git\\cmd', true), false);
+	});
+
+	it('openGitTerminal preserves native terminal PATH unless gitPath is an absolute path outside PATH', () => {
+		const sep = process.platform === 'win32' ? ';' : ':';
+		const origPath = process.env.PATH;
+		const origRemoteName = vscode.env.remoteName;
 		try {
-			utils.openGitTerminal('/repo', '/opt/git/bin/git', null, 'Shell');
+			// 1. Relative gitPath (Linux / Dev Container default `'git'`): never override options.env
+			vscode.terminals.length = 0;
+			utils.openGitTerminal('/repo', 'git', 'rebase --interactive abc1234', 'Rebase');
+			assert.equal(vscode.terminals[0].options.env, undefined, 'relative gitPath must not overwrite terminal PATH');
+			assert.deepEqual(vscode.terminals[0].sent, ['git rebase --interactive abc1234']);
+
+			// 2. Absolute gitPath whose directory is ALREADY in PATH: never override options.env
+			const existingDir = process.platform === 'win32' ? 'C:\\Program Files\\Git\\cmd' : '/usr/bin';
+			const existingGit = process.platform === 'win32' ? 'C:\\Program Files\\Git\\cmd\\git.exe' : '/usr/bin/git';
+			process.env.PATH = (process.platform === 'win32' ? 'C:\\Windows\\System32' : '/bin') + sep + existingDir + sep;
+			utils.openGitTerminal('/repo', existingGit, 'rebase --interactive abc1234', 'Rebase');
+			assert.equal(vscode.terminals[1].options.env, undefined, 'gitPath already in PATH must not overwrite terminal PATH');
+
+			// 3. Absolute gitPath NOT in PATH (local window): append dir without duplicating trailing separator
+			utils.openGitTerminal('/repo', '/opt/git/bin/git', 'rebase -i HEAD~3', 'Rebase');
+			let terminal = vscode.terminals[2];
+			assert.equal(terminal.options.cwd, '/repo');
+			assert.equal(terminal.options.name, t('terminalName', 'Rebase'));
+			assert.ok(terminal.options.env.PATH.endsWith(sep + path.dirname('/opt/git/bin/git')), terminal.options.env.PATH);
+			assert.ok(!terminal.options.env.PATH.includes(sep + sep), 'must not produce an empty double separator: ' + terminal.options.env.PATH);
+			assert.equal(terminal.options.shellPath, undefined);
+			assert.deepEqual(terminal.sent, ['git rebase -i HEAD~3']);
+			assert.equal(terminal.shown, 1);
+
+			// 4. Absolute gitPath NOT in PATH inside a Remote / Dev Container window: use ${env:PATH}
+			//    so VS Code expands against the remote terminal baseEnv (keeping bin/remote-cli)
+			vscode.env.remoteName = 'dev-container';
+			utils.openGitTerminal('/repo', '/opt/custom-git/bin/git', 'rebase -i HEAD~3', 'Rebase');
+			assert.equal(vscode.terminals[3].options.env.PATH, '${env:PATH}' + sep + path.dirname('/opt/custom-git/bin/git'));
+			delete vscode.env.remoteName;
+
+			// 5. Honours integratedTerminalShell and null command
+			vscode.settings.integratedTerminalShell = '/bin/zsh';
+			try {
+				utils.openGitTerminal('/repo', '/opt/git/bin/git', null, 'Shell');
+			} finally {
+				delete vscode.settings.integratedTerminalShell;
+			}
+			terminal = vscode.terminals[4];
+			assert.equal(terminal.options.shellPath, '/bin/zsh');
+			assert.deepEqual(terminal.sent, []);
 		} finally {
-			delete vscode.settings.integratedTerminalShell;
+			process.env.PATH = origPath;
+			if (origRemoteName === undefined) delete vscode.env.remoteName;
+			else vscode.env.remoteName = origRemoteName;
 		}
-		terminal = vscode.terminals[1];
-		assert.equal(terminal.options.shellPath, '/bin/zsh');
-		assert.deepEqual(terminal.sent, []);
 	});
 
 	it('showInformationMessage / showErrorMessage swallow editor failures', async () => {

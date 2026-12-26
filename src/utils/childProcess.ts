@@ -54,6 +54,30 @@ export function createAbortController(): AbortControllerLike {
 }
 
 /**
+ * Check whether `dir` is already listed in a PATH-style environment variable string.
+ * On Windows, entries are compared case-insensitively with optional surrounding quotes and
+ * slash direction normalised.
+ */
+export function isDirInPath(dir: string, envPath: string, windows: boolean = isWindows()): boolean {
+	const sep = windows ? ';' : ':';
+	const normalise = (p: string): string => {
+		let s = p.trim();
+		if (windows && s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+			s = s.slice(1, -1).trim();
+		}
+		if (windows) s = s.replace(/\//g, '\\');
+		while (s.length > 1 && (s.endsWith('/') || (windows && s.endsWith('\\')))) {
+			if (windows && /^[a-zA-Z]:\\$/.test(s)) break;
+			s = s.slice(0, -1);
+		}
+		return windows ? s.toLowerCase() : s;
+	};
+	const target = normalise(dir);
+	if (target === '') return false;
+	return envPath.split(sep).some((entry) => entry !== '' && normalise(entry) === target);
+}
+
+/**
  * Open a new terminal, set up the Git executable, and optionally run a command.
  * @param cwd The working directory for the terminal.
  * @param gitPath The path of the Git executable.
@@ -61,17 +85,33 @@ export function createAbortController(): AbortControllerLike {
  * @param name The name for the terminal.
  */
 export function openGitTerminal(cwd: string, gitPath: string, command: string | null, name: string) {
-	let p = process.env['PATH'] || '', sep = isWindows() ? ';' : ':';
-	if (path.isAbsolute(gitPath)) {
-		const dir = path.dirname(gitPath);
-		p = p !== '' ? p + sep + dir : dir;
-	}
-
 	const options: vscode.TerminalOptions = {
 		cwd: cwd,
-		name: t('terminalName', name),
-		env: { 'PATH': p }
+		name: t('terminalName', name)
 	};
+
+	// Only override PATH when gitPath is an absolute path whose directory is not already in PATH.
+	// Unconditionally passing `env: { PATH: process.env.PATH }` replaces the terminal's own PATH,
+	// stripping VS Code Server's `bin/remote-cli` in Dev Containers / Remote-SSH / WSL as well as
+	// any `terminal.integrated.env.*` entries.
+	if (path.isAbsolute(gitPath)) {
+		const windows = isWindows();
+		const sep = windows ? ';' : ':';
+		const dir = path.dirname(gitPath);
+		const currentPath = process.env['PATH'] || '';
+		if (!isDirInPath(dir, currentPath, windows)) {
+			const remoteName = (<{ remoteName?: string }>(<unknown>vscode.env)).remoteName;
+			if (typeof remoteName === 'string' && remoteName !== '') {
+				// In remote windows (Dev Containers / SSH / WSL), `${env:PATH}` expands against
+				// the remote terminal's baseEnv, which already includes `bin/remote-cli`.
+				options.env = { 'PATH': '${env:PATH}' + sep + dir };
+			} else {
+				const p = currentPath === '' ? dir : (currentPath.endsWith(sep) ? currentPath + dir : currentPath + sep + dir);
+				options.env = { 'PATH': p };
+			}
+		}
+	}
+
 	const shell = getConfig().integratedTerminalShell;
 	if (shell !== '') options.shellPath = shell;
 
