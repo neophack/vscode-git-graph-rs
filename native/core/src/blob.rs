@@ -208,7 +208,7 @@ fn working_tree_path(repo: &Repo, file_path: &str) -> Result<std::path::PathBuf>
         )));
     }
     // Check that the parent directory (or nearest existing ancestor) canonicalises inside the
-    // canonical working tree root so symlinked intermediate dirs cannot escape.
+    // canonical working tree root (and outside `.git`) so symlinked intermediate dirs cannot escape.
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut check = joined.parent();
     while let Some(dir) = check {
@@ -216,6 +216,21 @@ fn working_tree_path(repo: &Repo, file_path: &str) -> Result<std::path::PathBuf>
             if !canon_dir.starts_with(&canon_root) {
                 return Err(Error::git(format!(
                     "'{file_path}' escapes the working tree via symlink"
+                )));
+            }
+            if canon_dir
+                .strip_prefix(&canon_root)
+                .ok()
+                .and_then(|rel| rel.components().next())
+                .is_some_and(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(name) if name.eq_ignore_ascii_case(".git")
+                    )
+                })
+            {
+                return Err(Error::git(format!(
+                    "'{file_path}' points inside repository metadata"
                 )));
             }
             break;

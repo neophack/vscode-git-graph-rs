@@ -408,27 +408,98 @@ fn a_working_tree_file_above_the_read_cap_is_refused_before_it_is_read() {
         );
     }
 
-    // Symlink pointing outside the working tree must also be refused (skip on Windows if
-    // unprivileged symlink creation is disallowed by OS policy).
-    let external = tempfile::NamedTempFile::new().expect("could not create external temp file");
-    std::fs::write(external.path(), "secret\n").unwrap();
-    let link_path = repo.path().join("escape_link.txt");
+    // Symlinks pointing outside the working tree must never leak external file contents:
+    // - A file symlink is read as its link target (matching Git's mode-120000 blob) rather than
+    //   followed.
+    // - A symlinked/junctioned parent directory redirecting outside the working tree is refused.
+    let external_dir = tempfile::tempdir().expect("could not create external temp dir");
+    let external_file = external_dir.path().join("secret.txt");
+    std::fs::write(&external_file, "secret\n").unwrap();
+
+    let file_link = repo.path().join("escape_link.txt");
     #[cfg(unix)]
-    let link_result = std::os::unix::fs::symlink(external.path(), &link_path);
+    let file_link_result = std::os::unix::fs::symlink(&external_file, &file_link);
     #[cfg(windows)]
-    let link_result = std::os::windows::fs::symlink_file(external.path(), &link_path);
-    match link_result {
+    let file_link_result = std::os::windows::fs::symlink_file(&external_file, &file_link);
+    match file_link_result {
         Ok(()) => {
-            let error = blob::working_tree_file(&engine, "escape_link.txt").unwrap_err();
+            let file = blob::working_tree_file(&engine, "escape_link.txt")
+                .expect("working_tree_file should read a file symlink as its link target");
+            assert!(!file.binary);
+            assert_ne!(
+                file.contents.as_deref(),
+                Some("secret\n"),
+                "working_tree_file must not follow a file symlink to read external contents"
+            );
             assert!(
-                error.to_string().contains("escapes"),
-                "expected symlink escape error, got: {error}"
+                file.contents
+                    .as_deref()
+                    .is_some_and(|target| target.contains("secret.txt")),
+                "expected symlink target path, got: {:?}",
+                file.contents
             );
         }
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
         Err(err) if cfg!(windows) && err.raw_os_error() == Some(1314) => {}
-        Err(err) => panic!("could not create symlink fixture: {err}"),
+        Err(err) => panic!("could not create file symlink fixture: {err}"),
     }
+
+    let dir_link = repo.path().join("escape_dir");
+    if create_dir_link(external_dir.path(), &dir_link) {
+        let error = blob::working_tree_file(&engine, "escape_dir/secret.txt").unwrap_err();
+        assert!(
+            error.to_string().contains("escapes"),
+            "expected symlink escape error, got: {error}"
+        );
+        remove_dir_link(&dir_link);
+    }
+
+    let git_dir_link = repo.path().join("dotgit_link");
+    if create_dir_link(&repo.path().join(".git"), &git_dir_link) {
+        let error = blob::working_tree_file(&engine, "dotgit_link/HEAD").unwrap_err();
+        assert!(
+            error.to_string().contains("metadata"),
+            "expected repository metadata error, got: {error}"
+        );
+        remove_dir_link(&git_dir_link);
+    }
+}
+
+fn create_dir_link(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+            .expect("could not create directory symlink fixture");
+        true
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => true,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                // Fall back to an NTFS directory junction, which works without elevated symlink
+                // privileges so parent-directory escape rejection is exercised on unprivileged
+                // Windows machines too.
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            }
+            Err(err) => panic!("could not create directory symlink fixture: {err}"),
+        }
+    }
+}
+
+fn remove_dir_link(link: &std::path::Path) {
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(link);
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(link);
 }
 
 #[test]
