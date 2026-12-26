@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "git-graph-core"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "base64",
  "bstr",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "git-graph-node"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "git-graph-core",
  "napi",
