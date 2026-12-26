@@ -3204,11 +3204,16 @@ window.addEventListener('load', () => {
 			case 'commitFileCounts':
 				applyLineCounts(gitGraph, msg);
 				break;
-			case 'lossWarning':
+			case 'lossWarning': {
+				const retryAction = pendingActionLabel;
 				// The standard data-loss warning: confirm re-sends the original request with its
 				// confirmed flag set, so the action runs without asking again
-				dialog.showDataLossWarning(msg.message, () => sendMessage(msg.retry));
+				dialog.showDataLossWarning(msg.message, () => {
+					if (retryAction !== null) dialog.showActionRunning(retryAction);
+					sendMessage(msg.retry);
+				});
 				break;
+			}
 			case 'countCommitsBefore':
 				gitGraph.processCountCommitsBefore(msg);
 				break;
@@ -3714,15 +3719,38 @@ function getDataLossRisk(msg: GG.RequestMessage): string | null {
 	}
 }
 
-function runAction(msg: GG.RequestMessage, action: string) {
-	const risk = getDataLossRisk(msg);
-	if (risk !== null) {
-		dialog.showDataLossWarning(risk, () => {
-			dialog.showActionRunning(action);
-			sendMessage(msg);
-		});
-		return;
+let pendingActionLabel: string | null = null;
+
+/**
+ * Mark requests whose host-side `LossWarning` covers the exact same hazard already confirmed
+ * in the webview's `getDataLossRisk` dialog so the user is never shown the mascot warning twice
+ * for one action. (`createBranch` is excluded: its webview risk is `force` replacing a branch,
+ * while its host risk is `checkout` stranding detached-HEAD commits.)
+ */
+function markConfirmedIfCoveredByWebviewRisk(msg: GG.RequestMessage): GG.RequestMessage {
+	switch (msg.command) {
+		case 'pushBranch':
+		case 'resetToCommit':
+		case 'fetchIntoLocalBranch':
+			return { ...msg, confirmed: true };
+		default:
+			return msg;
 	}
+}
+
+function runAction(msg: GG.RequestMessage, action: string) {
+	if (initialState.config.confirmDataLoss) {
+		const risk = getDataLossRisk(msg);
+		if (risk !== null) {
+			dialog.showDataLossWarning(risk, () => {
+				pendingActionLabel = action;
+				dialog.showActionRunning(action);
+				sendMessage(markConfirmedIfCoveredByWebviewRisk(msg));
+			});
+			return;
+		}
+	}
+	pendingActionLabel = action;
 	dialog.showActionRunning(action);
 	sendMessage(msg);
 }

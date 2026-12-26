@@ -17,6 +17,7 @@ import { after, before, describe, it } from 'node:test';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /* The stand-in for the extension host (src/dataSource.ts only transitively requires 'vscode'). */
+const configOverrides = new Map();
 const vscodeStub = {
 	Uri: { file: (p) => ({ fsPath: p, path: p }) },
 	env: { language: 'en' },
@@ -27,8 +28,8 @@ const vscodeStub = {
 	},
 	workspace: {
 		getConfiguration: () => ({
-			get: (_section, defaultValue) => defaultValue,
-			has: () => false,
+			get: (section, defaultValue) => (configOverrides.has(section) ? configOverrides.get(section) : defaultValue),
+			has: (section) => configOverrides.has(section),
 			inspect: () => undefined,
 			update: () => Promise.resolve()
 		})
@@ -538,5 +539,81 @@ describe('a stash keeps the detached commits: which switches lose data and which
 		} finally {
 			fs.rmSync(emptyRepoPath, { recursive: true, force: true });
 		}
+	});
+});
+
+describe('confirmDataLoss = false disables host-side data-loss warnings (issue #28)', () => {
+	let dataSource;
+	let repoPath;
+	let remotePath;
+	let mainTip;
+
+	const git = (args, cwd = repoPath) =>
+		execFileSync('git', args, {
+			cwd,
+			encoding: 'utf8',
+			env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', HOME: repoPath }
+		});
+	const head = () => git(['rev-parse', 'HEAD']).trim();
+	const isDirty = () => git(['status', '--porcelain']).trim() !== '';
+
+	before(() => {
+		repoPath = fs.mkdtempSync(path.join(os.tmpdir(), 'git-graph-rs-noconfirm-'));
+		process.env.GIT_CONFIG_NOSYSTEM = '1';
+		process.env.HOME = repoPath;
+
+		git(['init', '--quiet', '--initial-branch=main']);
+		git(['config', 'user.name', 'Test User']);
+		git(['config', 'user.email', 'test@example.com']);
+		git(['config', 'commit.gpgsign', 'false']);
+		fs.writeFileSync(path.join(repoPath, 'a.txt'), 'one\n');
+		git(['add', '-A']);
+		git(['commit', '--quiet', '-m', 'first']);
+		mainTip = head();
+
+		remotePath = fs.mkdtempSync(path.join(os.tmpdir(), 'git-graph-rs-noconfirm-remote-'));
+		git(['init', '--quiet', '--bare', remotePath], remotePath);
+		git(['remote', 'add', 'origin', remotePath]);
+		git(['push', '--quiet', '-u', 'origin', 'main']);
+
+		dataSource = makeDataSource();
+	});
+
+	after(() => {
+		configOverrides.clear();
+		dataSource?.dispose();
+		if (repoPath) fs.rmSync(repoPath, { recursive: true, force: true });
+		if (remotePath) fs.rmSync(remotePath, { recursive: true, force: true });
+	});
+
+	it('lets detached checkout, dirty hard reset and force push run directly without LossWarning', async () => {
+		configOverrides.set('confirmDataLoss', false);
+		try {
+			// Detached commit + checkoutBranch without confirmed flag
+			git(['checkout', '--quiet', '--detach', mainTip]);
+			fs.writeFileSync(path.join(repoPath, 'b.txt'), 'detached\n');
+			git(['add', '-A']);
+			git(['commit', '--quiet', '-m', 'detached commit']);
+			const checkoutResult = await dataSource.checkoutBranch(repoPath, 'main', null);
+			assert.equal(checkoutResult, null, 'checkoutBranch runs without warning when confirmDataLoss is false');
+			assert.equal(head(), mainTip);
+
+			// Dirty hard reset without confirmed flag
+			fs.writeFileSync(path.join(repoPath, 'a.txt'), 'dirty\n');
+			assert.ok(isDirty());
+			const resetResult = await dataSource.resetToCommit(repoPath, mainTip, 'hard');
+			assert.equal(resetResult, null, 'hard reset runs without warning when confirmDataLoss is false');
+			assert.ok(!isDirty());
+
+			// Force push without confirmed flag
+			const pushResults = await dataSource.pushBranchToMultipleRemotes(repoPath, 'main', ['origin'], false, 'force');
+			assert.deepEqual(pushResults, [null], 'force push runs without warning when confirmDataLoss is false');
+		} finally {
+			configOverrides.clear();
+		}
+
+		// Re-enabling (default true) brings warnings back immediately
+		const warning = await dataSource.pushBranch(repoPath, 'main', 'origin', false, 'force');
+		assert.ok(isWarning(warning), 'warning returns as soon as confirmDataLoss is back to true');
 	});
 });

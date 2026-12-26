@@ -1646,7 +1646,7 @@ export class DataSource extends Disposable {
 		// A force push rewrites the remote's history: what the remote has that the push does not
 		// contain becomes unreachable there. (--force-with-lease is the guarded variant, asked for
 		// as such, and is not confirmed a second time.)
-		if (mode === GitPushBranchMode.Force && !confirmed) {
+		if (mode === GitPushBranchMode.Force && !this.shouldSkipLossWarning(confirmed)) {
 			return { message: t('forcePushOverwrites', branchName, remote) };
 		}
 
@@ -1672,7 +1672,7 @@ export class DataSource extends Disposable {
 		if (remotes.length === 0) {
 			return ['No remote(s) were specified to push the branch ' + branchName + ' to.'];
 		}
-		if (mode === GitPushBranchMode.Force && !confirmed) {
+		if (mode === GitPushBranchMode.Force && !this.shouldSkipLossWarning(confirmed)) {
 			const unsafeBranch = DataSource.checkUnsafeGitArgs(['branchName', branchName, 'ref']);
 			if (unsafeBranch !== null) return [unsafeBranch];
 			return [{ message: t('forcePushOverwrites', branchName, remotes.join(', ')) }];
@@ -1756,7 +1756,7 @@ export class DataSource extends Disposable {
 	public async checkoutBranch(repo: string, branchName: string, remoteBranch: string | null, confirmed: boolean = false): Promise<ErrorInfo | LossWarning> {
 		const unsafeArgs = DataSource.checkUnsafeGitArgs(['branchName', branchName, 'ref'], ['remoteBranch', remoteBranch, 'ref']);
 		if (unsafeArgs !== null) return unsafeArgs;
-		if (!confirmed) {
+		if (!this.shouldSkipLossWarning(confirmed)) {
 			const warning = await this.detachedCommitsLossWarning(repo);
 			if (warning !== null) return warning;
 		}
@@ -1787,6 +1787,14 @@ export class DataSource extends Disposable {
 			repo,
 			(out) => parseInt(out, 10)
 		).catch(() => 0);
+	}
+
+	/**
+	 * Whether a data-loss warning should be bypassed: either the caller already confirmed it,
+	 * or the user disabled `git-graph-rs.confirmDataLoss`.
+	 */
+	private shouldSkipLossWarning(confirmed: boolean): boolean {
+		return confirmed || !getConfig().confirmDataLoss;
 	}
 
 	/**
@@ -1840,7 +1848,7 @@ export class DataSource extends Disposable {
 		// as a second step, and a warning returned there would sit at statuses[1] — behind the
 		// successful branch creation — where the view's warning forwarding (which reads the first
 		// element) would miss it and show the warning object as an error string instead.
-		if (checkout && !confirmed) {
+		if (checkout && !this.shouldSkipLossWarning(confirmed)) {
 			const warning = await this.detachedCommitsLossWarning(repo, commitHash);
 			if (warning !== null) return [warning];
 		}
@@ -1920,7 +1928,7 @@ export class DataSource extends Disposable {
 
 			// A forced fetch-into-the-current-branch is a hard reset: uncommitted changes are
 			// discarded irrecoverably, so the same loss warning the reset action shows applies.
-			if (!confirmed) {
+			if (!this.shouldSkipLossWarning(confirmed)) {
 				const warning = await this.hardResetLossWarning(repo);
 				if (warning !== null) return warning;
 			}
@@ -2145,7 +2153,7 @@ export class DataSource extends Disposable {
 		if (unsafeArgs !== null) return unsafeArgs;
 		// Moving to another commit strands the current detached position's own commits just as
 		// switching to a branch does.
-		if (!confirmed) {
+		if (!this.shouldSkipLossWarning(confirmed)) {
 			const warning = await this.detachedCommitsLossWarning(repo);
 			if (warning !== null) return warning;
 		}
@@ -2255,7 +2263,7 @@ export class DataSource extends Disposable {
 			const unsafeArgs = DataSource.checkUnsafeGitArgs(['commit', commit, 'hash']);
 			if (unsafeArgs !== null) return unsafeArgs;
 			// A hard reset to a commit throws away whatever the working tree holds, unasked
-			if (resetMode === GitResetMode.Hard && !confirmed) {
+			if (resetMode === GitResetMode.Hard && !this.shouldSkipLossWarning(confirmed)) {
 				const warning = await this.hardResetLossWarning(repo);
 				if (warning !== null) return warning;
 			}
@@ -2590,7 +2598,7 @@ export class DataSource extends Disposable {
 		if (unsafeArgs !== null) return unsafeArgs;
 		// `stash branch` moves HEAD to the new branch, rooted at the stash's base commit: exactly
 		// like `checkout`, it strands the current detached position's own commits when there is one.
-		if (!confirmed) {
+		if (!this.shouldSkipLossWarning(confirmed)) {
 			const warning = await this.detachedCommitsLossWarning(repo);
 			if (warning !== null) return warning;
 		}

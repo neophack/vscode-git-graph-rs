@@ -59,6 +59,7 @@ export interface GitGraphViewConfig {
 	readonly commitAuthors: ReadonlyArray<CommitAuthor>;
 	readonly commitDetailsView: CommitDetailsViewConfig;
 	readonly commitOrdering: CommitOrdering;
+	readonly confirmDataLoss: boolean;
 	readonly contextMenuActionsVisibility: ContextMenuActionsVisibility;
 	readonly customBranchGlobPatterns: ReadonlyArray<CustomBranchGlobPattern>;
 	readonly customEmojiShortcodeMappings: ReadonlyArray<CustomEmojiShortcodeMapping>;

@@ -199,8 +199,9 @@ const WRITABLE_GLOBAL_SETTINGS: { readonly [setting: string]: (value: any) => bo
 	/* Review Integration */
 	'pullRequests.enabled': isBoolean,
 
-	/* Repository Watching */
+	/* Repository Watching & Safety */
 	'repository.autoRefresh': isBoolean,
+	'confirmDataLoss': isBoolean,
 
 	/* Logging */
 	'enableLog': isBoolean
@@ -1988,6 +1989,7 @@ export class GitGraphView extends Disposable {
 			commitAuthors: config.commitAuthors,
 			commitDetailsView: config.commitDetailsView,
 			commitOrdering: config.commitOrder,
+			confirmDataLoss: config.confirmDataLoss,
 			contextMenuActionsVisibility: config.contextMenuActionsVisibility,
 			customBranchGlobPatterns: config.customBranchGlobPatterns,
 			customEmojiShortcodeMappings: config.customEmojiShortcodeMappings,

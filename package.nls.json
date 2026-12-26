@@ -23,6 +23,7 @@
 	"config.git-graph-rs.commitDetailsView.location.description": "Specifies where the Commit Details View is rendered in the Git Graph View.",
 	"config.git-graph-rs.commitDetailsView.location.enumDescription0": "Show the Commit Details View inline with the graph & commits.",
 	"config.git-graph-rs.commitDetailsView.location.enumDescription1": "Show the Commit Details View docked to the bottom of the Git Graph View.",
+	"config.git-graph-rs.confirmDataLoss.description": "Show an additional data-loss risk warning dialog before performing potentially destructive Git operations (such as force push, hard reset, force delete, clean untracked files, or leaving a detached HEAD with unanchored commits). Disable this if you prefer to proceed without extra data-loss confirmations.",
 	"config.git-graph-rs.contextMenuActionsVisibility.markdownDescription": "Customise which context menu actions are visible. For example, if you want to hide the rebase action from the branch context menu, a suitable value for this setting is `{ \"branch\": { \"rebase\": false } }`. For more information of how to configure this setting, view the documentation [here](https://github.com/git-hub-tig/vscode-git-graph/wiki/Extension-Settings#context-menu-actions-visibility).",
 	"config.git-graph-rs.contextMenuActionsVisibility.branch.checkout.title": "Checkout Branch",
 	"config.git-graph-rs.contextMenuActionsVisibility.branch.rename.title": "Rename Branch...",

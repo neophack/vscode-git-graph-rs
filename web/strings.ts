@@ -77,7 +77,7 @@ const STRINGS_EN = {
 	riskDeleteRemoteBranch: 'Deleting the remote branch <b>{0}</b> removes it from the remote repository for all collaborators. Commits that are only reachable from this branch may be permanently lost.',
 	riskPushForce: 'Force pushing will <b>overwrite the remote branch {0}</b>. Commits on the remote that are not present locally can be permanently lost.',
 	riskPushForceWithLease: 'Force pushing with lease will <b>overwrite the remote branch {0}</b> if it has not changed on the remote. Commits on the remote that are not present locally can be permanently lost.',
-	riskFetchIntoLocalBranchForce: 'Force updating will <b>reset the local branch {0} to the remote branch</b>, discarding all local commits that are not on the remote.',
+	riskFetchIntoLocalBranchForce: 'Force updating will <b>reset the local branch {0} to the remote branch</b>, discarding all local commits that are not on the remote (and any uncommitted changes if it is the current branch).',
 	riskDropCommit: 'Dropping this commit rewrites the history of the current branch without it. The dropped commit is only recoverable via the reflog.',
 	riskDropStash: 'Dropping this stash <b>permanently removes the stashed changes</b>. If they have not been applied elsewhere, they cannot be recovered.',
 	riskResetFile: 'Resetting <b>{0}</b> will <b>permanently discard any uncommitted changes</b> made to this file in the working tree.',
@@ -362,6 +362,8 @@ const STRINGS_EN = {
 	settingsSectionRepository: 'Repository',
 	settingsAutoRefresh: 'Automatically refresh on repository changes',
 	settingsAutoRefreshInfo: 'Watches the repository and the workspace folders for changes with file system watchers, refreshing the graph and the repository list automatically. When disabled, no file system watchers are created: refresh manually with the Refresh button, and discover repositories via the Add Repository command.',
+	settingsConfirmDataLoss: 'Confirm before operations with data-loss risk',
+	settingsConfirmDataLossInfo: 'Shows an additional data-loss warning dialog before potentially destructive operations (such as force push, hard reset, force delete, clean untracked files, or leaving a detached HEAD with unanchored commits). Disable this to skip extra data-loss confirmations.',
 
 	/* Global Settings > Graph & Display */
 	settingsSectionGraphDisplay: 'Graph & Display',
@@ -1151,7 +1153,7 @@ const STRINGS_ZH_CN: WebviewStrings = {
 	riskDeleteRemoteBranch: '删除远程分支 <b>{0}</b> 会使仓库的所有协作者失去此分支，仅在该分支上可达的提交可能被永久丢失。',
 	riskPushForce: '强制推送将<b>覆盖远程分支 {0}</b>。远程上存在而本地没有的提交可能被永久丢失。',
 	riskPushForceWithLease: '强制推送（带 lease）在远程分支未变化时会<b>覆盖远程分支 {0}</b>。远程上存在而本地没有的提交可能被永久丢失。',
-	riskFetchIntoLocalBranchForce: '强制更新将<b>把本地分支 {0} 重置为远程分支</b>，丢弃本地所有不在远程上的提交。',
+	riskFetchIntoLocalBranchForce: '强制更新将<b>把本地分支 {0} 重置为远程分支</b>，丢弃本地所有不在远程上的提交（若为当前分支，还会永久丢弃所有未提交的更改）。',
 	riskDropCommit: '丢弃此提交会在不包含它的情况下重写当前分支的历史。被丢弃的提交只能通过 reflog 找回。',
 	riskDropStash: '丢弃此储藏将<b>永久移除其中保存的更改</b>。如果这些更改未在其他地方应用，将无法恢复。',
 	riskResetFile: '重置 <b>{0}</b> 将<b>永久丢弃该文件在工作区中所有未提交的更改</b>。',
@@ -1436,6 +1438,8 @@ const STRINGS_ZH_CN: WebviewStrings = {
 	settingsSectionRepository: '仓库',
 	settingsAutoRefresh: '仓库变更时自动刷新',
 	settingsAutoRefreshInfo: '使用文件系统监听器监视仓库与工作区文件夹的变更，自动刷新图表和仓库列表。禁用后不会创建任何文件系统监听器：请使用"刷新"按钮手动刷新，并通过"添加仓库"命令发现仓库。',
+	settingsConfirmDataLoss: '高风险操作前显示数据丢失确认',
+	settingsConfirmDataLossInfo: '在执行可能导致数据丢失的操作（如强制推送、硬重置、强制删除、清理未跟踪文件或离开带有未关联提交的游离 HEAD）前弹出额外的数据丢失风险警告。关闭后将跳过这些额外的二次确认。',
 
 	/* Global Settings > Graph & Display */
 	settingsSectionGraphDisplay: '图形与显示',

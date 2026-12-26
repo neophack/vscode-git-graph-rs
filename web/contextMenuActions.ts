@@ -1143,7 +1143,17 @@ function getStashContextMenuActions(view: GitGraphView, target: DialogTarget & R
 
 			onClick: () => {
 
-				runAction({ command: 'clearStashes', repo: view.currentRepo }, strings.clearingAllStashes);
+				const clearAllStashes = () => runAction({ command: 'clearStashes', repo: view.currentRepo }, strings.clearingAllStashes);
+
+				if (view.config.confirmDataLoss) {
+
+					clearAllStashes();
+
+				} else {
+
+					dialog.showConfirmation(strings.clearAllStashesConfirm, strings.yesClearAllStashes, clearAllStashes, target);
+
+				}
 
 			}
 

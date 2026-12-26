@@ -80,6 +80,13 @@ class Config {
 	}
 
 	/**
+	 * Get the value of the `git-graph-rs.confirmDataLoss` Extension Setting.
+	 */
+	get confirmDataLoss(): boolean {
+		return !!this.config.get('confirmDataLoss', true);
+	}
+
+	/**
 	 * Get the value of the `git-graph-rs.contextMenuActionsVisibility` Extension Setting.
 	 */
 	get contextMenuActionsVisibility(): ContextMenuActionsVisibility {

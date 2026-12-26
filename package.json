@@ -254,6 +254,11 @@
 					"default": "Inline",
 					"description": "%config.git-graph-rs.commitDetailsView.location.description%"
 				},
+				"git-graph-rs.confirmDataLoss": {
+					"type": "boolean",
+					"default": true,
+					"description": "%config.git-graph-rs.confirmDataLoss.description%"
+				},
 				"git-graph-rs.contextMenuActionsVisibility": {
 					"type": "object",
 					"default": {},

@@ -23,6 +23,7 @@
 	"config.git-graph-rs.commitDetailsView.location.description": "指定提交详情视图在 Git Graph 视图中的渲染位置。",
 	"config.git-graph-rs.commitDetailsView.location.enumDescription0": "将提交详情视图与图形和提交列表内联显示。",
 	"config.git-graph-rs.commitDetailsView.location.enumDescription1": "将提交详情视图停靠在 Git Graph 视图底部。",
+	"config.git-graph-rs.confirmDataLoss.description": "在执行可能导致数据丢失的 Git 操作（如强制推送、硬重置、强制删除、清理未跟踪文件或离开带有未关联提交的游离 HEAD）前显示额外的数据丢失风险警告弹窗。若不希望反复弹出数据丢失二次确认，可关闭此项。",
 	"config.git-graph-rs.contextMenuActionsVisibility.markdownDescription": "自定义哪些上下文菜单操作可见。例如，如果希望隐藏分支上下文菜单中的 rebase 操作，可将此设置设为 `{ \"branch\": { \"rebase\": false } }`。有关如何配置此设置的更多信息，请查看[此文档](https://github.com/git-hub-tig/vscode-git-graph/wiki/Extension-Settings#context-menu-actions-visibility)。",
 	"config.git-graph-rs.contextMenuActionsVisibility.branch.checkout.title": "检出分支",
 	"config.git-graph-rs.contextMenuActionsVisibility.branch.rename.title": "重命名分支...",

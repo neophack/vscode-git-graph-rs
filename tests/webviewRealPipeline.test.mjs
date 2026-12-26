@@ -411,3 +411,157 @@ describe('with repository.autoRefresh disabled nothing watches the file system, 
 		if (lastError !== null) throw lastError;
 	});
 });
+
+describe('data-loss confirmation deduplication and confirmDataLoss = false end-to-end (issue #28)', () => {
+	let context = null;
+	const baseDir = path.join(os.tmpdir(), 'git-graph-rs-confirm-dataloss');
+	const repoDir = path.join(baseDir, 'repo');
+	const remoteDir = path.join(baseDir, 'remote.git');
+	const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+
+	const waitForDialog = async (h, pred = () => true, timeoutMs = 4000) => {
+		const start = Date.now();
+		while (Date.now() - start < timeoutMs) {
+			const d = h.document.querySelector('.dialog:not(.closing)');
+			if (d && pred(d)) return d;
+			await sleep(20);
+		}
+		return null;
+	};
+	const click = (h, el) => el.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+
+	async function setupRepo() {
+		fs.rmSync(baseDir, { recursive: true, force: true });
+		createRepo(repoDir);
+		fs.mkdirSync(remoteDir, { recursive: true });
+		git(remoteDir, 'init', '--quiet', '--bare');
+		git(repoDir, 'remote', 'add', 'origin', remoteDir);
+		git(repoDir, 'push', '--quiet', '-u', 'origin', 'main');
+		fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'uncommitted dirty edit\n');
+	}
+
+	async function tearDownBoot() {
+		setOnExtensionMessage(null);
+		setAfterDeliver(null);
+		clearConfigurationValues();
+		if (context !== null) {
+			context.dispose();
+			context.window.close();
+			context = null;
+		}
+		let lastError = null;
+		for (let i = 0; i < 40; i++) {
+			try {
+				fs.rmSync(baseDir, { recursive: true, force: true });
+				lastError = null;
+				break;
+			} catch (error) {
+				lastError = error;
+				await sleep(250);
+			}
+		}
+		if (lastError !== null) throw lastError;
+	}
+
+	it('with default confirmDataLoss = true, force push and dirty hard reset show only ONE mascot warning (no duplicate host lossWarning)', async () => {
+		await setupRepo();
+		const hostMessages = [];
+		setOnExtensionMessage((msg) => hostMessages.push(msg));
+		const h = await bootRealView(repoDir);
+		context = h;
+		for (let i = 0; i < 200 && h.rows().length === 0; i++) await sleep(50);
+		assert.ok(h.rows().length > 0);
+
+		// 1. Force push
+		hostMessages.length = 0;
+		const branchRef = h.document.querySelector('span.gitRef.head[data-name="main"]');
+		branchRef.dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+		click(h, [...h.document.querySelectorAll('.contextMenuItem')].find((el) => el.textContent.includes('Push Branch')));
+		const pushDialog = await waitForDialog(h, (d) => d.querySelector('#dialogAction'));
+		pushDialog.querySelectorAll('input[type="radio"]')[2].checked = true; // Force
+		click(h, pushDialog.querySelector('#dialogAction'));
+
+		let mascotCount = 0;
+		for (let round = 0; round < 3; round++) {
+			const d = await waitForDialog(h, (el) => el.querySelector('.dataLossMascot') !== null, 800);
+			if (!d) break;
+			mascotCount++;
+			click(h, d.querySelector('#dialogAction'));
+			await sleep(200);
+		}
+		for (let i = 0; i < 100 && !hostMessages.some((m) => m.command === 'pushBranch'); i++) await sleep(50);
+		assert.equal(mascotCount, 1, 'force push must show the mascot warning exactly once');
+		assert.equal(hostMessages.filter((m) => m.command === 'lossWarning').length, 0, 'host must not raise a duplicate lossWarning');
+		assert.deepEqual(hostMessages.find((m) => m.command === 'pushBranch').errors, [null]);
+
+		// 2. Hard reset on dirty working tree
+		hostMessages.length = 0;
+		await sleep(250);
+		const commitRow = h.document.querySelectorAll('#commitTable tr.commit[data-hash]')[1];
+		commitRow.querySelector('.description').dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+		click(h, [...h.document.querySelectorAll('.contextMenuItem')].find((el) => el.textContent.includes('Reset current branch to this Commit')));
+		const resetDialog = await waitForDialog(h, (d) => d.querySelector('#dialogAction'));
+		click(h, resetDialog.querySelector('.customSelectCurrent'));
+		click(h, [...resetDialog.querySelectorAll('.customSelectOption')].find((el) => el.textContent.includes('Hard')));
+		click(h, resetDialog.querySelector('#dialogAction'));
+
+		mascotCount = 0;
+		for (let round = 0; round < 3; round++) {
+			const d = await waitForDialog(h, (el) => el.querySelector('.dataLossMascot') !== null, 800);
+			if (!d) break;
+			mascotCount++;
+			click(h, d.querySelector('#dialogAction'));
+			await sleep(200);
+		}
+		for (let i = 0; i < 100 && !hostMessages.some((m) => m.command === 'resetToCommit'); i++) await sleep(50);
+		assert.equal(mascotCount, 1, 'dirty hard reset must show the mascot warning exactly once');
+		assert.equal(hostMessages.filter((m) => m.command === 'lossWarning').length, 0, 'host must not raise a duplicate lossWarning');
+		assert.equal(hostMessages.find((m) => m.command === 'resetToCommit').error, null);
+		assert.equal(git(repoDir, 'status', '--porcelain'), '', 'hard reset completed');
+	}, 120000);
+
+	it('with confirmDataLoss = false, force push and dirty hard reset complete with ZERO mascot warnings', async () => {
+		await tearDownBoot();
+		await setupRepo();
+		setConfigurationValue('confirmDataLoss', false);
+		const hostMessages = [];
+		setOnExtensionMessage((msg) => hostMessages.push(msg));
+		const h = await bootRealView(repoDir);
+		context = h;
+		for (let i = 0; i < 200 && h.rows().length === 0; i++) await sleep(50);
+		assert.ok(h.rows().length > 0);
+
+		// 1. Force push -> 0 mascot dialogs
+		hostMessages.length = 0;
+		const branchRef = h.document.querySelector('span.gitRef.head[data-name="main"]');
+		branchRef.dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+		click(h, [...h.document.querySelectorAll('.contextMenuItem')].find((el) => el.textContent.includes('Push Branch')));
+		const pushDialog = await waitForDialog(h, (d) => d.querySelector('#dialogAction'));
+		pushDialog.querySelectorAll('input[type="radio"]')[2].checked = true; // Force
+		click(h, pushDialog.querySelector('#dialogAction'));
+
+		for (let i = 0; i < 100 && !hostMessages.some((m) => m.command === 'pushBranch'); i++) await sleep(50);
+		assert.equal(h.document.querySelector('.dialog .dataLossMascot'), null, 'no mascot dialog on force push');
+		assert.equal(hostMessages.filter((m) => m.command === 'lossWarning').length, 0);
+		assert.deepEqual(hostMessages.find((m) => m.command === 'pushBranch').errors, [null]);
+
+		// 2. Dirty hard reset -> 0 mascot dialogs
+		hostMessages.length = 0;
+		await sleep(250);
+		const commitRow = h.document.querySelectorAll('#commitTable tr.commit[data-hash]')[1];
+		commitRow.querySelector('.description').dispatchEvent(new h.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+		click(h, [...h.document.querySelectorAll('.contextMenuItem')].find((el) => el.textContent.includes('Reset current branch to this Commit')));
+		const resetDialog = await waitForDialog(h, (d) => d.querySelector('#dialogAction'));
+		click(h, resetDialog.querySelector('.customSelectCurrent'));
+		click(h, [...resetDialog.querySelectorAll('.customSelectOption')].find((el) => el.textContent.includes('Hard')));
+		click(h, resetDialog.querySelector('#dialogAction'));
+
+		for (let i = 0; i < 100 && !hostMessages.some((m) => m.command === 'resetToCommit'); i++) await sleep(50);
+		assert.equal(h.document.querySelector('.dialog .dataLossMascot'), null, 'no mascot dialog on dirty hard reset');
+		assert.equal(hostMessages.filter((m) => m.command === 'lossWarning').length, 0);
+		assert.equal(hostMessages.find((m) => m.command === 'resetToCommit').error, null);
+		assert.equal(git(repoDir, 'status', '--porcelain'), '', 'hard reset completed without mascot prompt');
+	}, 120000);
+
+	after(tearDownBoot);
+});

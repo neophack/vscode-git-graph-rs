@@ -407,6 +407,7 @@ class SettingsWidget {
 
 			globalHtml += '<div class="settingsSection"><h3>' + strings.settingsSectionRepository + '</h3>' +
 				SettingsWidget.checkbox('settingsAutoRefresh', strings.settingsAutoRefresh, viewConfig.autoRefresh, strings.settingsAutoRefreshInfo) +
+				SettingsWidget.checkbox('settingsConfirmDataLoss', strings.settingsConfirmDataLoss, viewConfig.confirmDataLoss, strings.settingsConfirmDataLossInfo) +
 				'</div>';
 
 			globalHtml += '<div class="settingsSection centered"><h3>' + strings.settingsSectionLog + '</h3>' +
@@ -446,6 +447,7 @@ class SettingsWidget {
 			this.wireGlobalCheckbox('settingsEnableLog', 'enableLog');
 
 			this.wireGlobalCheckbox('settingsAutoRefresh', 'repository.autoRefresh');
+			this.wireGlobalCheckbox('settingsConfirmDataLoss', 'confirmDataLoss');
 
 			this.wireGlobalNumber('settingsInitialLoad', 'repository.commits.initialLoad', 1, 100000, viewConfig.initialLoadCommits);
 			this.wireGlobalNumber('settingsLoadMore', 'repository.commits.loadMore', 1, 100000, viewConfig.loadMoreCommits);
