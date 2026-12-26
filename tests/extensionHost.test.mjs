@@ -36,7 +36,7 @@ const { ExtensionState, DEFAULT_REPO_STATE } = await import('../out/extensionSta
 const { StatusBarItem } = await import('../out/statusBarItem.js');
 const { Logger } = await import('../out/logger.js');
 const { DiffDocProvider, encodeDiffDocUri, decodeDiffDocUri } = await import('../out/diffDocProvider.js');
-const { AskpassManager } = await import('../out/askpass/askpassManager.js');
+const { AskpassManager, selectUnixSocketBase } = await import('../out/askpass/askpassManager.js');
 const { EventEmitter } = await import('../out/utils/event.js');
 const { t } = await import('../out/i18n.js');
 
@@ -467,6 +467,21 @@ describe('askpass bridge', () => {
 		assert.equal(env.VSCODE_GIT_GRAPH_ASKPASS_NODE, process.execPath);
 		assert.ok(env.VSCODE_GIT_GRAPH_ASKPASS_MAIN.endsWith('askpassMain.js'));
 		assert.ok(env.VSCODE_GIT_GRAPH_ASKPASS_HANDLE.includes('git-graph-askpass-'));
+		if (process.platform !== 'win32') {
+			// macOS caps sockaddr_un.sun_path at 104 bytes (103 + NUL); keep headroom below that.
+			assert.ok(
+				Buffer.byteLength(env.VSCODE_GIT_GRAPH_ASKPASS_HANDLE, 'utf8') <= 100,
+				`Unix socket path exceeds safe sun_path budget: ${env.VSCODE_GIT_GRAPH_ASKPASS_HANDLE}`
+			);
+		}
+	});
+
+	it('selectUnixSocketBase keeps POSIX socket paths below macOS sun_path limits', () => {
+		const macTmp = '/var/folders/24/8k48jl6d249_n_qfxwsl6xvm0000gn/T';
+		assert.equal(selectUnixSocketBase([undefined, macTmp, '/tmp']), macTmp);
+		const nestedMacTmp = macTmp + '/git-graph-rs-tmp-abcdef';
+		assert.equal(selectUnixSocketBase([undefined, nestedMacTmp, '/tmp']), '/tmp');
+		assert.equal(selectUnixSocketBase([undefined, '', '/tmp']), '/tmp');
 	});
 
 	it('prompts for credentials end-to-end when Git hits an HTTP 401 remote through askpass.sh', async () => {

@@ -919,10 +919,18 @@ export class GitGraphView extends Disposable {
 				? (msg as { repo: string }).repo
 				: null;
 			const insideParent = parentRepo !== null && isKnownRepoPath(parentRepo) && (() => {
-				const resolvedParent = path.resolve(parentRepo);
-				const resolvedTarget = path.resolve(targetRepo);
+				const resolveCanon = (p: string) => {
+					try {
+						return (fs.realpathSync.native ?? fs.realpathSync)(p);
+					} catch {
+						return path.resolve(p);
+					}
+				};
+				const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+				const resolvedParent = norm(resolveCanon(parentRepo));
+				const resolvedTarget = norm(resolveCanon(targetRepo));
 				const rel = path.relative(resolvedParent, resolvedTarget);
-				return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+				return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 			})();
 			if (!isKnownRepoPath(targetRepo) && !insideParent) {
 				this.logger.log('Dropped "' + msg.command + '" message for untrusted targetRepo: ' + targetRepo);

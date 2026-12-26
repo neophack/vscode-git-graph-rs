@@ -310,7 +310,7 @@ function resolveCommonGitDir(externalGitDir: string): string | null {
 
 function safeRealpathDiff(p: string): string | null {
 	try {
-		const resolved = getPathFromStr(fs.realpathSync(p));
+		const resolved = getPathFromStr((fs.realpathSync.native ?? fs.realpathSync)(p));
 		const same = process.platform === 'win32'
 			? resolved.toLowerCase() === p.toLowerCase()
 			: resolved === p;

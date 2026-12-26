@@ -198,12 +198,73 @@ function errorMessage(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * Maximum byte length allowed for a POSIX Unix domain socket path.
+ * macOS caps `sockaddr_un.sun_path` at 104 bytes (103 + NUL) and Linux at 108 bytes.
+ */
+const MAX_UNIX_SOCKET_PATH_BYTES = 100;
+const ASKPASS_DIR_PREFIX = 'git-graph-askpass-';
+const ASKPASS_SOCKET_NAME = 's.sock';
+
+/**
+ * Pick the first candidate base directory whose `mkdtempSync` directory + socket filename fits
+ * within `maxBytes` (UTF-8 byte length), keeping POSIX `sockaddr_un.sun_path` safely below the
+ * OS limit (104 bytes on macOS, where `os.tmpdir()` is already ~49 bytes long).
+ */
+export function selectUnixSocketBase(
+	candidates: ReadonlyArray<string | undefined>,
+	maxBytes: number = MAX_UNIX_SOCKET_PATH_BYTES
+): string | null {
+	const seen = new Set<string>();
+	for (const candidate of candidates) {
+		if (typeof candidate !== 'string' || candidate.length === 0 || seen.has(candidate)) continue;
+		seen.add(candidate);
+		// `fs.mkdtempSync` appends 6 random ASCII characters to the prefix.
+		const sample = path.posix.join(candidate, ASKPASS_DIR_PREFIX + 'XXXXXX', ASKPASS_SOCKET_NAME);
+		if (Buffer.byteLength(sample, 'utf8') <= maxBytes) {
+			return candidate;
+		}
+	}
+	return null;
+}
+
 function createIPCHandle(nonce: string): { handlePath: string; tempDir: string | null } {
 	if (process.platform === 'win32') {
 		return { handlePath: '\\\\.\\pipe\\git-graph-askpass-' + nonce + '-sock', tempDir: null };
 	}
-	const base = process.env['XDG_RUNTIME_DIR'] || os.tmpdir();
-	const tempDir = fs.mkdtempSync(path.join(base, 'git-graph-askpass-'));
-	fs.chmodSync(tempDir, 0o700);
-	return { handlePath: path.join(tempDir, nonce + '.sock'), tempDir };
+	// Inside a private `0o700` `mkdtempSync` directory (already unguessable, and guarded by a
+	// 256-bit `X-Askpass-Token`), a short socket name keeps the full path well below macOS's
+	// 104-byte `sun_path` limit; fall back to `/tmp` when `XDG_RUNTIME_DIR`/`TMPDIR` is too long.
+	const candidates = [process.env['XDG_RUNTIME_DIR'], os.tmpdir(), '/tmp'];
+	const seen = new Set<string>();
+	let lastErr: unknown = null;
+	for (const candidate of candidates) {
+		if (typeof candidate !== 'string' || candidate.length === 0 || seen.has(candidate)) continue;
+		seen.add(candidate);
+		if (selectUnixSocketBase([candidate]) === null) continue;
+		try {
+			const tempDir = fs.mkdtempSync(path.join(candidate, ASKPASS_DIR_PREFIX));
+			try {
+				fs.chmodSync(tempDir, 0o700);
+			} catch (err) {
+				try { fs.rmdirSync(tempDir); } catch (_) { }
+				throw err;
+			}
+			return { handlePath: path.join(tempDir, ASKPASS_SOCKET_NAME), tempDir };
+		} catch (err) {
+			lastErr = err;
+		}
+	}
+	const fallbackBase = process.env['XDG_RUNTIME_DIR'] || os.tmpdir();
+	if (lastErr !== null && seen.has(fallbackBase)) {
+		throw lastErr;
+	}
+	const tempDir = fs.mkdtempSync(path.join(fallbackBase, ASKPASS_DIR_PREFIX));
+	try {
+		fs.chmodSync(tempDir, 0o700);
+	} catch (err) {
+		try { fs.rmdirSync(tempDir); } catch (_) { }
+		throw err;
+	}
+	return { handlePath: path.join(tempDir, ASKPASS_SOCKET_NAME), tempDir };
 }

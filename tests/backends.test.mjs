@@ -861,6 +861,26 @@ describe('the Rust engine and the git CLI agree', () => {
 		assert.deepEqual(a.map(normalise), b.map(normalise));
 		assert.equal(a.length, 1);
 		assert.equal(path.basename(a[0]), 'sub');
+
+		// Accessing the same repository through a non-canonical path (symlink on POSIX such as
+		// macOS `/var` -> `/private/var`, or a directory junction / 8.3 short path on Windows)
+		// must still list its submodules rather than rejecting `rev-parse --show-toplevel` as
+		// escaping the repository.
+		const aliasParent = fs.mkdtempSync(path.join(os.tmpdir(), 'git-graph-rs-sub-alias-'));
+		const alias = path.join(aliasParent, 'repo-link');
+		try {
+			fs.symlinkSync(root, alias, process.platform === 'win32' ? 'junction' : 'dir');
+			const [aliasRust, aliasCli] = await Promise.all([rust.getSubmodules(alias), cli.getSubmodules(alias)]);
+			assert.deepEqual(aliasRust.map(normalise), aliasCli.map(normalise));
+			assert.equal(aliasCli.length, 1);
+			assert.equal(path.basename(aliasCli[0]), 'sub');
+		} finally {
+			try {
+				if (process.platform === 'win32') fs.rmdirSync(alias);
+				else fs.unlinkSync(alias);
+			} catch { /* ignore if link creation failed */ }
+			fs.rmSync(aliasParent, { recursive: true, force: true });
+		}
 	});
 
 	it('lists the same submodule tree', async () => {

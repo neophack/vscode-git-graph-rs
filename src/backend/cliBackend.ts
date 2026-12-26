@@ -810,6 +810,9 @@ export class CliBackend implements GitBackend {
 						// Whitespace around the `=` is optional in git's config syntax (`path=x` is legal).
 						pathProp = /^\s*path\s*=\s*(.*)$/;
 
+					const resolvedRepo = path.resolve(repo);
+					const canonicalRepo = safeRealpath(resolvedRepo);
+
 					for (const line of lines) {
 						if (line.match(section) !== null) {
 							inSubmoduleSection = line.match(submodule) !== null;
@@ -823,23 +826,20 @@ export class CliBackend implements GitBackend {
 						// path exists but holds no `.git`, `rev-parse` walks up and resolves to the
 						// parent repository itself — that root is dropped instead of listed, or the
 						// parent would be its own submodule.
-						const targetDir = path.resolve(repo, match[1].trim());
-						const resolvedRepo = path.resolve(repo);
-						const rel = path.relative(resolvedRepo, targetDir);
-						if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+						const targetDir = path.resolve(resolvedRepo, match[1].trim());
+						if (!isPathStrictlyInside(resolvedRepo, targetDir)) continue;
 						try {
 							const root = await this.run(
 								['rev-parse', '--show-toplevel'],
 								targetDir
 							);
 							const normalised = path.normalize(root.trim());
-							const resolvedNormalised = path.resolve(normalised);
-							const sameAsParent = process.platform === 'win32'
-								? resolvedNormalised.toLowerCase() === resolvedRepo.toLowerCase()
-								: resolvedNormalised === resolvedRepo;
-							if (sameAsParent) continue;
-							const relRoot = path.relative(resolvedRepo, resolvedNormalised);
-							if (relRoot.startsWith('..') || path.isAbsolute(relRoot)) continue;
+							// Compare canonical paths: `git rev-parse --show-toplevel` resolves
+							// symlinks (e.g. macOS `/var` -> `/private/var`) and Windows 8.3 short
+							// paths (e.g. `RUNNER~1` -> `runneradmin`), while `repo` may still carry
+							// the non-canonical spelling.
+							const canonicalRoot = safeRealpath(normalised);
+							if (!isPathStrictlyInside(canonicalRepo, canonicalRoot)) continue;
 							if (!submodules.includes(normalised)) submodules.push(normalised);
 						} catch {
 							/* not initialised (or no longer present): nothing to list */
@@ -1895,9 +1895,15 @@ function parseSubmoduleStatusLine(line: string): { status: GitSubmoduleStatus, h
 	return { status, hash: match[2], path: path.replace(/\\/g, '/').replace(/\/+$/, '') };
 }
 
+function isPathStrictlyInside(parentDir: string, candidateDir: string): boolean {
+	const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+	const rel = path.relative(norm(parentDir), norm(candidateDir));
+	return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
 function safeRealpath(dir: string): string {
 	try {
-		return fs.realpathSync(dir);
+		return (fs.realpathSync.native ?? fs.realpathSync)(dir);
 	} catch {
 		return path.resolve(dir);
 	}
