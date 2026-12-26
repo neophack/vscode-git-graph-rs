@@ -385,6 +385,7 @@ function initialiseLineCounts(view: GitGraphView) {
 		state.pending = null;
 
 		state.queue = [];
+		state.queueIndex = 0;
 
 		return;
 
@@ -413,6 +414,7 @@ function initialiseLineCounts(view: GitGraphView) {
 	state.pending = pending;
 
 	state.queue = queue;
+	state.queueIndex = 0;
 
 	if (state.chunkTimer !== 0) {
 		window.clearTimeout(state.chunkTimer);
@@ -550,16 +552,24 @@ function pumpLineCountsChunk(view: GitGraphView) {
 
 	if (expandedCommit === null || expandedCommit.lineCounts.pending === null || expandedCommit.lineCounts.chunkInFlight) return;
 
-	const queue = expandedCommit.lineCounts.queue;
+	const state = expandedCommit.lineCounts;
+	const queue = state.queue;
+	const batch: string[] = [];
 
-	while (queue.length > 0 && expandedCommit.lineCounts.requested.has(queue[0])) queue.shift();
+	while (state.queueIndex < queue.length && batch.length < LINE_COUNTS_CHUNK_SIZE) {
+		const path = queue[state.queueIndex++];
+		if (!state.requested.has(path)) batch.push(path);
+	}
 
-	if (queue.length === 0) return;
+	if (state.queueIndex >= queue.length) {
+		state.queue = [];
+		state.queueIndex = 0;
+	}
 
-	const batch = queue.splice(0, LINE_COUNTS_CHUNK_SIZE);
+	if (batch.length === 0) return;
 
-	expandedCommit.lineCounts.chunkInFlight = true;
-	expandedCommit.lineCounts.chunkFirstPath = batch[0];
+	state.chunkInFlight = true;
+	state.chunkFirstPath = batch[0];
 
 	requestLineCounts(view, batch);
 
@@ -641,6 +651,7 @@ function applyLineCounts(view: GitGraphView, msg: GG.ResponseCommitFileCounts) {
 	if (msg.error !== null) {
 
 		expandedCommit.lineCounts.queue = [];
+		expandedCommit.lineCounts.queueIndex = 0;
 
 		for (const path of Array.from(expandedCommit.lineCounts.pending)) clearPendingPath(path);
 

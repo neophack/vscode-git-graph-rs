@@ -430,3 +430,90 @@ fn a_working_tree_file_above_the_read_cap_is_refused_before_it_is_read() {
         Err(err) => panic!("could not create symlink fixture: {err}"),
     }
 }
+
+#[test]
+fn a_large_blob_above_the_diff_cap_is_reported_as_binary_from_its_header() {
+    require_git!();
+    let mut repo = TestRepo::new();
+    sparse_file(&repo, "huge.bin", 33 * 1024 * 1024);
+    repo.commit("add huge binary");
+    sparse_file(&repo, "huge.bin", 34 * 1024 * 1024);
+    let second = repo.commit("grow huge binary");
+
+    let engine = open(&repo);
+
+    // Line counts treat anything above 16 MiB as binary directly from the object header.
+    let counts = git_graph_core::diff::line_counts(&engine, None, &second, &["huge.bin".into()])
+        .expect("line_counts must succeed on oversized blobs");
+    let entry = counts.get("huge.bin").copied().unwrap_or_default();
+    assert_eq!(entry.additions, None);
+    assert_eq!(entry.deletions, None);
+
+    // Single-file unified diff reports binary directly from the header above 32 MiB so the
+    // comparison view falls back to the streaming hex viewer without inflating the blob.
+    let diff = blob::commit_file_diff(&engine, &second, "huge.bin")
+        .expect("commit_file_diff must succeed on oversized blobs");
+    assert!(
+        diff.contains("Binary files a/huge.bin and b/huge.bin differ"),
+        "expected binary diff marker, got:\n{diff}"
+    );
+}
+
+#[test]
+fn large_blob_rename_matches_exact_oid_and_skips_fuzzy_similarity() {
+    require_git!();
+    let mut repo = TestRepo::new();
+    sparse_file(&repo, "a.bin", 20 * 1024 * 1024);
+    repo.commit("add 20 MiB file");
+
+    std::fs::rename(repo.path().join("a.bin"), repo.path().join("b.bin")).unwrap();
+    let exact_rename = repo.commit("exact rename of 20 MiB file");
+
+    std::fs::remove_file(repo.path().join("b.bin")).unwrap();
+    sparse_file(&repo, "c.bin", 20 * 1024 * 1024 + 4096);
+    let replaced = repo.commit("delete 20 MiB file and add different 20 MiB file");
+
+    let engine = open(&repo);
+
+    let changes = git_graph_core::diff::diff_commit(&engine, &exact_rename).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0].kind,
+        git_graph_core::types::GitFileStatus::Renamed
+    );
+    assert_eq!(changes[0].old_file_path, "a.bin");
+    assert_eq!(changes[0].new_file_path, "b.bin");
+
+    let replaced_changes = git_graph_core::diff::diff_commit(&engine, &replaced).unwrap();
+    assert_eq!(replaced_changes.len(), 2);
+    assert!(
+        replaced_changes.iter().any(|c| c.old_file_path == "b.bin"
+            && c.kind == git_graph_core::types::GitFileStatus::Deleted),
+        "expected b.bin to stay Deleted without fuzzy rename inflation: {replaced_changes:?}"
+    );
+    assert!(
+        replaced_changes
+            .iter()
+            .any(|c| c.new_file_path == "c.bin"
+                && c.kind == git_graph_core::types::GitFileStatus::Added),
+        "expected c.bin to stay Added without fuzzy rename inflation: {replaced_changes:?}"
+    );
+}
+
+#[test]
+fn submodules_at_does_not_cache_a_closed_repository() {
+    require_git!();
+    let mut repo = TestRepo::new();
+    repo.commit_file("a.txt", "1\n", "first");
+    let path = repo.path().to_string_lossy().into_owned();
+
+    git_graph_core::repository::RepoManager::global().close(&path);
+    let subs = config::submodules_at(&path).unwrap();
+    assert!(subs.is_empty());
+    assert!(
+        git_graph_core::repository::RepoManager::global()
+            .get_if_open(&path)
+            .is_none(),
+        "submodules_at must not pin a closed repository in RepoManager"
+    );
+}

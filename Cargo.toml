@@ -22,9 +22,13 @@ codegen-units = 1
 strip = "symbols"
 panic = "unwind"
 
-# issue #19: these crates map the commit-graph file and the .git index copy-on-write, which
-# commits the whole file size to the system commit limit on Windows. (gix-pack had the same
-# problem and is fixed upstream since 0.76 / gix 0.89, so it is no longer vendored.)
+# issue #19 & large-file memory bounds:
+# - gix-commitgraph, gix-index, and gix-odb map commit-graph, .git/index, and loose object files
+#   copy-on-write (PAGE_WRITECOPY on Windows), committing the entire file size to the system commit
+#   limit. (gix-pack fixed this upstream in 0.76 / gix 0.89, so it is not vendored.)
+# - gix-odb's Cache also skips inserting blobs / >256 KiB objects into the small LRU object cache so
+#   MemoryCappedHashmap's free_list cannot trap multi-megabyte Vec capacities under tiny commits.
 [patch.crates-io]
 gix-commitgraph = { path = "third_party/gix-commitgraph" }
 gix-index = { path = "third_party/gix-index" }
+gix-odb = { path = "third_party/gix-odb" }

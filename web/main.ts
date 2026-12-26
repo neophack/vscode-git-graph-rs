@@ -1509,6 +1509,7 @@ class GitGraphView {
 				pending: null,
 				requested: new Set<string>(),
 				queue: [],
+				queueIndex: 0,
 				byPath: null,
 				chunkInFlight: false,
 				chunkFirstPath: null,

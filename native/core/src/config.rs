@@ -109,6 +109,16 @@ pub fn current_branch_upstream(repo: &Repo) -> Result<Option<String>> {
     }))
 }
 
+/// The roots of the repository's initialised submodules, without opening or caching a long-lived
+/// repository handle in [`crate::RepoManager`] when one is not already open.
+pub fn submodules_at(path: &str) -> Result<Vec<String>> {
+    if let Some(repo) = crate::RepoManager::global().get_if_open(path) {
+        return submodules(&repo);
+    }
+    let repo = Repo::discover(path)?;
+    submodules(&repo)
+}
+
 /// The roots of the repository's initialised submodules, as the original extension gathered them
 /// from `.gitmodules`.
 ///

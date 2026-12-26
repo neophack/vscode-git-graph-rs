@@ -106,7 +106,7 @@ export class CommitComparisonView extends Disposable {
 					} else if (msg.command === 'requestCounts') {
 						if (!Array.isArray(msg.paths)) return;
 						const result = await this.dataSource.getCommitFileCounts(this.repo, this.fromHash, this.toHash, msg.paths);
-						if (!this.isDisposed()) this.panel.webview.postMessage({ command: 'lineCounts', counts: result.counts });
+						if (!this.isDisposed()) this.panel.webview.postMessage({ command: 'lineCounts', counts: result.counts, paths: msg.paths, error: result.error });
 					} else if (msg.command === 'getImageData') {
 						if (!Number.isInteger(msg.index) || msg.index < 0 || msg.index >= this.fileChanges.length) return;
 						const session = this.hexSession(msg.index);
@@ -180,7 +180,7 @@ export class CommitComparisonView extends Disposable {
 		const session = createHexSession(this.dataSource, this.repo, this.fromHash, this.toHash, file);
 		wireHexSession(session, index, this.hexPost());
 		this.hexSessions.set(index, session);
-		while (this.hexSessions.size > 4) {
+		while (this.hexSessions.size > 2) {
 			const oldest = this.hexSessions.keys().next();
 			if (oldest.done) break;
 			const evicted = this.hexSessions.get(oldest.value);
@@ -401,13 +401,13 @@ export class CommitComparisonView extends Disposable {
 	const oneFileChangedLabel = ${encodeJsonForInlineScript(JSON.stringify(t('compareOneFileChanged')))};
 	const statsAdditionsTemplate = ${encodeJsonForInlineScript(JSON.stringify(t('compareStatsAdditions', '{0}')))};
 	const statsDeletionsTemplate = ${encodeJsonForInlineScript(JSON.stringify(t('compareStatsDeletions', '{0}')))};
+	let totalAdditions = 0, totalDeletions = 0;
+	for (const file of changes) {
+		if (file.additions !== null) totalAdditions += file.additions;
+		if (file.deletions !== null) totalDeletions += file.deletions;
+	}
 	function renderStats() {
 		if (changes.length === 0) return;
-		let totalAdditions = 0, totalDeletions = 0;
-		for (const file of changes) {
-			if (file.additions !== null) totalAdditions += file.additions;
-			if (file.deletions !== null) totalDeletions += file.deletions;
-		}
 		document.getElementById('filesChangedLabel').innerHTML =
 			(changes.length === 1 ? oneFileChangedLabel : filesChangedTemplate.replace('{0}', String(changes.length))) +
 			(totalAdditions > 0 ? statsAdditionsTemplate.replace('{0}', String(totalAdditions)) : '') +
@@ -473,42 +473,80 @@ export class CommitComparisonView extends Disposable {
 		}
 		return layers.join(', ');
 	}
+	const TREE_EAGER_MAX = 200;
+	const lazyTree = changes.length > TREE_EAGER_MAX;
+	const rowByIndex = new Map();
+	let selectedRowEl = null;
 	function renderTree(folder, container, depth) {
+		const frag = document.createDocumentFragment();
 		for (const name of Object.keys(folder.folders).sort()) {
 			const sub = folder.folders[name];
 			const row = document.createElement('div');
 			row.className = 'treeRow';
 			row.style.paddingLeft = (TREE_FOLDER_BASE + depth * TREE_INDENT) + 'px';
 			row.style.backgroundImage = treeGuidesBackground(depth);
-			row.innerHTML = '<span class="arrow">&#9662;</span><span class="name">' + escapeHtml(name) + '</span>';
+			row.innerHTML = '<span class="arrow">' + (lazyTree ? '&#9656;' : '&#9662;') + '</span><span class="name">' + escapeHtml(name) + '</span>';
 			const children = document.createElement('div');
+			let built = !lazyTree;
+			if (lazyTree) {
+				children.style.display = 'none';
+			} else {
+				renderTree(sub, children, depth + 1);
+			}
 			row.addEventListener('click', () => {
+				if (!built) {
+					built = true;
+					renderTree(sub, children, depth + 1);
+				}
 				children.style.display = children.style.display === 'none' ? '' : 'none';
 				row.querySelector('.arrow').textContent = children.style.display === 'none' ? '\\u25B8' : '\\u25BE';
 			});
-			container.appendChild(row);
-			renderTree(sub, children, depth + 1);
-			container.appendChild(children);
+			frag.appendChild(row);
+			frag.appendChild(children);
 		}
 		const sorted = folder.files.sort((a, b) => a.name.localeCompare(b.name));
 		for (const entry of sorted) {
 			const row = document.createElement('div');
-			row.className = 'treeRow file';
+			row.className = 'treeRow file' + (entry.index === selectedIndex ? ' selected' : '');
 			row.style.paddingLeft = (TREE_FILE_BASE + depth * TREE_INDENT) + 'px';
 			row.style.backgroundImage = treeGuidesBackground(depth);
 			row.dataset.index = entry.index;
 			row.innerHTML = '<span class="letter" style="color: ' + statusColour(entry.file) + '">' + (LETTERS[entry.file.type] || '?') + '</span>' +
 				'<span class="name" title="' + escapeHtml(entry.file.newFilePath || entry.file.oldFilePath) + '">' + escapeHtml(entry.name) + '</span>' + countsHtml(entry.file, entry.index);
 			row.addEventListener('click', () => selectFile(entry.index));
-			container.appendChild(row);
+			rowByIndex.set(entry.index, row);
+			if (entry.index === selectedIndex) selectedRowEl = row;
+			frag.appendChild(row);
 		}
+		container.appendChild(frag);
 	}
 	if (changes.length > 0) renderTree(root, sidebar, 0);
 
 	/* ---------- Diff view ---------- */
 	const diffArea = document.getElementById('diffArea');
 	const DIFF_CACHE_LIMIT = 200;
-	const diffCache = new Map(); // index -> { diff: string|null, error: string|null }: bounded LRU
+	const DIFF_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+	const DIFF_CACHE_MAX_ENTRY_BYTES = 4 * 1024 * 1024;
+	const diffCache = new Map(); // index -> { diff: string|null, error: string|null, bytes: number }: bounded LRU
+	let diffCacheBytes = 0;
+	function cacheDiff(index, entry) {
+		const bytes = ((entry.diff ? entry.diff.length : 0) + (entry.error ? entry.error.length : 0)) * 2;
+		const prev = diffCache.get(index);
+		if (prev !== undefined) {
+			diffCache.delete(index);
+			diffCacheBytes = Math.max(0, diffCacheBytes - prev.bytes);
+		}
+		if (bytes > DIFF_CACHE_MAX_ENTRY_BYTES) return;
+		diffCache.set(index, { diff: entry.diff, error: entry.error, bytes: bytes });
+		diffCacheBytes += bytes;
+		while (diffCache.size > DIFF_CACHE_LIMIT || (diffCache.size > 1 && diffCacheBytes > DIFF_CACHE_MAX_BYTES)) {
+			const oldest = diffCache.keys().next();
+			if (oldest.done) break;
+			const evicted = diffCache.get(oldest.value);
+			diffCache.delete(oldest.value);
+			if (evicted !== undefined) diffCacheBytes = Math.max(0, diffCacheBytes - evicted.bytes);
+		}
+	}
 	let currentFilePath = '';
 	function selectFile(index) {
 		selectedIndex = index;
@@ -521,7 +559,9 @@ export class CommitComparisonView extends Disposable {
 		imgEls = null;
 		diffArea.className = '';
 		currentRowDescriptors = null;
-		document.querySelectorAll('.treeRow.file').forEach((row) => row.classList.toggle('selected', parseInt(row.dataset.index) === index));
+		if (selectedRowEl !== null) selectedRowEl.classList.remove('selected');
+		selectedRowEl = rowByIndex.get(index) || null;
+		if (selectedRowEl !== null) selectedRowEl.classList.add('selected');
 		const file = changes[index];
 		const filePath = file.newFilePath !== '' ? file.newFilePath : file.oldFilePath;
 		currentFileIsImage = isImagePath(filePath);
@@ -580,8 +620,10 @@ export class CommitComparisonView extends Disposable {
 	}
 	// Highlights one line of code as HTML (already entity-escaped by highlight.js), falling back to
 	// plain escaped text if the highlighter script failed to load, or knows no matching language.
+	const HIGHLIGHT_MAX_LINE_LENGTH = 4000;
+	const LARGE_DIFF_LINE_LIMIT = 15000;
 	function highlightCode(text, language) {
-		if (typeof hljs === 'undefined') return escapeHtml(text);
+		if (typeof hljs === 'undefined' || text.length > HIGHLIGHT_MAX_LINE_LENGTH) return escapeHtml(text);
 		try {
 			if (language && hljs.getLanguage(language)) return hljs.highlight(text, { language: language, ignoreIllegals: true }).value;
 			return hljs.highlightAuto(text).value;
@@ -686,25 +728,35 @@ export class CommitComparisonView extends Disposable {
 	// the row ends up laid out side-by-side or inline (see layoutTable) - a width-only relayout on
 	// resize then costs no re-highlighting or re-diffing, just rearranging these HTML strings.
 	function parseDiff(diffText, language) {
+		const lines = diffText.replace(/\\r\\n/g, '\\n').split('\\n');
+		const richDiff = lines.length <= LARGE_DIFF_LINE_LIMIT;
+		const renderLine = richDiff ? (text) => highlightCode(text, language) : escapeHtml;
 		const rowsOut = [];
 		let oldLine = 0, newLine = 0;
 		let pendingDel = [], pendingAdd = [];
 		function flushChangeBlock() {
 			const pairCount = Math.min(pendingDel.length, pendingAdd.length);
 			for (let k = 0; k < pairCount; k++) {
-				const wordDiff = tokenChangeRanges(pendingDel[k], pendingAdd[k]);
-				rowsOut.push({
-					type: 'mod', o: oldLine++, n: newLine++,
-					oldHtml: markRanges(highlightCode(pendingDel[k], language), wordDiff.oldRanges),
-					newHtml: markRanges(highlightCode(pendingAdd[k], language), wordDiff.newRanges)
-				});
+				if (richDiff) {
+					const wordDiff = tokenChangeRanges(pendingDel[k], pendingAdd[k]);
+					rowsOut.push({
+						type: 'mod', o: oldLine++, n: newLine++,
+						oldHtml: markRanges(renderLine(pendingDel[k]), wordDiff.oldRanges),
+						newHtml: markRanges(renderLine(pendingAdd[k]), wordDiff.newRanges)
+					});
+				} else {
+					rowsOut.push({
+						type: 'mod', o: oldLine++, n: newLine++,
+						oldHtml: escapeHtml(pendingDel[k]),
+						newHtml: escapeHtml(pendingAdd[k])
+					});
+				}
 			}
-			for (let k = pairCount; k < pendingDel.length; k++) rowsOut.push({ type: 'del', o: oldLine++, html: highlightCode(pendingDel[k], language) });
-			for (let k = pairCount; k < pendingAdd.length; k++) rowsOut.push({ type: 'add', n: newLine++, html: highlightCode(pendingAdd[k], language) });
+			for (let k = pairCount; k < pendingDel.length; k++) rowsOut.push({ type: 'del', o: oldLine++, html: renderLine(pendingDel[k]) });
+			for (let k = pairCount; k < pendingAdd.length; k++) rowsOut.push({ type: 'add', n: newLine++, html: renderLine(pendingAdd[k]) });
 			pendingDel = [];
 			pendingAdd = [];
 		}
-		const lines = diffText.replace(/\\r\\n/g, '\\n').split('\\n');
 		let binary = false;
 		let inHunk = false;
 		for (let i = 0; i < lines.length; i++) {
@@ -731,7 +783,7 @@ export class CommitComparisonView extends Disposable {
 				pendingDel.push(line.substring(1));
 			} else {
 				flushChangeBlock();
-				rowsOut.push({ type: 'ctx', o: oldLine++, n: newLine++, html: highlightCode(line.substring(1), language) });
+				rowsOut.push({ type: 'ctx', o: oldLine++, n: newLine++, html: renderLine(line.substring(1)) });
 			}
 		}
 		flushChangeBlock();
@@ -830,56 +882,97 @@ export class CommitComparisonView extends Disposable {
 		const msg = event.data;
 		if (msg.command === 'fileDiff') {
 			const entry = { diff: msg.diff, error: msg.error };
-			diffCache.delete(msg.index);
-			diffCache.set(msg.index, entry);
-			while (diffCache.size > DIFF_CACHE_LIMIT) {
-				const oldest = diffCache.keys().next();
-				if (oldest.done) break;
-				diffCache.delete(oldest.value);
-			}
+			cacheDiff(msg.index, entry);
 			if (msg.index === requestedIndex) showDiff(entry);
 		} else if (msg.command === 'lineCounts') {
-			applyCounts(msg.counts);
+			applyCounts(msg.counts || {}, msg.paths, msg.error || null);
 		} else {
 			handleBinaryCompareMessage(msg);
 		}
 	});
 
 	/* ---------- Deferred line counts ---------- */
-	// The file list renders before any blob is read; the +N/-M counts are asked for afterwards and
-	// patched in — on a range touching thousands of files they are the slow half of the load.
-	function applyCounts(counts) {
+	// The file list renders before any blob is read; the +N/-M counts are requested progressively in
+	// bounded batches so a commit touching tens of thousands of files never blocks the host or UI.
+	const COUNTS_INITIAL_BATCH = 60;
+	const COUNTS_CHUNK_SIZE = 200;
+	const countsQueue = [];
+	let countsCursor = 0;
+	function patchRowCounts(file, index) {
+		const row = rowByIndex.get(index);
+		if (row !== undefined) {
+			const existing = row.querySelector('.counts');
+			if (existing !== null) existing.remove();
+			const html = countsHtml(file, index);
+			if (html !== '') row.insertAdjacentHTML('beforeend', html);
+		}
+		if (index === selectedIndex) {
+			const header = document.querySelector('#fileHeader .counts');
+			if (header !== null) header.remove();
+			const headerHtml = countsHtml(file, index);
+			if (headerHtml !== '') document.getElementById('filePath').insertAdjacentHTML('afterend', headerHtml);
+		}
+	}
+	function pumpCountsBatch(batchSize) {
+		if (countsCursor >= countsQueue.length) {
+			countsQueue.length = 0;
+			countsCursor = 0;
+			return;
+		}
+		const end = Math.min(countsCursor + batchSize, countsQueue.length);
+		const batch = countsQueue.slice(countsCursor, end);
+		countsCursor = end;
+		vscode.postMessage({ command: 'requestCounts', paths: batch });
+	}
+	function applyCounts(counts, paths, error) {
 		let totalsChanged = false;
 		for (const path in counts) {
 			const index = indexByPath.get(path);
 			if (index === undefined) continue;
 			const file = changes[index];
+			if (file.additions !== null) totalAdditions -= file.additions;
+			if (file.deletions !== null) totalDeletions -= file.deletions;
 			file.additions = counts[path].additions;
 			file.deletions = counts[path].deletions;
+			if (file.additions !== null) totalAdditions += file.additions;
+			if (file.deletions !== null) totalDeletions += file.deletions;
 			settledCounts.add(index);
 			totalsChanged = true;
-			const row = document.querySelector('.treeRow.file[data-index="' + index + '"]');
-			if (row !== null) {
-				const existing = row.querySelector('.counts');
-				if (existing !== null) existing.remove();
-				const html = countsHtml(file, index);
-				if (html !== '') row.insertAdjacentHTML('beforeend', html);
+			patchRowCounts(file, index);
+		}
+		if (error !== null) {
+			countsQueue.length = 0;
+			countsCursor = 0;
+			for (let i = 0; i < changes.length; i++) {
+				if (!settledCounts.has(i)) {
+					settledCounts.add(i);
+					patchRowCounts(changes[i], i);
+				}
 			}
-			if (index === selectedIndex) {
-				const header = document.querySelector('#fileHeader .counts');
-				if (header !== null) header.remove();
-				const headerHtml = countsHtml(file, index);
-				if (headerHtml !== '') document.getElementById('filePath').insertAdjacentHTML('afterend', headerHtml);
+		} else if (Array.isArray(paths)) {
+			for (const path of paths) {
+				if (!(path in counts)) {
+					const index = indexByPath.get(path);
+					if (index !== undefined && !settledCounts.has(index)) {
+						settledCounts.add(index);
+						patchRowCounts(changes[index], index);
+					}
+				}
 			}
 		}
 		if (totalsChanged) renderStats();
+		if (error === null && countsCursor < countsQueue.length) {
+			pumpCountsBatch(COUNTS_CHUNK_SIZE);
+		} else {
+			countsQueue.length = 0;
+			countsCursor = 0;
+		}
 	}
 	if (countsPossible && changes.length > 0) {
-		const pending = [];
 		for (const file of changes) {
-			if (file.type !== 'U' && file.additions === null) pending.push(file.newFilePath !== '' ? file.newFilePath : file.oldFilePath);
+			if (file.type !== 'U' && file.additions === null) countsQueue.push(file.newFilePath !== '' ? file.newFilePath : file.oldFilePath);
 		}
-		if (pending.length > 0) vscode.postMessage({ command: 'requestCounts', paths: pending });
+		if (countsQueue.length > 0) pumpCountsBatch(COUNTS_INITIAL_BATCH);
 	}
 
 	if (changes.length > 0) selectFile(0);

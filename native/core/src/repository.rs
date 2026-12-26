@@ -54,9 +54,17 @@ const OBJECT_CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of warm thread-local handles kept in one repository's pool.
 const MAX_POOLED_HANDLES: usize = 2;
 
+/// Drop any reusable `gix::Repository` freelist buffer larger than this before returning a handle
+/// to the pool, so reading a large tree or blob never pins megabytes of Vec capacity across calls.
+const MAX_RETAINED_FREELIST_BYTES: usize = 256 * 1024;
+
 /// Maximum number of immutable `(from_tree_id, to_tree_id)` file-pair maps cached per repository
 /// so progressive `line_counts` batches never re-walk a multi-thousand-file tree diff.
 const MAX_CACHED_TREE_DIFFS: usize = 4;
+
+/// Total path-entry budget across cached tree diffs in one repository (the most recent entry is
+/// always retained so a single commit touching 100k+ files still serves progressive batches).
+const MAX_CACHED_TREE_DIFF_ENTRIES: usize = 100_000;
 
 /// One changed path in a cached `(from_tree_id, to_tree_id)` diff, storing only the two blob OIDs
 /// (or pre-settled gitlink counts) needed by [`crate::diff::line_counts`].
@@ -102,7 +110,12 @@ impl DerefMut for BorrowedRepo<'_> {
 
 impl Drop for BorrowedRepo<'_> {
     fn drop(&mut self) {
-        if let Some(repo) = self.repo.take() {
+        if let Some(mut repo) = self.repo.take() {
+            if let Some(mut bufs) = repo.set_freelist(Some(Vec::new())) {
+                bufs.retain(|buf| buf.capacity() <= MAX_RETAINED_FREELIST_BYTES);
+                bufs.truncate(4);
+                repo.set_freelist(Some(bufs));
+            }
             if let Ok(mut pool) = self.pool.lock() {
                 if pool.len() < MAX_POOLED_HANDLES {
                     pool.push(repo);
@@ -211,6 +224,14 @@ impl Repo {
         self.inner.to_thread_local()
     }
 
+    /// A lightweight fresh thread-local view with neither an object cache nor a buffer freelist,
+    /// for single-use blob reads and diffs whose temporary buffers must be released immediately.
+    pub fn borrow_for_blobs(&self) -> gix::Repository {
+        let mut repo = self.inner.to_thread_local().without_freelist();
+        repo.objects.unset_pack_cache();
+        repo
+    }
+
     /// Look up a cached immutable `(from_tree_id, to_tree_id)` diff map for `diff::line_counts`.
     pub(crate) fn cached_tree_diff(
         &self,
@@ -237,10 +258,16 @@ impl Repo {
         if let Ok(mut cache) = self.tree_diff_cache.lock() {
             if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
                 cache.remove(pos);
-            } else if cache.len() >= MAX_CACHED_TREE_DIFFS {
-                cache.pop_front();
             }
             cache.push_back((key, diff));
+            let mut total_entries: usize = cache.iter().map(|(_, m)| m.len()).sum();
+            while cache.len() > MAX_CACHED_TREE_DIFFS
+                || (cache.len() > 1 && total_entries > MAX_CACHED_TREE_DIFF_ENTRIES)
+            {
+                if let Some((_, evicted)) = cache.pop_front() {
+                    total_entries = total_entries.saturating_sub(evicted.len());
+                }
+            }
         }
     }
 
@@ -585,6 +612,22 @@ impl RepoManager {
     pub fn global() -> &'static RepoManager {
         static MANAGER: OnceLock<RepoManager> = OnceLock::new();
         MANAGER.get_or_init(RepoManager::new)
+    }
+
+    /// Return an already-open handle for `path` without opening or caching a new one.
+    pub fn get_if_open(&self, path: impl AsRef<Path>) -> Option<Arc<Repo>> {
+        let raw_key = normalize_repo_key(path.as_ref());
+        let mut cache = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+        let (canon_key, repo) = cache.lookup_mut(&raw_key)?;
+        if repo.is_config_fresh() {
+            let tick = cache.next_tick();
+            if let Some(entry) = cache.entries.get_mut(&canon_key) {
+                entry.1 = tick;
+            }
+            return Some(repo);
+        }
+        cache.remove_entry(&canon_key);
+        None
     }
 
     /// Get the open handle for `path`, opening it if this is the first request for it.

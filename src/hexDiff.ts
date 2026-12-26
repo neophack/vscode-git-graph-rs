@@ -36,7 +36,7 @@ const MAX_HASH_BLOCKS = 1 << 22;
 
 /** Upper bound on blobs read whole through the in-process Rust engine before falling back to
  *  streaming `git cat-file` passes, keeping huge binaries bounded in memory. */
-const NATIVE_BLOB_MAX_BYTES = 32 * 1024 * 1024;
+const NATIVE_BLOB_MAX_BYTES = 16 * 1024 * 1024;
 /** The most rows the webview may ask for in one message. */
 const MAX_ROWS_PER_REQUEST = 512;
 
@@ -45,7 +45,7 @@ export interface GitStreamSpawner {
 	spawnGitStream(args: string[], repo: string): cp.ChildProcess;
 	/** Optional in-process blob size lookup (skips `git cat-file -s`). */
 	getBlobSize?(repo: string, revision: string, filePath: string): Promise<number | null>;
-	/** Optional in-process blob read (skips `git cat-file blob` for blobs <= 32 MiB). */
+	/** Optional in-process blob read (skips `git cat-file blob` for blobs <= 16 MiB). */
 	getBlobBytes?(repo: string, revision: string, filePath: string): Promise<Buffer | null>;
 }
 

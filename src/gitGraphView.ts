@@ -650,6 +650,9 @@ export class GitGraphView extends Disposable {
 					this.hiddenIdleTimer = null;
 				}
 				this.clearCommitCache();
+				if (this.currentRepo !== null && typeof this.dataSource.closeRepository === 'function') {
+					this.dataSource.closeRepository(this.currentRepo);
+				}
 				this.gerritCache.clear();
 				this.gerritFetches.clear();
 				this.gerritStaleRepos.clear();

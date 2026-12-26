@@ -408,6 +408,46 @@ describe('DiffDocProvider', () => {
 		const badFields = Buffer.from(JSON.stringify({ filePath: 123, commit: 'abc', repo: '/r', exists: true }), 'utf8').toString('base64url');
 		assert.throws(() => decodeDiffDocUri(vscode.Uri.file('/x').with({ scheme: 'git-graph-rs', query: badFields })), new RegExp(t('malformedDiffDocUri').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 	});
+
+	it('bounds cached documents by byte budget and skips pinning single oversized documents', async () => {
+		const fetches = new Map();
+		const fiveMibChars = 'a'.repeat(5 * 1024 * 1024); // ~10 MiB UTF-16
+		const nineMibChars = 'b'.repeat(9 * 1024 * 1024); // ~18 MiB UTF-16 (> 16 MiB single-entry cap)
+		const dataSource = {
+			getCommitFile: async (_repo, _commit, filePath) => {
+				fetches.set(filePath, (fetches.get(filePath) ?? 0) + 1);
+				if (filePath === 'oversized.txt') return nineMibChars;
+				return filePath.startsWith('big-') ? fiveMibChars : `small:${filePath}`;
+			}
+		};
+		const provider = new DiffDocProvider(dataSource);
+		const uri = (name) => encodeDiffDocUri('/r', name, 'abc', 'M', 1);
+
+		// Cache 3 × 10 MiB = 30 MiB (fits within 32 MiB budget)
+		await provider.provideTextDocumentContent(uri('big-1.txt'));
+		await provider.provideTextDocumentContent(uri('big-2.txt'));
+		await provider.provideTextDocumentContent(uri('big-3.txt'));
+		// Refresh big-1 as MRU so big-2 becomes the oldest
+		await provider.provideTextDocumentContent(uri('big-1.txt'));
+		assert.equal(fetches.get('big-1.txt'), 1);
+
+		// Oversized single doc (> 16 MiB) is served but neither pinned nor allowed to evict smaller entries
+		assert.equal((await provider.provideTextDocumentContent(uri('oversized.txt'))).length, nineMibChars.length);
+		assert.equal((await provider.provideTextDocumentContent(uri('oversized.txt'))).length, nineMibChars.length);
+		assert.equal(fetches.get('oversized.txt'), 2);
+		await provider.provideTextDocumentContent(uri('big-2.txt'));
+		assert.equal(fetches.get('big-2.txt'), 1, 'oversized doc must not evict existing cached docs');
+
+		// Refresh big-1 again; now oldest is big-3, so adding big-4 (40 MiB > 32 MiB) evicts big-3
+		await provider.provideTextDocumentContent(uri('big-1.txt'));
+		await provider.provideTextDocumentContent(uri('big-4.txt'));
+		await provider.provideTextDocumentContent(uri('big-3.txt'));
+		assert.equal(fetches.get('big-3.txt'), 2, 'oldest entry should be evicted once byte budget is exceeded');
+		await provider.provideTextDocumentContent(uri('big-1.txt'));
+		assert.equal(fetches.get('big-1.txt'), 1, 'recently accessed entry should stay cached');
+
+		provider.dispose();
+	});
 });
 
 describe('askpass bridge', () => {

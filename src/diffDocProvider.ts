@@ -29,8 +29,12 @@ function getDiffDocCacheKey(uri: vscode.Uri): string {
  */
 export class DiffDocProvider extends Disposable implements vscode.TextDocumentContentProvider {
 	public static scheme = 'git-graph-rs';
+	private static readonly MAX_CACHED_DOCS = 64;
+	private static readonly MAX_CACHED_DOC_BYTES = 32 * 1024 * 1024;
+	private static readonly MAX_SINGLE_CACHED_DOC_BYTES = 16 * 1024 * 1024;
 	private readonly dataSource: DataSource;
 	private readonly docs = new Map<string, DiffDocument>();
+	private cachedBytes = 0;
 	private readonly onDidChangeEventEmitter = new vscode.EventEmitter<vscode.Uri>();
 
 	/**
@@ -42,10 +46,38 @@ export class DiffDocProvider extends Disposable implements vscode.TextDocumentCo
 		this.dataSource = dataSource;
 
 		this.registerDisposables(
-			vscode.workspace.onDidCloseTextDocument((doc) => this.docs.delete(getDiffDocCacheKey(doc.uri))),
+			vscode.workspace.onDidCloseTextDocument((doc) => this.deleteDoc(getDiffDocCacheKey(doc.uri))),
 			this.onDidChangeEventEmitter,
-			toDisposable(() => this.docs.clear())
+			toDisposable(() => {
+				this.docs.clear();
+				this.cachedBytes = 0;
+			})
 		);
+	}
+
+	private deleteDoc(cacheKey: string) {
+		const existing = this.docs.get(cacheKey);
+		if (existing !== undefined) {
+			this.docs.delete(cacheKey);
+			this.cachedBytes = Math.max(0, this.cachedBytes - existing.byteLength);
+		}
+	}
+
+	private cacheDoc(cacheKey: string, document: DiffDocument) {
+		if (document.byteLength > DiffDocProvider.MAX_SINGLE_CACHED_DOC_BYTES) {
+			return;
+		}
+		this.deleteDoc(cacheKey);
+		this.docs.set(cacheKey, document);
+		this.cachedBytes += document.byteLength;
+		while (
+			this.docs.size > DiffDocProvider.MAX_CACHED_DOCS ||
+			(this.docs.size > 1 && this.cachedBytes > DiffDocProvider.MAX_CACHED_DOC_BYTES)
+		) {
+			const oldest = this.docs.keys().next();
+			if (oldest.done) break;
+			this.deleteDoc(oldest.value);
+		}
 	}
 
 	/**
@@ -65,6 +97,9 @@ export class DiffDocProvider extends Disposable implements vscode.TextDocumentCo
 			const cacheKey = getDiffDocCacheKey(uri);
 			const document = this.docs.get(cacheKey);
 			if (document) {
+				// Refresh LRU position on hit.
+				this.docs.delete(cacheKey);
+				this.docs.set(cacheKey, document);
 				return document.value;
 			}
 
@@ -76,7 +111,7 @@ export class DiffDocProvider extends Disposable implements vscode.TextDocumentCo
 			return await this.dataSource.getCommitFile(request.repo, request.commit, request.filePath).then(
 				(contents) => {
 					const document = new DiffDocument(contents);
-					this.docs.set(cacheKey, document);
+					this.cacheDoc(cacheKey, document);
 					return document.value;
 				},
 				(errorMessage) => {
@@ -94,6 +129,7 @@ export class DiffDocProvider extends Disposable implements vscode.TextDocumentCo
  */
 class DiffDocument {
 	private readonly body: string;
+	public readonly byteLength: number;
 
 	/**
 	 * Creates a Diff Document with the specified content.
@@ -101,6 +137,8 @@ class DiffDocument {
 	 */
 	constructor(body: string) {
 		this.body = body;
+		// Estimate JS UTF-16 string storage (2 bytes per code unit).
+		this.byteLength = body.length * 2;
 	}
 
 	/**

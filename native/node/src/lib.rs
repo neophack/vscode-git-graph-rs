@@ -319,11 +319,7 @@ pub async fn new_path_of_renamed_file(
 /// The roots of the repository's initialised submodules.
 #[napi]
 pub async fn submodules(path: String) -> Result<Vec<String>> {
-    run(move || {
-        let repo = RepoManager::global().get(&path)?;
-        config::submodules(&repo)
-    })
-    .await
+    run(move || config::submodules_at(&path)).await
 }
 
 /// The repository's submodules, nested ones included, each with its state — the tree the

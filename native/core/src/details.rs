@@ -24,7 +24,7 @@ pub fn commit_details(repo: &Repo, hash: &str) -> Result<GitCommitDetails> {
     let git = repo.borrow();
     let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
     let (mut details, first_parent) = commit_details_from_commit(&git, &commit)?;
-    details.file_changes = diff::diff_commits_in(&git, first_parent, commit.id)?;
+    details.file_changes = diff::diff_commits_in(repo, &git, first_parent, commit.id)?;
     Ok(details)
 }
 
@@ -83,13 +83,13 @@ pub fn stash_details(repo: &Repo, hash: &str, stash: &GitCommitStash) -> Result<
     let (mut details, _) = commit_details_from_commit(&git, &stash_commit)?;
 
     let base = crate::repository::resolve_commit_in(&git, &stash.base_hash)?;
-    details.file_changes = diff::diff_commits_in(&git, Some(base), stash_commit.id)?;
+    details.file_changes = diff::diff_commits_in(repo, &git, Some(base), stash_commit.id)?;
 
     if let Some(untracked) = &stash.untracked_files_hash {
         // The untracked-files commit holds them as a tree of its own, so they appear as additions
         // against the empty tree.
         if let Ok(untracked_id) = crate::repository::resolve_commit_in(&git, untracked) {
-            for mut change in diff::diff_commits_in(&git, None, untracked_id)? {
+            for mut change in diff::diff_commits_in(repo, &git, None, untracked_id)? {
                 if change.kind == GitFileStatus::Added {
                     change.kind = GitFileStatus::Untracked;
                     details.file_changes.push(change);

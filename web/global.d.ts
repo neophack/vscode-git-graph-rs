@@ -91,6 +91,8 @@ declare global {
 		requested: Set<string>;
 		/** The remaining paths, in list order, waiting for a background batch. */
 		queue: string[];
+		/** Read cursor into `queue` so pumping batches is O(1) instead of O(N) shift/splice. */
+		queueIndex: number;
 		/** Path → index into the file list, built once per file list. */
 		byPath: Map<string, number> | null;
 		/** True while a background batch is in flight. */

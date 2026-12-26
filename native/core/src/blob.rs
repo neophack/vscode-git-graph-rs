@@ -23,6 +23,12 @@ const BINARY_SNIFF_LEN: usize = 8000;
 /// answer such a file the same way, with an error rather than one surviving where the other dies.
 const MAX_READ_BYTES: u64 = 100 * 1024 * 1024;
 
+/// Maximum single-side blob size that `commit_file_diff` will inflate for a textual unified diff.
+/// Larger files (such as 80 MiB+ binaries or generated dumps) are reported as binary directly from
+/// their object headers without inflating a single byte, letting the comparison view switch to the
+/// streaming hex viewer immediately.
+const MAX_DIFF_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Refuse a blob above [`MAX_READ_BYTES`] BEFORE its data is read: the object header carries the
 /// size, so the check costs one header decode instead of the blob itself.
 fn check_blob_size(git: &gix::Repository, id: gix::ObjectId) -> Result<()> {
@@ -76,11 +82,7 @@ pub fn commit_file(repo: &Repo, hash: &str, file_path: &str) -> Result<CommitFil
     // The file git shows for this request runs through the replacement objects the engine cannot
     // apply (see `Repo::uses_replace_refs`).
     repo.reject_replace_refs()?;
-    let git = repo.borrow();
-    let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
-    let tree = commit.tree().git_ctx("Could not read the commit tree")?;
-
-    let data = blob_at(&git, &tree, file_path)?
+    let data = blob_at_commit(repo, hash, file_path)?
         .ok_or_else(|| Error::not_found(format!("'{file_path}' is not in commit {hash}")))?;
     Ok(text_or_binary(data))
 }
@@ -113,10 +115,7 @@ pub fn commit_file_size(repo: &Repo, hash: &str, file_path: &str) -> Result<Opti
 pub fn commit_file_bytes(repo: &Repo, hash: &str, file_path: &str) -> Result<Option<Vec<u8>>> {
     // The same replacement-objects refusal as [`commit_file`], which reads the same file.
     repo.reject_replace_refs()?;
-    let git = repo.borrow();
-    let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
-    let tree = commit.tree().git_ctx("Could not read the commit tree")?;
-    blob_at(&git, &tree, file_path)
+    blob_at_commit(repo, hash, file_path)
 }
 
 /// Read one file from the working tree on disk, under the same binary/UTF-8 contract as
@@ -236,7 +235,7 @@ fn working_tree_path(repo: &Repo, file_path: &str) -> Result<std::path::PathBuf>
 /// comes back with `contents: None`.
 pub fn index_file(repo: &Repo, file_path: &str) -> Result<CommitFile> {
     repo.reject_replace_refs()?;
-    let git = repo.borrow_uncached();
+    let git = repo.borrow_for_blobs();
     let index = git.index().git_ctx("Could not read the index")?;
     let entry = index
         .entry_by_path(file_path.as_bytes().into())
@@ -255,8 +254,8 @@ pub fn index_file(repo: &Repo, file_path: &str) -> Result<CommitFile> {
         check_blob_size(&git, entry.id)?;
         git.find_blob(entry.id)
             .git_ctx("Could not read the blob")?
+            .detach()
             .data
-            .to_vec()
     };
     Ok(text_or_binary(data))
 }
@@ -285,7 +284,7 @@ pub fn index_file_size(repo: &Repo, file_path: &str) -> Result<Option<u64>> {
 /// index.
 pub fn index_file_bytes(repo: &Repo, file_path: &str) -> Result<Option<Vec<u8>>> {
     repo.reject_replace_refs()?;
-    let git = repo.borrow_uncached();
+    let git = repo.borrow_for_blobs();
     let index = git.index().git_ctx("Could not read the index")?;
     let Some(entry) = index.entry_by_path(file_path.as_bytes().into()) else {
         return Ok(None);
@@ -301,8 +300,8 @@ pub fn index_file_bytes(repo: &Repo, file_path: &str) -> Result<Option<Vec<u8>>>
     let data = git
         .find_blob(entry.id)
         .git_ctx("Could not read the blob")?
-        .data
-        .to_vec();
+        .detach()
+        .data;
     Ok(Some(data))
 }
 
@@ -314,29 +313,29 @@ pub fn index_file_bytes(repo: &Repo, file_path: &str) -> Result<Option<Vec<u8>>>
 pub fn commit_file_diff(repo: &Repo, hash: &str, file_path: &str) -> Result<String> {
     repo.reject_replace_refs()?;
     let git = repo.borrow();
-    let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
-    let new_tree = commit.tree().git_ctx("Could not read the commit tree")?;
-    let parent_id = crate::repository::Shallow::of(&git)
-        .parents(&commit)
-        .first()
-        .copied();
-    let old_tree = match parent_id {
-        Some(parent) => git
-            .find_commit(parent)
-            .git_ctx("Could not read the parent commit")?
-            .tree()
-            .git_ctx("Could not read the parent tree")?,
-        // A root commit is diffed against the empty tree, which shows its files as added.
-        None => git.empty_tree(),
-    };
+    let (old_path_owned, new_path_owned, is_rename, old_entry, new_entry) = {
+        let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
+        let new_tree = commit.tree().git_ctx("Could not read the commit tree")?;
+        let parent_id = crate::repository::Shallow::of(&git)
+            .parents(&commit)
+            .first()
+            .copied();
+        let old_tree = match parent_id {
+            Some(parent) => git
+                .find_commit(parent)
+                .git_ctx("Could not read the parent commit")?
+                .tree()
+                .git_ctx("Could not read the parent tree")?,
+            // A root commit is diffed against the empty tree, which shows its files as added.
+            None => git.empty_tree(),
+        };
 
-    // Fast path: look up `file_path` directly in both trees. When both entries exist with the
-    // same object kind (neither side could be part of a rename across another path) — the common
-    // modification case — we skip the full-commit tree diff + rename detection completely.
-    // When both are identical (unchanged) or both absent, no diff exists either.
-    let direct_old = file_entry_at(&old_tree, file_path)?;
-    let direct_new = file_entry_at(&new_tree, file_path)?;
-    let (old_path_owned, new_path_owned, is_rename, old_entry, new_entry) =
+        // Fast path: look up `file_path` directly in both trees. When both entries exist with the
+        // same object kind (neither side could be part of a rename across another path) — the common
+        // modification case — we skip the full-commit tree diff + rename detection completely.
+        // When both are identical (unchanged) or both absent, no diff exists either.
+        let direct_old = file_entry_at(&old_tree, file_path)?;
+        let direct_new = file_entry_at(&new_tree, file_path)?;
         match (direct_old, direct_new) {
             (None, None) => return Ok(String::new()),
             (Some(o), Some(n)) if o == n => return Ok(String::new()),
@@ -362,7 +361,7 @@ pub fn commit_file_diff(repo: &Repo, hash: &str, file_path: &str) -> Result<Stri
             _ => {
                 // One side is missing (addition/deletion/possible rename) or type changed: consult the
                 // rename-aware tree diff to resolve rename pairs and filter out type changes (`T`).
-                let changes = diff::diff_commits_in(&git, parent_id, commit.id)?;
+                let changes = diff::diff_commits_in(repo, &git, parent_id, commit.id)?;
                 let change = changes
                     .iter()
                     .find(|change| change.new_file_path == file_path)
@@ -380,7 +379,8 @@ pub fn commit_file_diff(repo: &Repo, hash: &str, file_path: &str) -> Result<Stri
                 let renamed = change.kind == crate::types::GitFileStatus::Renamed;
                 (change.old_file_path, change.new_file_path, renamed, oe, ne)
             }
-        };
+        }
+    };
 
     let old_path = old_path_owned.as_str();
     let new_path = new_path_owned.as_str();
@@ -413,16 +413,56 @@ pub fn commit_file_diff(repo: &Repo, hash: &str, file_path: &str) -> Result<Stri
         }
     }
 
-    // git decides "binary" and the diff algorithm per path: `.gitattributes` can mark a text file
-    // `binary` / `-diff`, and `diff.algorithm` picks the algorithm (Myers unless configured). The
-    // resource cache applies both; a gitlink is never binary, it diffs as its one-line summary.
-    let (binary, algorithm) = match (old_entry, new_entry) {
-        (Some((mode, _)), _) | (_, Some((mode, _))) if mode.is_commit() => {
-            (false, Algorithm::Myers)
+    // A gitlink is never binary: diff its synthetic one-line summary directly without loading the
+    // diff resource cache.
+    if matches!(
+        (old_entry, new_entry),
+        (Some((mode, _)), _) | (_, Some((mode, _))) if mode.is_commit()
+    ) {
+        let old_data = entry_data(&git, old_entry)?;
+        let new_data = entry_data(&git, new_entry)?;
+        if old_data.is_some() && old_data == new_data {
+            return Ok(out);
         }
-        _ => diff_decision(&git, old_path, old_entry, new_path, new_entry)?,
+        let old = old_data.as_deref().unwrap_or(&[]);
+        let new = new_data.as_deref().unwrap_or(&[]);
+        if old.is_empty() && new.is_empty() {
+            return Ok(out);
+        }
+        out.push_str(&format!(
+            "--- {}\n+++ {}\n",
+            side_path('a', old_path, old_data.is_some()),
+            side_path('b', new_path, new_data.is_some()),
+        ));
+        let input = InternedInput::new(old, new);
+        let computed = diff_with_slider_heuristics(Algorithm::Myers, &input);
+        UnifiedDiff::new(
+            &computed,
+            &input,
+            HunkSink { out: &mut out },
+            ContextSize::symmetrical(CONTEXT_LINES),
+        )
+        .consume()
+        .git_ctx("Could not render the diff")?;
+        return Ok(out);
+    }
+
+    // Check object headers before setting up the resource cache: anything above `MAX_DIFF_BYTES`
+    // is reported as binary without inflating a single byte (e.g. multi-hundred-MiB binaries or
+    // generated dumps switch straight to the streaming hex viewer).
+    let is_oversized = |git: &gix::Repository,
+                        entry: Option<(gix::object::tree::EntryMode, gix::ObjectId)>|
+     -> Result<bool> {
+        let Some((_, id)) = entry else {
+            return Ok(false);
+        };
+        let size = git
+            .find_header(id)
+            .git_ctx("Could not read the blob header")?
+            .size();
+        Ok(size > MAX_DIFF_BYTES)
     };
-    if binary {
+    if is_oversized(&git, old_entry)? || is_oversized(&git, new_entry)? {
         out.push_str(&format!(
             "Binary files {} and {} differ\n",
             side_path('a', old_path, old_entry.is_some()),
@@ -431,24 +471,81 @@ pub fn commit_file_diff(repo: &Repo, hash: &str, file_path: &str) -> Result<Stri
         return Ok(out);
     }
 
-    let old_data = entry_data(&git, old_entry)?;
-    let new_data = entry_data(&git, new_entry)?;
-    if old_data.is_some() && old_data == new_data {
+    // Done with commit/tree lookups: drop the pooled handle before inflating blob payloads on an
+    // uncached, freelist-free handle, and reuse the bytes `prepare_diff()` already loaded so each
+    // blob is inflated once rather than twice.
+    drop(git);
+    let blob_git = repo.borrow_for_blobs();
+    let mut cache = blob_git
+        .diff_resource_cache_for_tree_diff()
+        .git_ctx("Could not prepare the diff")?;
+    cache.options.skip_internal_diff_if_external_is_configured = false;
+    let threshold = cache.filter.options.large_file_threshold_bytes;
+    if threshold == 0 || threshold > MAX_DIFF_BYTES {
+        cache.filter.options.large_file_threshold_bytes = MAX_DIFF_BYTES;
+    }
+
+    let kind = |entry: Option<(gix::object::tree::EntryMode, gix::ObjectId)>| {
+        entry
+            .or(old_entry)
+            .or(new_entry)
+            .and_then(|(mode, _)| mode.kind().into())
+            .unwrap_or(gix::object::tree::EntryKind::Blob)
+    };
+    cache
+        .set_resource(
+            old_entry.map(|(_, id)| id),
+            kind(old_entry),
+            old_path.into(),
+            gix::diff::blob::ResourceKind::OldOrSource,
+            &blob_git.objects,
+        )
+        .git_ctx("Could not read the old side of the diff")?;
+    cache
+        .set_resource(
+            new_entry.map(|(_, id)| id),
+            kind(new_entry),
+            new_path.into(),
+            gix::diff::blob::ResourceKind::NewOrDestination,
+            &blob_git.objects,
+        )
+        .git_ctx("Could not read the new side of the diff")?;
+
+    let prepared = cache.prepare_diff().git_ctx("Could not prepare the diff")?;
+    use gix::diff::blob::platform::prepare_diff::Operation;
+    let (algorithm, old, new) = match prepared.operation {
+        Operation::SourceOrDestinationIsBinary => {
+            out.push_str(&format!(
+                "Binary files {} and {} differ\n",
+                side_path('a', old_path, old_entry.is_some()),
+                side_path('b', new_path, new_entry.is_some())
+            ));
+            return Ok(out);
+        }
+        Operation::NeitherExists => return Ok(out),
+        Operation::InternalDiff { algorithm, change } => {
+            let (old, new) = change.patch_data();
+            (algorithm, old, new)
+        }
+        Operation::ExternalCommand { change, .. } => {
+            let (old, new) = change.patch_data();
+            (Algorithm::Myers, old, new)
+        }
+    };
+
+    if old_entry.is_some() && new_entry.is_some() && old == new {
         return Ok(out);
     }
-    let old = old_data.as_deref().unwrap_or(&[]);
-    let new = new_data.as_deref().unwrap_or(&[]);
     // Git omits `---`/`+++` for an added or deleted empty file.
     if old.is_empty() && new.is_empty() {
         return Ok(out);
     }
     out.push_str(&format!(
         "--- {}\n+++ {}\n",
-        side_path('a', old_path, old_data.is_some()),
-        side_path('b', new_path, new_data.is_some()),
+        side_path('a', old_path, old_entry.is_some()),
+        side_path('b', new_path, new_entry.is_some()),
     ));
 
-    // `InternedInput` borrows the blobs, so they must outlive the diff; both are owned above.
     let input = InternedInput::new(old, new);
     let computed = diff_with_slider_heuristics(algorithm, &input);
     UnifiedDiff::new(
@@ -463,33 +560,40 @@ pub fn commit_file_diff(repo: &Repo, hash: &str, file_path: &str) -> Result<Stri
     Ok(out)
 }
 
-/// Look a path up in a tree and return its blob data, or `None` when the tree has no such file.
+/// Look a path up in a commit's tree and return its blob data, or `None` when the tree has no
+/// such file.
 ///
+/// Commit/tree resolution uses the warm pooled handle, then drops it before inflating the blob on
+/// a transient freelist-free handle so large blobs never pollute pooled caches or buffers.
 /// A path that resolves to a subtree (a directory) is not a file and reads as absent, which is
 /// also how `git show <rev>:<dir>` fails.
-fn blob_at(git: &gix::Repository, tree: &gix::Tree<'_>, path: &str) -> Result<Option<Vec<u8>>> {
-    let entry = tree
-        .lookup_entry(path.split('/'))
-        .git_ctx("Could not look up the path in the tree")?;
+fn blob_at_commit(repo: &Repo, hash: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let entry = {
+        let git = repo.borrow();
+        let commit = crate::repository::resolve_commit_object_in(&git, hash)?;
+        let tree = commit.tree().git_ctx("Could not read the commit tree")?;
+        file_entry_at(&tree, path)?
+    };
     match entry {
         // A symlink (mode 120000) is a blob too — its content is the path it points at, which is
         // exactly what `git show <rev>:<link>` prints. Testing `is_blob` alone answered "not in
         // commit" for one.
-        Some(entry) if entry.mode().is_blob_or_symlink() => {
-            check_blob_size(git, entry.id().detach())?;
-            let data = git
-                .find_blob(entry.id())
+        Some((mode, id)) if mode.is_blob_or_symlink() => {
+            let blob_git = repo.borrow_for_blobs();
+            check_blob_size(&blob_git, id)?;
+            let data = blob_git
+                .find_blob(id)
                 .git_ctx("Could not read the blob")?
-                .data
-                .to_vec();
+                .detach()
+                .data;
             Ok(Some(data))
         }
         // A submodule (gitlink) has no blob to read: git diffs it as one line naming the
         // pointed-at commit, so a content read answers with that same line instead of
         // reporting the path as missing (the same line the diff paths render — see entry_data).
-        Some(entry) if entry.mode().is_commit() => Ok(Some(
-            format!("Subproject commit {}\n", entry.id()).into_bytes(),
-        )),
+        Some((mode, id)) if mode.is_commit() => {
+            Ok(Some(format!("Subproject commit {id}\n").into_bytes()))
+        }
         _ => Ok(None),
     }
 }
@@ -522,8 +626,8 @@ fn entry_data(
             Ok(Some(
                 git.find_blob(id)
                     .git_ctx("Could not read the blob")?
-                    .data
-                    .to_vec(),
+                    .detach()
+                    .data,
             ))
         }
     }
@@ -532,59 +636,6 @@ fn entry_data(
 /// A tree entry mode the way git's diff headers print it (`100644`, `100755`, `120000`, …).
 fn octal(mode: gix::object::tree::EntryMode) -> String {
     format!("{:06o}", mode.value())
-}
-
-/// Whether git would diff this pair as binary, and with which algorithm — both read through the
-/// diff resource cache, which honours `.gitattributes` (`binary`, `-diff`) and `diff.algorithm`.
-fn diff_decision(
-    git: &gix::Repository,
-    old_path: &str,
-    old: Option<(gix::object::tree::EntryMode, gix::ObjectId)>,
-    new_path: &str,
-    new: Option<(gix::object::tree::EntryMode, gix::ObjectId)>,
-) -> Result<(bool, Algorithm)> {
-    use gix::diff::blob::platform::prepare_diff::Operation;
-    use gix::diff::blob::ResourceKind;
-
-    let mut cache = git
-        .diff_resource_cache_for_tree_diff()
-        .git_ctx("Could not prepare the diff")?;
-    cache.options.skip_internal_diff_if_external_is_configured = false;
-    // A missing side is a `None` id at the other side's path and kind, which the cache reads as
-    // "no data" — the shape an addition or a deletion takes in a tree diff.
-    let kind = |entry: Option<(gix::object::tree::EntryMode, gix::ObjectId)>| {
-        entry
-            .or(old)
-            .or(new)
-            .and_then(|(mode, _)| mode.kind().into())
-            .unwrap_or(gix::object::tree::EntryKind::Blob)
-    };
-    cache
-        .set_resource(
-            old.map(|(_, id)| id),
-            kind(old),
-            old_path.into(),
-            ResourceKind::OldOrSource,
-            &git.objects,
-        )
-        .git_ctx("Could not read the old side of the diff")?;
-    cache
-        .set_resource(
-            new.map(|(_, id)| id),
-            kind(new),
-            new_path.into(),
-            ResourceKind::NewOrDestination,
-            &git.objects,
-        )
-        .git_ctx("Could not read the new side of the diff")?;
-    let prepared = cache.prepare_diff().git_ctx("Could not prepare the diff")?;
-    Ok(match prepared.operation {
-        Operation::InternalDiff { algorithm, .. } => (false, algorithm),
-        Operation::SourceOrDestinationIsBinary => (true, Algorithm::Myers),
-        Operation::ExternalCommand { .. } => (false, Algorithm::Myers),
-        // Both sides missing — no comparison exists; report the default like an external diff.
-        Operation::NeitherExists => (false, Algorithm::Myers),
-    })
 }
 
 /// The label a side of the diff carries: the path prefixed with the side's letter, or
